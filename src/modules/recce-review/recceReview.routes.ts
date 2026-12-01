@@ -13,6 +13,7 @@ import { threadQuery } from './recceReview.thread';
 import { compareQuery } from './recceReview.versions';
 import * as pa from './recceReview.approval';
 import * as pt from './recceReview.tracking';
+import * as ex from './recceReview.export';
 import * as un from './recceReview.units';
 
 const upload = multer({ storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: env.MAX_IMAGE_SIZE, files: 10 } });
@@ -85,6 +86,16 @@ const trackers = requireRole('OPERATIONS', 'RECCE_COORDINATOR', 'CLIENT_SERVICIN
 recceReviewRouter.get('/tracking/projects/:projectId', trackers, asyncHandler(async (req, res) => ok(res, await pt.trackingOverview(A(req), pa.projectParam.parse(req.params).projectId))));
 recceReviewRouter.get('/tracking/projects/:projectId/shops', trackers, asyncHandler(async (req, res) => { const out = await pt.trackingShops(A(req), pa.projectParam.parse(req.params).projectId, pt.trackingShopsQuery.parse(req.query)); ok(res, out); }));
 recceReviewRouter.get('/tracking/projects/:projectId/activity', trackers, asyncHandler(async (req, res) => { const out = await pt.trackingActivity(A(req), pa.projectParam.parse(req.params).projectId, pt.activityQuery.parse(req.query)); ok(res, out.items, out.meta); }));
+// Exports (CS / OPS): PDF of every shop, Excel and PPT (Adinn / Lisha template) of fully approved shops.
+const sendFile = (res: import('express').Response, file: { buffer: Buffer; name: string; contentType: string }) => {
+  res.setHeader('Content-Type', file.contentType);
+  res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(file.buffer);
+};
+recceReviewRouter.get('/tracking/projects/:projectId/export/pdf', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportPdf(A(req), pa.projectParam.parse(req.params).projectId))));
+recceReviewRouter.get('/tracking/projects/:projectId/export/excel', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportExcel(A(req), pa.projectParam.parse(req.params).projectId))));
+recceReviewRouter.get('/tracking/projects/:projectId/export/ppt', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportPpt(A(req), pa.projectParam.parse(req.params).projectId, ex.pptQuery.parse(req.query).template))));
 // Unit-wise review: approve / reject units for the reviewer's own stage, and the voice note on their unit rejection (multipart: file, boardKey, unitKey, versionNo).
 recceReviewRouter.post('/submissions/:id/units/decision', asyncHandler(async (req, res) => ok(res, await un.decideUnits(A(req), un.submissionParam.parse(req.params).id, un.unitDecisionBody.parse(req.body)))));
 recceReviewRouter.post('/submissions/:id/units/voice-note', upload.single('file'), asyncHandler(async (req, res) => ok(res, await un.addUnitVoiceNote(A(req), un.submissionParam.parse(req.params).id, un.voiceBody.parse(req.body), one(req)), undefined, 201)));
