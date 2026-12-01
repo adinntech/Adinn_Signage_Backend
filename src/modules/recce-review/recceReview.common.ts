@@ -183,13 +183,13 @@ const link = async (f: StoredFile | null | undefined) => {
   return l ? { url: l.url, expiresAt: l.expiresAt } : null;
 };
 
-type PhotoRow = { _id: Types.ObjectId; category: string; mediaKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
+type PhotoRow = { _id: Types.ObjectId; clientId?: string | null; category: string; mediaKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
 
 /** `withHistory` is for reviewers and admin: removal reason and flags. Field users get only the live photo data. */
 export async function presentPhoto(p: PhotoRow, names: Map<string, string>, opts: { withHistory: boolean; roles?: Map<string, string> }) {
   const [o, e] = await Promise.all([link(p.original), link(p.edited)]);
   return {
-    id: String(p._id), category: p.category, mediaKey: p.mediaKey ?? '', caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
+    id: String(p._id), clientId: p.clientId ?? null, category: p.category, mediaKey: p.mediaKey ?? '', caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
     url: o?.url ?? null, editedUrl: e?.url ?? null, hasEdited: !!p.edited, annotations: p.annotations ?? null,
     capturedAt: p.capturedAt ?? null, uploadedAt: p.createdAt ?? null, uploadedBy: p.uploadedBy ? (names.get(String(p.uploadedBy)) ?? null) : null,
     capturedByRole: p.uploadedBy ? (opts.roles?.get(String(p.uploadedBy)) ?? null) : null, source: p.source ?? null, device: p.device ?? null,
