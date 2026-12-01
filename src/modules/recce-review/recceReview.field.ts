@@ -11,7 +11,7 @@ import { Project } from '../projects/project.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import {
-  assertProjectOpen, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, getConfig, hasUsableGps, installationPending, isLivePhoto, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
+  assertProjectOpen, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, getConfig, hasUsableGps, installationPending, isLivePhoto, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
 import { byPhotoOrder, photoHistory, photoReviews, presentItem, versionHistory, compareVersions, compareQuery } from './recceReview.versions';
@@ -182,7 +182,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
       siteCode: s.siteCode, shopName: s.shopName ?? null, dealerName: s.dealerName ?? null, district: s.district ?? null, location: s.location ?? null,
       address: [s.address1, s.address2, s.address3, s.pincode].filter(Boolean).join(', '), contactPerson: s.contactPerson ?? null, mobile: s.mobile ?? null,
       mediaTypes: items.map((i) => ({ name: i.name, quantity: i.quantity ?? 1 })), assignedAt: s.assignedToAt ?? null, expectedBy: project?.targetDate ?? null,
-      status, progress: status === 'APPROVED' ? 100 : m.percent, photoCount: ph.length, missing: m.missing.length, reworkOpen: reworkBy.has(String(sub?._id)), version: sub?.currentVersion ?? 0, submissionId: sub ? String(sub._id) : null,
+      status, progress: shownPercent(status, m.percent), photoCount: ph.length, missing: m.missing.length, reworkOpen: reworkBy.has(String(sub?._id)), version: sub?.currentVersion ?? 0, submissionId: sub ? String(sub._id) : null,
     };
   });
   if (q.status) rows = rows.filter((r) => r.status === q.status);
@@ -220,7 +220,7 @@ export async function shopDetail(actor: Actor, siteId: string) {
     photos: presented,
     // The same photos, grouped under the board they belong to (size, quantity, installation, questions, photos, 2D, 3D together).
     ...nestBoards(items, presented),
-    progress: { percent: status === 'APPROVED' ? 100 : m.percent, required: m.required, done: m.done, missing: m.missing.map((x) => ({ ...x, label: x.category === 'DIMENSIONS' ? 'Width, height and quantity' : CATEGORY_LABEL[x.category as keyof typeof CATEGORY_LABEL] })) },
+    progress: { percent: shownPercent(status, m.percent), required: m.required, done: m.done, missing: m.missing.map((x) => ({ ...x, label: x.category === 'DIMENSIONS' ? 'Width, height and quantity' : CATEGORY_LABEL[x.category as keyof typeof CATEGORY_LABEL] })) },
     versions: versions.map((v) => ({ version: v.version, submittedAt: v.submittedAt, photoCount: v.photos.length })),
     reviews: reviews.map((r) => ({ versionNo: r.versionNo, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], decision: r.decision, comment: r.comment, reviewer: r.reviewer ? (reviewers.get(String(r.reviewer)) ?? null) : null, decidedAt: r.decidedAt ?? null })),
     reworks: reworks.map((r) => ({ id: String(r._id), versionNo: r.versionNo, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], kind: r.kind, status: r.status, instructions: r.instructions, requestedBy: requestedBy.get(String(r.requestedBy)) ?? null, requestedAt: r.createdAt, items: r.items.map((i) => ({ id: String(i._id), type: i.type, category: i.category ?? null, categoryLabel: i.category ? CATEGORY_LABEL[i.category as keyof typeof CATEGORY_LABEL] : null, mediaKey: i.mediaKey ?? '', photo: i.photo ? String(i.photo) : null, note: i.note ?? '', rejected: !!i.rejected, section: (i as { section?: string | null }).section ?? null, label: (i as { label?: string | null }).label ?? '', resolved: i.resolved })) })),
@@ -527,12 +527,9 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   if (!photos.length) throw AppError.badRequest('Add at least one photo before submitting');
   if (m.missing.length) throw new AppError(422, 'MISSING_EVIDENCE', 'Required photos or measurements are missing', m.missing.map((x) => ({ path: `${x.mediaName}.${x.category}`, message: x.category === 'DIMENSIONS' ? `${x.mediaName}: add width, height and quantity` : `${x.mediaName}: ${CATEGORY_LABEL[x.category as keyof typeof CATEGORY_LABEL]} is required` })));
 
-  // With GPS required by the configuration, every live photo of a required category needs usable coordinates.
-  if (cfg.requireGps) {
-    const need = new Set(items.flatMap((i) => requiredCategories(cfg, i, project.requirementType)));
-    const noGps = photos.filter((p) => need.has(p.category as never) && !hasUsableGps(p));
-    if (noGps.length) throw new AppError(422, 'GPS_REQUIRED', 'Required photos need a usable GPS location', noGps.map((p) => ({ path: `${p.mediaKey || 'photo'}.${p.category}`, message: `${CATEGORY_LABEL[p.category as keyof typeof CATEGORY_LABEL] ?? p.category}: GPS location is missing or unusable` })));
-  }
+  // Every live photo (every angle of every board) must carry a usable GPS location (latitude and longitude) before the recce can be submitted.
+  const noGps = photos.filter((p) => !hasUsableGps(p));
+  if (noGps.length) throw new AppError(422, 'GPS_REQUIRED', 'Every photo needs a usable GPS location (latitude and longitude)', noGps.map((p) => ({ path: `${p.mediaKey || 'photo'}.${p.category}`, message: `${CATEGORY_LABEL[p.category as keyof typeof CATEGORY_LABEL] ?? p.category}${p.mediaKey ? ` (${p.mediaKey})` : ''}: GPS location is missing or unusable. Retake the photo with location on` })));
 
   // Open rework must be answered: every replacement / extra photo it asked for needs a new draft photo.
   const reworks = sub.reworks.filter((r) => r.status === 'OPEN');

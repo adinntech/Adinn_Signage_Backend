@@ -92,6 +92,8 @@ describe('six photo categories and photo metadata', () => {
     expect(zero.source).toBe('GALLERY');
     expect((front.review as { status: string }).status).toBe('PENDING');
     expect(d.status).toBe('READY_TO_SUBMIT');
+    // Every photo needs a usable GPS to be submitted, so the 0,0 photo is removed again (the later tests submit this shop).
+    expect((await api().delete(`/api/v1/recce/shops/${ids.S1}/photos/${zero.id}`).set(as('VA'))).status).toBe(200);
   });
   it('rejects an unknown category or source', async () => {
     expect((await upload('VA', ids.S1, [meta('FRONT_VIEW')])).status).toBe(422);
@@ -127,12 +129,11 @@ describe('installation feasibility is required at submit', () => {
     const t = await api().get(`${base(ids.S1)}/activity`).set(as('VA'));
     expect(t.body.data.map((e: { type: string }) => e.type)).toContain('INSTALLATION_UPDATED');
   });
-  it('with GPS required, submit fails when a required photo has no usable GPS (and the shop stays editable)', async () => {
+  it('submit always fails when a photo has no usable GPS, whatever the GPS setting (and the shop stays editable)', async () => {
     await upload('VA', ids.S3, [meta('SHOP_FRONT', { lat: undefined, lng: undefined, gpsAccuracy: undefined }), meta('NAME_BOARD')]).expect(201);
     await put('VA', ids.S3, { installation: answers }).expect(200);
-    await RecceConfig.updateOne({ key: 'default' }, { requireGps: true });
-    const r = await submit('VA', ids.S3);
     await RecceConfig.updateOne({ key: 'default' }, { requireGps: false });
+    const r = await submit('VA', ids.S3);
     expect(r.status).toBe(422);
     expect(r.body.error.code).toBe('GPS_REQUIRED');
     expect(JSON.stringify(r.body.error.details)).toContain('SHOP_FRONT');

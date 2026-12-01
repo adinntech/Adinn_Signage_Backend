@@ -138,6 +138,9 @@ export function missingFor(cfg: Config, items: MediaItem[], photos: PhotoLite[],
   return { missing, required, done, percent: required ? Math.round((done / required) * 100) : live.length ? 100 : 0 };
 }
 
+/** The percentage a person sees: never 100 until the shop is APPROVED (a complete but unapproved shop shows 99). */
+export const shownPercent = (status: string, percent: number) => (status === 'APPROVED' ? 100 : Math.min(99, Math.max(0, percent)));
+
 /* ------------------------------------------------ installation feasibility ------------------------------------------------ */
 
 export type Installation = {
