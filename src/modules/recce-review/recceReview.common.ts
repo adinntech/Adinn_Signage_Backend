@@ -115,7 +115,11 @@ export function requiredCategories(cfg: Config, item: MediaItem, requirementType
   return rules.default ?? [];
 }
 
-type PhotoLite = { _id: Types.ObjectId; category: string; mediaKey?: string | null | undefined; state: string; supersededBy?: unknown };
+/** The seven angle photos of one board and how many of them a submit needs (any of them; the phone checks the same rule). */
+export const ANGLE_CATEGORIES: string[] = ['SHOP_FRONT', 'LEFT_SIDE', 'RIGHT_SIDE', 'BACK_VIEW', 'CLOSE_UP', 'LONG_SHOT', 'SURROUNDINGS'];
+export const MIN_ANGLES = 2;
+
+type PhotoLite ={ _id: Types.ObjectId; category: string; mediaKey?: string | null | undefined; state: string; supersededBy?: unknown };
 /** What is still missing for submit: required categories without a live photo, and missing dimensions where a measurement is required. */
 export function missingFor(cfg: Config, items: MediaItem[], photos: PhotoLite[], requirementType?: string | null) {
   const live = photos.filter((p) => p.state === 'DRAFT' || p.state === 'SUBMITTED');
@@ -124,9 +128,12 @@ export function missingFor(cfg: Config, items: MediaItem[], photos: PhotoLite[],
   let done = 0;
   for (const item of items) {
     const need = requiredCategories(cfg, item, requirementType);
+    // Any MIN_ANGLES of a board's seven angle photos are enough: when that many exist, the angle categories the config lists are met.
+    const have = new Set(live.filter((p) => ANGLE_CATEGORIES.includes(p.category) && (p.mediaKey === item.key || !p.mediaKey)).map((p) => p.category));
+    const anglesMet = have.size >= MIN_ANGLES;
     for (const c of need) {
       required++;
-      if (live.some((p) => p.category === c && (p.mediaKey === item.key || !p.mediaKey))) done++;
+      if ((anglesMet && ANGLE_CATEGORIES.includes(c)) || live.some((p) => p.category === c && (p.mediaKey === item.key || !p.mediaKey))) done++;
       else missing.push({ mediaKey: item.key, mediaName: item.name, category: c, label: c });
     }
     if (need.includes('MEASUREMENT')) {

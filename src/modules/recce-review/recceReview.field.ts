@@ -632,7 +632,10 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   if (unresolved.length) throw new AppError(422, 'REWORK_UNRESOLVED', 'The rework request is not answered yet', unresolved.map((message) => ({ path: 'rework', message })));
 
   // Installation feasibility: the five yes / no answers must be given. An unanswered field is never treated as NO.
-  const pending = installationPending(sub.installation as never);
+  // A shop whose boards carry their own installation requirement (method + site questions, checked on the phone) does not also
+  // need the old shop-level yes / no list.
+  const perBoard = items.some((i) => !!(i as { installationType?: string }).installationType);
+  const pending = perBoard ? [] : installationPending(sub.installation as never);
   if (pending.length) throw AppError.badRequest(`Installation feasibility is incomplete. Answer: ${pending.join(', ')}`, pending.map((f) => ({ path: `installation.${f}`, message: `${f} is not assessed` })));
 
   const prev = [...sub.versions].sort((a, b) => b.version - a.version)[0];

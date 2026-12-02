@@ -220,26 +220,19 @@ describe('the seven photos of a board: Front view, Left angle, Right angle, Back
     expect(now.requiredPhotos.default).toEqual(SEVEN_KEYS);
   });
 
-  it('with the seven required, a submit names each missing place by its label and passes once all seven exist with GPS', async () => {
+  it('with the seven configured, any two angles let a submit pass', async () => {
     const S3 = sites.S3!;
     expect((await putConfig({ requiredPhotos: { default: SEVEN_KEYS } })).status).toBe(200);
     await uploadTo(S3, ['SHOP_FRONT', 'LEFT_SIDE', 'RIGHT_SIDE', 'LONG_SHOT'].map((c) => metaOf(c))).expect(201);
     const d = await detailOf(S3);
     expect(d.mediaItems[0].required).toEqual(SEVEN_KEYS); // the board's required places, in the configured order
-    expect(d.progress.missing.map((x: { label: string }) => x.label)).toEqual(['Back view', 'Close-up', 'Surroundings']);
-    const refused = await submitShop(S3, 'k-seven-s3-first');
-    expect(refused.status).toBe(422);
-    expect(refused.body.error.code).toBe('MISSING_EVIDENCE');
-    expect(refused.body.error.details.map((x: { message: string }) => x.message)).toEqual([
-      'GSB Single Side: Back view is required', 'GSB Single Side: Close-up is required', 'GSB Single Side: Surroundings is required',
-    ]);
-    await uploadTo(S3, NEW_THREE.map((c) => metaOf(c))).expect(201);
-    expect((await detailOf(S3)).progress.missing).toEqual([]);
+    // Any two of the seven angles are enough (2026-12-02): four angles meet every angle place, nothing is reported missing.
+    expect(d.progress.missing).toEqual([]);
     const done = await submitShop(S3, 'k-seven-s3-second');
     expect(done.status).toBe(200);
     expect(done.body.data.version).toBe(1);
     const sent = (await detailOf(S3)).photos as P[];
-    expect(sent.map((p) => p.category).sort()).toEqual([...SEVEN_KEYS].sort());
+    expect(sent.map((p) => p.category).sort()).toEqual(['LEFT_SIDE', 'LONG_SHOT', 'RIGHT_SIDE', 'SHOP_FRONT']);
     expect(sent.every((p) => p.state === 'SUBMITTED' && p.lat != null && p.lng != null)).toBe(true);
   });
 
