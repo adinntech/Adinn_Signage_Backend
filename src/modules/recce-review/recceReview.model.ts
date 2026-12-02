@@ -26,6 +26,11 @@ export const PHOTO_CATEGORIES = [
   'SHOP_FRONT', 'NAME_BOARD', 'LEFT_SIDE', 'RIGHT_SIDE', 'MEASUREMENT', 'MOUNTING_AREA', 'ELECTRICAL', 'EXISTING_BOARD', 'OBSTRUCTION', 'ADDITIONAL',
   // Mobile field flow (2026-11-21): the six GPS-tagged photos. SHOP_FRONT stays the "Front View" photo.
   'SIDE_VIEW', 'LONG_SHOT', 'ANNOTATED_VIEW', 'LOCATION_VIEW', 'ACCESS_PATH',
+  // The seven photos of one board (2026-12-02): Front view, Left angle, Right angle, Back view, Close-up, Long shot, Surroundings.
+  // Four of them reuse the keys above (SHOP_FRONT, LEFT_SIDE, RIGHT_SIDE, LONG_SHOT: only their labels changed). These three are NEW.
+  // Values are only ever ADDED, never removed, renamed or re-meant: stored photos, versions, reviews, marks and rework items point at these keys,
+  // and a draft save validates every stored photo against this list.
+  'BACK_VIEW', 'CLOSE_UP', 'SURROUNDINGS',
   // Pictures the phone draws from the board's size (2026-11-27): the 2D drawing and the 3D view. One of each per board, stored with that board.
   'DRAWING_2D', 'VIEW_3D',
 ] as const;
@@ -33,14 +38,18 @@ export type PhotoCategory = (typeof PHOTO_CATEGORIES)[number];
 /** The generated pictures of a board. They are not site photos: no GPS check, and they do not count against `maxPhotos`. */
 export const RENDER_CATEGORIES = ['DRAWING_2D', 'VIEW_3D'] as const;
 export const isRenderCategory = (c?: string | null) => (RENDER_CATEGORIES as readonly string[]).includes(c ?? '');
+/**
+ * The name shown for each category on the web, the phone and in rework / chat text. The seven photos of a board carry exactly the names the
+ * phone's SignageCatalog.photoLabels uses (same spelling and case), so every screen reads the same.
+ */
 export const CATEGORY_LABEL: Record<PhotoCategory, string> = {
-  SHOP_FRONT: 'Full Shop Front View', NAME_BOARD: 'Shop Name Board', LEFT_SIDE: 'Left Side View', RIGHT_SIDE: 'Right Side View',
+  SHOP_FRONT: 'Front view', NAME_BOARD: 'Shop Name Board', LEFT_SIDE: 'Left angle', RIGHT_SIDE: 'Right angle',
   MEASUREMENT: 'Measurement View', MOUNTING_AREA: 'Mounting Area', ELECTRICAL: 'Electrical Connection', EXISTING_BOARD: 'Existing Board',
   OBSTRUCTION: 'Obstruction / Site Issue', ADDITIONAL: 'Additional Photo',
-  SIDE_VIEW: 'Side View', LONG_SHOT: 'Long Shot', ANNOTATED_VIEW: 'Annotated View', LOCATION_VIEW: 'Location View', ACCESS_PATH: 'Access Path',
+  SIDE_VIEW: 'Side View', LONG_SHOT: 'Long shot', ANNOTATED_VIEW: 'Annotated View', LOCATION_VIEW: 'Location View', ACCESS_PATH: 'Access Path',
+  BACK_VIEW: 'Back view', CLOSE_UP: 'Close-up', SURROUNDINGS: 'Surroundings',
   DRAWING_2D: '2D Drawing', VIEW_3D: '3D Preview',
-};
-export const PHOTO_SOURCES = ['LIVE_CAMERA', 'GALLERY'] as const;
+};export const PHOTO_SOURCES = ['LIVE_CAMERA', 'GALLERY'] as const;
 export type PhotoSource = (typeof PHOTO_SOURCES)[number];
 
 /** Installation feasibility. An unanswered field is NOT_ASSESSED, never NO. */
@@ -278,6 +287,12 @@ const submissionSchema = new Schema(
     notes: { type: String, default: '', maxlength: 2000 },
     /** Installation feasibility (draft, editable while the shop is open). Copied into each version at submit. */
     installation: { type: installationSchema },
+    /**
+     * Phone-only detail of each board (per-unit data, photo markings): { [boardKey]: { v, data, updatedAt, updatedBy } }.
+     * Kept outside mediaItems so versions, audit, review reads and old app builds never see or erase it.
+     * select:false: only shopDetail asks for it with '+boardDetails'.
+     */
+    boardDetails: { type: Schema.Types.Mixed, select: false },
     photos: { type: [photoSchema], default: [] },
     versions: { type: [versionSchema], default: [] },
     reviews: { type: [reviewSchema], default: [] },

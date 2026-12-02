@@ -23,6 +23,37 @@ import { nestBoards } from './recceReview.boards';
 export const siteParam = z.object({ siteId: objectId });
 export const photoParam = siteParam.extend({ photoId: objectId });
 const text = (n: number) => z.string().trim().max(n);
+
+/** Limits of the phone-only detail of one board (see boardDetails in the model). Exceeding one is a 422, never a silent cut. */
+export const DETAILS_LIMITS = { boardBytes: 64 * 1024, requestBytes: 480 * 1024, depth: 8, string: 500, array: 300, key: /^[A-Za-z0-9_-]{1,80}$/ } as const;
+const sizeOf = (v: unknown) => JSON.stringify(v).length;
+/** First rule broken by the data (depth, key shape, string and array size), or null. Stops going deeper than the limit, so it cannot overflow the stack. */
+function detailsProblem(v: unknown, depth: number): string | null {
+  if (typeof v === 'string') return v.length > DETAILS_LIMITS.string ? `A text is longer than ${DETAILS_LIMITS.string} characters` : null;
+  if (Array.isArray(v)) {
+    if (v.length > DETAILS_LIMITS.array) return `A list has more than ${DETAILS_LIMITS.array} items`;
+    if (depth > DETAILS_LIMITS.depth) return `Nested deeper than ${DETAILS_LIMITS.depth} levels`;
+    for (const x of v) { const p = detailsProblem(x, depth + 1); if (p) return p; }
+    return null;
+  }
+  if (v && typeof v === 'object') {
+    if (depth > DETAILS_LIMITS.depth) return `Nested deeper than ${DETAILS_LIMITS.depth} levels`;
+    for (const [k, x] of Object.entries(v)) {
+      if (!DETAILS_LIMITS.key.test(k)) return `Key "${k.slice(0, 30)}" is not allowed (letters, digits, _ and - only, 1 to 80 characters)`;
+      const p = detailsProblem(x, depth + 1);
+      if (p) return p;
+    }
+  }
+  return null;
+}
+const detailsBody = z
+  .object({ v: z.number().int().min(1).max(99), data: z.record(z.string(), z.unknown()) })
+  .superRefine((d, ctx) => {
+    const problem = detailsProblem(d.data, 1);
+    if (problem) return ctx.addIssue({ code: 'custom', path: ['data'], message: problem });
+    if (sizeOf(d.data) > DETAILS_LIMITS.boardBytes) ctx.addIssue({ code: 'custom', path: ['data'], message: 'Too much detail for one board (64 KB at most)' });
+  });
+
 export const mediaItemBody = z.object({
   key: z.string().trim().min(1).max(20).regex(/^[a-z0-9_-]+$/i),
   name: z.string().trim().min(1).max(80),
@@ -45,6 +76,8 @@ export const mediaItemBody = z.object({
     .record(z.string().regex(/^[a-z0-9_]{1,50}$/), z.union([text(300), z.number(), z.boolean()]))
     .refine((o) => Object.keys(o).length <= 60, 'Too many answers')
     .optional(),
+  /** Phone-only data of this board, stored apart from the board (absent = keep what is stored, null = delete it). */
+  details: detailsBody.nullable().optional(),
 });
 const tri = z.enum(TRI_STATES);
 const list = (n: number, each: number) => z.array(z.string().trim().min(1).max(each)).max(n);
@@ -56,7 +89,9 @@ export const installationBody = z.object({
   accessRestrictions: list(10, 100).optional(), obstruction: text(300).optional(), roadsideConstraints: text(300).optional(), safetyNotes: text(500).optional(),
   additionalEquipment: list(20, 100).optional(), notes: text(500).optional(),
 });
-export const draftBody = z.object({ mediaItems: z.array(mediaItemBody).min(1).max(12).optional(), notes: text(2000).optional(), installation: installationBody.optional() }).refine((b) => b.mediaItems || b.notes !== undefined || b.installation, 'Nothing to save');
+export const draftBody = z.object({ mediaItems: z.array(mediaItemBody).min(1).max(12).optional(), notes: text(2000).optional(), installation: installationBody.optional() })
+  .refine((b) => b.mediaItems || b.notes !== undefined || b.installation, 'Nothing to save')
+  .refine((b) => (b.mediaItems ?? []).reduce((n, i) => n + (i.details ? sizeOf(i.details.data) : 0), 0) <= DETAILS_LIMITS.requestBytes, { message: 'Too much detail in one save (480 KB at most)', path: ['mediaItems'] });
 export const photoMeta = z.object({
   clientId: z.string().trim().min(8).max(80).optional(),
   category: z.enum(PHOTO_CATEGORIES),
@@ -74,9 +109,27 @@ export const photoMeta = z.object({
 });
 export const photoPatch = z.object({ category: z.enum(PHOTO_CATEGORIES).optional(), mediaKey: z.string().trim().max(20).optional(), caption: text(300).optional(), order: z.coerce.number().int().min(0).max(1000).optional() });
 export const reorderBody = z.object({ ids: z.array(objectId).min(1).max(100) });
+/** Every key at every depth of a mark is a plain word (no "$" or "."), so it is safe to store as a Mongo field name. */
+const safeMarkKeys = (v: unknown, depth = 0): boolean => {
+  if (depth > 6) return false;
+  if (Array.isArray(v)) return v.every((x) => safeMarkKeys(x, depth + 1));
+  if (v && typeof v === 'object') return Object.entries(v).every(([k, x]) => /^[A-Za-z0-9_-]{1,40}$/.test(k) && safeMarkKeys(x, depth + 1));
+  return true;
+};
+const MAX_MARKS_BYTES = 256 * 1024;
+/**
+ * The marks of one photo. The phone sends its own vector shapes (type is any short word: rectangle, freehand, arrow, text ...; color is
+ * a string or a number; extra fields such as points / rotation / itemId travel along), the older shape (rect / line / arrow / text / measure
+ * with x, y, w, h, x2, y2) stays valid. At most 200 marks and 256 KB in all.
+ */
 export const annotationBody = z.object({
-  annotations: z.array(z.object({ type: z.enum(['rect', 'line', 'arrow', 'text', 'measure']), x: z.number(), y: z.number(), w: z.number().optional(), h: z.number().optional(), x2: z.number().optional(), y2: z.number().optional(), text: z.string().max(200).optional(), color: z.string().max(20).optional() })).max(200),
-});
+  annotations: z.array(z.object({
+    type: z.string().trim().min(1).max(30),
+    x: z.number().optional(), y: z.number().optional(),
+    color: z.union([z.string().max(20), z.number()]).optional(),
+  }).passthrough()).max(200),
+}).refine((b) => JSON.stringify(b.annotations).length <= MAX_MARKS_BYTES, { message: 'The marks of one photo can be at most 256 KB', path: ['annotations'] })
+  .refine((b) => safeMarkKeys(b.annotations), { message: 'The marks contain a field name that is not allowed', path: ['annotations'] });
 export const removeBody = z.object({ reason: z.string().trim().min(3, 'Give a reason').max(300) });
 export const submitBody = z.object({ idempotencyKey: z.string().trim().min(8).max(80), notes: text(2000).optional() });
 export const messageBody = z.object({ body: z.string().trim().min(1).max(2000) });
@@ -195,8 +248,9 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
 
 export async function shopDetail(actor: Actor, siteId: string) {
   const site = await mySite(actor, siteId);
-  const [project, cfg, sub] = await Promise.all([projectOf(site.project), getConfig(), RecceSubmission.findOne({ site: site._id }).lean()]);
+  const [project, cfg, sub] = await Promise.all([projectOf(site.project), getConfig(), RecceSubmission.findOne({ site: site._id }).select('+boardDetails').lean()]);
   const items = (sub?.mediaItems?.length ? sub.mediaItems : seedItems(site)) as unknown as MediaItem[];
+  const stored = (sub?.boardDetails ?? {}) as Record<string, { v: number; data: unknown; updatedAt: Date } | undefined>;
   const photos = (sub?.photos ?? []).filter(isLivePhoto).sort(byPhotoOrder);
   const [names, roles] = await Promise.all([nameMap(photos.map((p) => p.uploadedBy)), roleMap(photos.map((p) => p.uploadedBy))]);
   const m = missingFor(cfg, items, photos.map((p) => ({ _id: p._id, category: p.category, mediaKey: p.mediaKey, state: p.state })), project.requirementType);
@@ -214,7 +268,7 @@ export async function shopDetail(actor: Actor, siteId: string) {
     address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null,
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), expectedBy: project.targetDate ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
     submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || (EDITABLE as string[]).includes(sub.status), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
-    mediaItems: items.map((i) => ({ ...presentItem(i), required: requiredCatsOf(cfg, i, project.requirementType) })), notes: sub?.notes ?? '',
+    mediaItems: items.map((i) => ({ ...presentItem(i), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
     installation: presentInstallation(sub?.installation as never), installationPending: installationPending(sub?.installation as never),
     categories: PHOTO_CATEGORIES.map((c) => ({ key: c, label: CATEGORY_LABEL[c] })),
     photos: presented,
@@ -242,6 +296,31 @@ export const shopMarkRead = async (actor: Actor, siteId: string) => markThreadRe
 
 /* ------------------------------------------------ draft: measurements, notes ------------------------------------------------ */
 
+/**
+ * Stores the phone-only details of the boards in ONE atomic update (the server stamps the time and the person itself).
+ * `details` absent: the stored blob stays; null: it is deleted; an object: it replaces that board's blob. A board that left the list loses its blob.
+ * Returns a size note for the audit log (never the blob itself), or null when nothing about details was sent or removed.
+ */
+async function saveBoardDetails(sub: { _id: Types.ObjectId }, items: z.infer<typeof mediaItemBody>[], keysBefore: string[], actor: Actor) {
+  const now = new Date();
+  const $set: Record<string, unknown> = {};
+  const $unset: Record<string, ''> = {};
+  let bytes = 0;
+  for (const i of items) {
+    if (i.details) { $set[`boardDetails.${i.key}`] = { v: i.details.v, data: i.details.data, updatedAt: now, updatedBy: oid(actor.id) }; bytes += sizeOf(i.details.data); }
+    else if (i.details === null) $unset[`boardDetails.${i.key}`] = '';
+  }
+  const kept = new Set(items.map((i) => i.key));
+  for (const k of keysBefore) if (!kept.has(k)) $unset[`boardDetails.${k}`] = '';
+  const update: Record<string, unknown> = {};
+  if (Object.keys($set).length) update.$set = $set;
+  if (Object.keys($unset).length) update.$unset = $unset;
+  if (!Object.keys(update).length) return null;
+  const res = await RecceSubmission.updateOne({ _id: sub._id, status: { $in: EDITABLE } }, update);
+  if (!res.matchedCount) throw AppError.conflict('This shop cannot be changed now');
+  return `${Object.keys($set).length} board(s) saved, ${bytes} bytes; ${Object.keys($unset).length} removed`;
+}
+
 export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typeof draftBody>) {
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
@@ -260,7 +339,8 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     const used = new Set(sub.photos.filter((p) => isLivePhoto(p) && p.mediaKey).map((p) => p.mediaKey as string));
     const lost = [...used].filter((k) => !keys.includes(k));
     if (lost.length) throw AppError.conflict('A media type that has photos cannot be removed. Delete or move its photos first.');
-    sub.set('mediaItems', input.mediaItems);
+    // `details` never goes into mediaItems (versions, audit and old app builds stay as they were): it is stored apart, below.
+    sub.set('mediaItems', input.mediaItems.map(({ details: _details, ...board }) => board));
   }
   if (input.notes !== undefined) sub.notes = input.notes;
   if (input.installation) {
@@ -270,7 +350,8 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     sub.set('installation', merged);
   }
   await sub.save();
-  if (input.mediaItems || input.notes !== undefined) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: input.mediaItems ? 'MEASUREMENT_UPDATED' : 'DRAFT_SAVED', changes: [{ field: 'draft', oldValue: before, newValue: { mediaItems: sub.mediaItems.map((i) => i.toObject()), notes: sub.notes } }] });
+  const detailsNote = input.mediaItems ? await saveBoardDetails(sub, input.mediaItems, before.mediaItems.map((i) => i.key), actor) : null;
+  if (input.mediaItems || input.notes !== undefined) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: input.mediaItems ? 'MEASUREMENT_UPDATED' : 'DRAFT_SAVED', changes: [{ field: 'draft', oldValue: before, newValue: { mediaItems: sub.mediaItems.map((i) => i.toObject()), notes: sub.notes } }, ...(detailsNote ? [{ field: 'boardDetails', oldValue: null, newValue: detailsNote }] : [])] });
   if (input.installation) {
     const after = presentInstallation(sub.installation as never) as Record<string, unknown>;
     const was = installBefore as Record<string, unknown>;
@@ -461,15 +542,22 @@ export async function annotatePhoto(actor: Actor, siteId: string, photoId: strin
     const project = await projectOf(site.project);
     file = await storeEmbeddedFile({ category: 'RECCE_SHOP_PHOTO', clientName: (await clientNameFor(project)) ?? 'Client', folderKey: `${project.code}_${site.siteCode}`, file: edited, actor, owner: { entity: 'RecceSubmission', id: sub._id } });
   }
-  const old = photo.edited as unknown as StoredFile | undefined;
+  // No marked picture and no marks left = the person removed every mark: the marked copy goes, the original stays as it was.
+  const clear = !file && input.annotations.length === 0;
+  let old: StoredFile | undefined;
   try {
-    const r = await RecceSubmission.updateOne(draftPhotoOf(sub._id, photo._id), { $set: { 'photos.$.annotations': input.annotations, ...(file ? { 'photos.$.edited': file } : {}) } });
-    if (!r.matchedCount) throw AppError.conflict('This photo can no longer be edited. Reload and try again.');
+    // The document as it was BEFORE this write tells which marked file this write replaced (two quick re-marks never leave an orphan).
+    const before = await RecceSubmission.findOneAndUpdate(draftPhotoOf(sub._id, photo._id), {
+      $set: { 'photos.$.annotations': input.annotations, ...(file ? { 'photos.$.edited': file } : {}) },
+      ...(clear ? { $unset: { 'photos.$.edited': '' } } : {}),
+    }, { projection: { photos: { $elemMatch: { _id: photo._id } } } }).lean();
+    if (!before) throw AppError.conflict('This photo can no longer be edited. Reload and try again.');
+    old = (before.photos?.[0] as { edited?: StoredFile } | undefined)?.edited;
   } catch (e) {
     if (file) await discardStoredFiles([file]);
     throw e;
   }
-  if (file && old?.key) await eraseStoredFile(old, actor, { entity: 'RecceSubmission', id: sub._id });
+  if ((file || clear) && old?.key) await eraseStoredFile(old, actor, { entity: 'RecceSubmission', id: sub._id });
   await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: 'PHOTO_ANNOTATED', photo: photo._id, mediaKey: photo.mediaKey ?? undefined });
   return shopDetail(actor, siteId);
 }

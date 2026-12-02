@@ -168,7 +168,7 @@ describe('a stage that approved changes its decision', () => {
     const side = await photoId('CS', sub, 'SIDE_VIEW');
     // the same request the review screen sends for "Send 2 rejected photos back"
     const r = await api().post(`${BASE}/recce-review/submissions/${sub}/decision`).set(as('CS')).send({
-      stage: 'CS', decision: 'REWORK', versionNo: 1, comment: 'Photos rejected: Full Shop Front View, Side View', checklist: [],
+      stage: 'CS', decision: 'REWORK', versionNo: 1, comment: 'Photos rejected: Front view, Side View', checklist: [],
       items: [{ type: 'REPLACE_PHOTO', photo: front, note: 'Board is cut off', rejected: true }, { type: 'REPLACE_PHOTO', photo: side, note: 'Too dark', rejected: true }],
     });
     expect(r.status).toBe(200);

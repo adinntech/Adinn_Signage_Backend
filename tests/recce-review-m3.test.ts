@@ -127,7 +127,7 @@ describe('system events in the shop thread and the notifications that go with th
     const msgs = (await thread('VA', ids.S1)).body.data;
     expect(cardsOf(msgs)).toEqual(['Shop Recce Submitted:', 'Recce Review Update:Client Servicing approved', 'Recce Review Update:Rework required']);
     const card = msgs[2];
-    expect(card.card.lines.find((l: { label: string }) => l.label === 'Rework items').value).toContain('Full Shop Front View');
+    expect(card.card.lines.find((l: { label: string }) => l.label === 'Rework items').value).toContain('Front view');
     expect(card.refs).toEqual(expect.arrayContaining([{ type: 'PHOTO', id: frontId }, { type: 'VERSION', id: '1' }]));
     expect(msgs[0].refs).toEqual([{ type: 'VERSION', id: '1' }]);
   });
