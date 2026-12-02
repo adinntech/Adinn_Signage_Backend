@@ -89,7 +89,7 @@ export const installationBody = z.object({
   accessRestrictions: list(10, 100).optional(), obstruction: text(300).optional(), roadsideConstraints: text(300).optional(), safetyNotes: text(500).optional(),
   additionalEquipment: list(20, 100).optional(), notes: text(500).optional(),
 });
-export const draftBody = z.object({ mediaItems: z.array(mediaItemBody).min(1).max(12).optional(), notes: text(2000).optional(), installation: installationBody.optional() })
+export const draftBody = z.object({ mediaItems: z.array(mediaItemBody).max(12).optional(), notes: text(2000).optional(), installation: installationBody.optional() })
   .refine((b) => b.mediaItems || b.notes !== undefined || b.installation, 'Nothing to save')
   .refine((b) => (b.mediaItems ?? []).reduce((n, i) => n + (i.details ? sizeOf(i.details.data) : 0), 0) <= DETAILS_LIMITS.requestBytes, { message: 'Too much detail in one save (480 KB at most)', path: ['mediaItems'] });
 export const photoMeta = z.object({
@@ -226,7 +226,8 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
     const sub = subBy.get(String(s._id)) ?? null;
     const project = projects.get(String(s.project))!;
     const ph = (sub?.photos ?? []).filter(isLivePhoto);
-    const items = sub?.mediaItems?.length ? (sub.mediaItems as unknown as MediaItem[]) : seedItems(s);
+    // A started shop shows exactly what is stored (an empty list = every media type removed); only a shop not started yet shows the seed.
+    const items = sub ? ((sub.mediaItems ?? []) as unknown as MediaItem[]) : seedItems(s);
     const m = missingFor(cfg, items, ph.map((p) => ({ _id: p._id, category: p.category, mediaKey: p.mediaKey, state: p.state })), project?.requirementType);
     const draftCount = ph.filter((p) => p.state === 'DRAFT').length;
     const status = displayStatus(sub, draftCount, m.missing.length === 0);
@@ -249,7 +250,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
 export async function shopDetail(actor: Actor, siteId: string) {
   const site = await mySite(actor, siteId);
   const [project, cfg, sub] = await Promise.all([projectOf(site.project), getConfig(), RecceSubmission.findOne({ site: site._id }).select('+boardDetails').lean()]);
-  const items = (sub?.mediaItems?.length ? sub.mediaItems : seedItems(site)) as unknown as MediaItem[];
+  const items = (sub ? (sub.mediaItems ?? []) : seedItems(site)) as unknown as MediaItem[];
   const stored = (sub?.boardDetails ?? {}) as Record<string, { v: number; data: unknown; updatedAt: Date } | undefined>;
   const photos = (sub?.photos ?? []).filter(isLivePhoto).sort(byPhotoOrder);
   const [names, roles] = await Promise.all([nameMap(photos.map((p) => p.uploadedBy)), roleMap(photos.map((p) => p.uploadedBy))]);
@@ -328,6 +329,7 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
   assertEditable(sub.status);
   const before = { mediaItems: sub.mediaItems.map((i) => i.toObject()), notes: sub.notes };
   const installBefore = presentInstallation(sub.installation as never);
+  let droppedPhotos: typeof sub.photos = [] as never;
   if (input.mediaItems) {
     const keys = input.mediaItems.map((i) => i.key);
     if (new Set(keys).size !== keys.length) throw AppError.badRequest('Each media type needs its own key');
@@ -335,10 +337,16 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     if (new Set(numbers).size !== numbers.length) throw AppError.badRequest('Two boards have the same number');
     // The media type / installation of a board must be one the catalog offers (checked only when it changed: an older draft can be saved again as it is).
     await assertBoardRefs(input.mediaItems, sub.mediaItems.map((i) => i.toObject()) as never);
-    // A media type that already has photos cannot be dropped, or those photos would be orphaned.
-    const used = new Set(sub.photos.filter((p) => isLivePhoto(p) && p.mediaKey).map((p) => p.mediaKey as string));
-    const lost = [...used].filter((k) => !keys.includes(k));
-    if (lost.length) throw AppError.conflict('A media type that has photos cannot be removed. Delete or move its photos first.');
+    // A removed media type takes its DRAFT photos with it (same save, so they cannot orphan or revive it). Submitted photos belong
+    // to an earlier version: such a media type cannot be dropped.
+    const lost = new Set(sub.photos.filter((p) => isLivePhoto(p) && p.mediaKey && !keys.includes(p.mediaKey)).map((p) => p.mediaKey as string));
+    if (sub.photos.some((p) => p.state === 'SUBMITTED' && lost.has(p.mediaKey as string))) {
+      throw AppError.conflict('A media type with submitted photos cannot be removed. Remove its submitted photos (with a reason) first.');
+    }
+    if (lost.size) {
+      droppedPhotos = sub.photos.filter((p) => p.state === 'DRAFT' && lost.has(p.mediaKey as string)) as never;
+      sub.set('photos', sub.photos.filter((p) => !(p.state === 'DRAFT' && lost.has(p.mediaKey as string))));
+    }
     // `details` never goes into mediaItems (versions, audit and old app builds stay as they were): it is stored apart, below.
     sub.set('mediaItems', input.mediaItems.map(({ details: _details, ...board }) => board));
   }
@@ -350,6 +358,14 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     sub.set('installation', merged);
   }
   await sub.save();
+  if (droppedPhotos.length) {
+    // A stored file may serve several photos (one view for many angles): erase only files no remaining photo uses.
+    const inUse = new Set(sub.photos.flatMap((p) => [(p.original as unknown as StoredFile | undefined)?.key, (p.edited as unknown as StoredFile | undefined)?.key]).filter(Boolean));
+    for (const p of droppedPhotos) {
+      for (const f of [p.original, p.edited] as unknown as (StoredFile | undefined)[]) if (f?.key && !inUse.has(f.key)) await eraseStoredFile(f, actor, { entity: 'RecceSubmission', id: sub._id });
+      await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: 'PHOTO_DELETED', photo: p._id, mediaKey: p.mediaKey ?? undefined, reason: 'Media type removed', changes: [{ field: 'category', oldValue: p.category, newValue: null }] });
+    }
+  }
   const detailsNote = input.mediaItems ? await saveBoardDetails(sub, input.mediaItems, before.mediaItems.map((i) => i.key), actor) : null;
   if (input.mediaItems || input.notes !== undefined) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: input.mediaItems ? 'MEASUREMENT_UPDATED' : 'DRAFT_SAVED', changes: [{ field: 'draft', oldValue: before, newValue: { mediaItems: sub.mediaItems.map((i) => i.toObject()), notes: sub.notes } }, ...(detailsNote ? [{ field: 'boardDetails', oldValue: null, newValue: detailsNote }] : [])] });
   if (input.installation) {
@@ -612,6 +628,7 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   const photos = sub.photos.filter(isLivePhoto).sort(byPhotoOrder);
   const items = sub.mediaItems as unknown as MediaItem[];
   const m = missingFor(cfg, items, photos.map((p) => ({ _id: p._id, category: p.category, mediaKey: p.mediaKey, state: p.state })), project.requirementType);
+  if (!items.length) throw AppError.badRequest('Add at least one media type before submitting');
   if (!photos.length) throw AppError.badRequest('Add at least one photo before submitting');
   if (m.missing.length) throw new AppError(422, 'MISSING_EVIDENCE', 'Required photos or measurements are missing', m.missing.map((x) => ({ path: `${x.mediaName}.${x.category}`, message: x.category === 'DIMENSIONS' ? `${x.mediaName}: add width, height and quantity` : `${x.mediaName}: ${CATEGORY_LABEL[x.category as keyof typeof CATEGORY_LABEL]} is required` })));
 
