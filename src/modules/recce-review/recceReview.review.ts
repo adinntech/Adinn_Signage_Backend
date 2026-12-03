@@ -12,8 +12,9 @@ import { Vendor } from '../vendors/vendor.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import {
-  assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, getConfig, logEvent, MONITOR_ROLES, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
+  assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, getConfig, link, logEvent, MONITOR_ROLES, flatItems, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
+import { hasUnits, overrideUnits, presentShopUnits, reopenUnits } from './recceReview.units';
 import { OPEN_STAGE } from './recceReview.field';
 import { nestBoards } from './recceReview.boards';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
@@ -35,7 +36,8 @@ export const decideBody = z.object({
   stage: z.enum(REVIEW_STAGES), decision: z.enum(['APPROVE', 'REJECT', 'REWORK', 'ADDITIONAL']), versionNo: z.coerce.number().int().min(1),
   comment: z.string().trim().max(2000).default(''), checklist: checklistBody,
   reason: z.string().trim().max(2000).optional(), // rejection reason or admin override reason
-  items: z.array(z.object({ type: z.enum(REWORK_ITEM_TYPES), category: z.enum(PHOTO_CATEGORIES).optional(), mediaKey: z.string().max(20).optional(), photo: objectId.optional(), note: z.string().trim().max(500).optional(), rejected: z.boolean().optional() })).max(30).default([]),
+  rejectMode: z.enum(['PHOTO', 'MEASUREMENT', 'BOTH']).optional(), // Project Tracking: what was rejected
+  items: z.array(z.object({ type: z.enum(REWORK_ITEM_TYPES), category: z.enum(PHOTO_CATEGORIES).optional(), mediaKey: z.string().max(40).optional(), photo: objectId.optional(), note: z.string().trim().max(500).optional(), rejected: z.boolean().optional() })).max(30).default([]),
 });
 /** A stage that approved changes its answer: Reject, Rework or More photos, always with a written reason (min 5 characters). */
 export const changeDecisionBody = decideBody.extend({ decision: z.enum(['REJECT', 'REWORK', 'ADDITIONAL']) });
@@ -87,7 +89,7 @@ function assertStageRights(actor: Actor, stage: ReviewStage) {
 /** A decision in words, for a notification: "Client Servicing (CS) — rejected". */
 const DECISION_WORD: Record<string, string> = { APPROVE: 'approved', REJECT: 'rejected', REWORK: 'asked for rework', ADDITIONAL: 'asked for more photos' };
 
-async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmission>, info: { versionNo: number; stage: ReviewStage; decision: string; comment: string; title: string; tone: string; extra?: { label: string; value: string }[]; refs?: { type: string; id: string }[]; /** both stages approved: `notifyFinalApproval` tells the review teams, so they are not told twice */ finalApproved?: boolean }) {
+export async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmission>, info: { versionNo: number; stage: ReviewStage; decision: string; comment: string; title: string; tone: string; extra?: { label: string; value: string }[]; refs?: { type: string; id: string }[]; /** both stages approved: `notifyFinalApproval` tells the review teams, so they are not told twice */ finalApproved?: boolean }) {
   const site = await Site.findById(sub.site).select('shopName siteCode').lean();
   const p = await Project.findById(sub.project).select('code client clientDetails').lean();
   const who = (await User.findById(actor.id).select('name').lean())?.name ?? STAGE_LABEL[info.stage];
@@ -108,7 +110,7 @@ async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmiss
  * Every required stage has approved: besides the recce person (told by afterDecision), the people of every stage hear that the shop is
  * complete. The person who made the last decision is never notified (notify skips the actor).
  */
-async function notifyFinalApproval(actor: Actor, sub: InstanceType<typeof RecceSubmission>, versionNo: number, stages: ReviewStage[]) {
+export async function notifyFinalApproval(actor: Actor, sub: InstanceType<typeof RecceSubmission>, versionNo: number, stages: ReviewStage[]) {
   const [site, p] = await Promise.all([Site.findById(sub.site).select('shopName siteCode').lean(), Project.findById(sub.project).select('code client clientDetails').lean()]);
   const people = (await Promise.all(REVIEW_STAGES.map((s) => stageRecipients(s, sub.project, sub.reviewers?.[s] ?? null)))).flat().filter((id) => String(id) !== String(sub.assignee));
   const clientName = p ? await clientNameFor(p) : null;
@@ -223,7 +225,8 @@ export async function workspace(actor: Actor, id: string) {
   const reworks = [...doc.reworks].sort(byTime);
   // Reviewers never see another person's drafts, only what was submitted (including photos later superseded or removed, with history).
   const photos = doc.photos.filter((p) => p.state !== 'DRAFT').sort(byPhotoOrder);
-  const names = await nameMap([...photos.flatMap((p) => [p.uploadedBy, p.removedBy]), ...reviews.map((r) => r.reviewer), ...reviews.flatMap((r) => (r.history ?? []).map((h) => h.reviewer)),...versions.map((v) => v.submittedBy), ...reworks.map((r) => r.requestedBy), ...doc.marks.flatMap((m) => [m.reviewer, ...(m.history ?? []).map((h) => h.reviewer)]), sub.assignee, sub.reviewers?.OPS, sub.reviewers?.CS]);
+  const itemReviews = doc.itemReviews ?? [];
+  const names = await nameMap([...photos.flatMap((p) => [p.uploadedBy, p.removedBy]), ...reviews.map((r) => r.reviewer), ...reviews.flatMap((r) => (r.history ?? []).map((h) => h.reviewer)),...versions.map((v) => v.submittedBy), ...reworks.map((r) => r.requestedBy), ...itemReviews.map((i) => i.reviewer), ...doc.marks.flatMap((m) => [m.reviewer, ...(m.history ?? []).map((h) => h.reviewer)]), sub.assignee, sub.reviewers?.OPS, sub.reviewers?.CS]);
   const roles = await roleMap(photos.map((p) => p.uploadedBy));
   const mine = stageOf(actor.role);
   const cur = versions.at(-1);
@@ -234,12 +237,14 @@ export async function workspace(actor: Actor, id: string) {
   const myTurn = !!mine && !!cur && (REVIEWABLE as string[]).includes(sub.status) && myDecision === 'PENDING';
   const myApproved = !!mine && CHANGEABLE.includes(sub.status) && myDecision === 'APPROVED';
   const projectOpen = !CLOSED_PROJECT.includes(String(project.status));
-  const dec = (r: (typeof reviews)[number]) => ({ stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], decision: r.decision, reviewer: r.reviewer ? (names.get(String(r.reviewer)) ?? null) : null, decidedAt: r.decidedAt ?? null, comment: r.comment, checklist: r.checklist, override: r.override?.reason ? { reason: r.override.reason, by: names.get(String(r.override.by)) ?? null } : null, history: (r.history ?? []).map((h) => ({ decision: h.decision ?? null, reviewer: h.reviewer ? (names.get(String(h.reviewer)) ?? null) : null, decidedAt: h.decidedAt ?? null, comment: h.comment ?? '', changedAt: h.changedAt ?? null })) });
+  // Rejection voice notes (Project Tracking): a short-lived link per review that has one.
+  const voice = new Map(await Promise.all(reviews.filter((r) => r.voiceNote?.key).map(async (r) => [String(r._id), (await link(r.voiceNote as never))?.url ?? null] as const)));
+  const dec = (r: (typeof reviews)[number]) => ({ rejectMode: r.rejectMode ?? null, voiceNoteUrl: voice.get(String(r._id)) ?? null, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], decision: r.decision, reviewer: r.reviewer ? (names.get(String(r.reviewer)) ?? null) : null, decidedAt: r.decidedAt ?? null, comment: r.comment, checklist: r.checklist, override: r.override?.reason ? { reason: r.override.reason, by: names.get(String(r.override.by)) ?? null } : null, history: (r.history ?? []).map((h) => ({ decision: h.decision ?? null, reviewer: h.reviewer ? (names.get(String(h.reviewer)) ?? null) : null, decidedAt: h.decidedAt ?? null, comment: h.comment ?? '', changedAt: h.changedAt ?? null })) });
   const presented = await Promise.all(photos.map((p) => presentPhoto(p as never, names, { withHistory: true, roles })));
   return {
     id: String(sub._id), status: sub.status, currentVersion: sub.currentVersion, attempts: sub.attempts, priority: sub.priority, submittedAt: sub.submittedAt ?? null, dueAt: sub.dueAt ?? null,
     overdue: (REVIEWABLE as string[]).includes(sub.status) && !!sub.dueAt && sub.dueAt.getTime() < Date.now(), pendingStage: (REVIEWABLE as string[]).includes(sub.status) ? (sub.pendingStage ?? null) : null,
-    assignee: names.get(String(sub.assignee)) ?? null, channel: sub.channel ?? null, notes: sub.notes, mediaItems: sub.mediaItems, installation: presentInstallation(sub.installation as never),
+    assignee: names.get(String(sub.assignee)) ?? null, channel: sub.channel ?? null, notes: sub.notes, mediaItems: flatItems(sub.mediaItems), installation: presentInstallation(sub.installation as never),
     reviewers: { OPS: sub.reviewers?.OPS ? { id: String(sub.reviewers.OPS), name: names.get(String(sub.reviewers.OPS)) ?? '' } : null, CS: sub.reviewers?.CS ? { id: String(sub.reviewers.CS), name: names.get(String(sub.reviewers.CS)) ?? '' } : null },
     shop: { id: String(site._id), code: site.siteCode, name: site.shopName ?? null, dealer: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null, address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, boardType: site.boardType ?? null },
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), requirementType: project.requirementType ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
@@ -249,12 +254,19 @@ export async function workspace(actor: Actor, id: string) {
     })),
     photos: presented,
     // Each board with its photos, 2D drawing and 3D preview inside it (the live ones of the submitted versions).
-    ...nestBoards(doc.mediaItems as unknown as MediaItem[], presented),
+    ...nestBoards(flatItems(doc.mediaItems), presented),
     reworks: reworks.map((r) => ({ id: String(r._id), versionNo: r.versionNo, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], kind: r.kind, status: r.status, instructions: r.instructions, requestedBy: names.get(String(r.requestedBy)) ?? null, requestedAt: r.createdAt, items: r.items.map((i) => ({ id: String(i._id), type: i.type, category: i.category ?? null, categoryLabel: i.category ? CATEGORY_LABEL[i.category as keyof typeof CATEGORY_LABEL] : null, mediaKey: i.mediaKey ?? '', photo: i.photo ? String(i.photo) : null, note: i.note ?? '', rejected: !!i.rejected, section: (i as { section?: string | null }).section ?? null, label: (i as { label?: string | null }).label ?? '', resolved: i.resolved, resolvedInVersion: i.resolvedInVersion ?? null })) })),
     marks: presentMarks(doc.marks ?? [], names, new Map(cfg.checklist.map((c) => [c.key, c.label]))),
-    checklist: cfg.checklist.filter((c) => c.stage === 'ALL' || c.stage === mine || actor.role === 'SUPER_ADMIN').map((c) => ({ key: c.key, label: c.label, stage: c.stage, gps: !!c.gps })),
+    // Project Approval: photo / measurement decisions of every stage and version (both stages see each other's).
+    itemReviews: itemReviews.map((i) => ({ id: String(i._id), versionNo: i.versionNo, stage: i.stage, stageLabel: STAGE_LABEL[i.stage as ReviewStage], kind: i.kind, ref: i.ref, decision: i.decision, reason: i.reason ?? '', reviewer: names.get(String(i.reviewer)) ?? null, decidedAt: i.decidedAt ?? null })),
+    checklist: cfg.checklist.filter((c) => c.stage === 'ALL' || c.stage === mine || actor.role === 'SUPER_ADMIN').map((c) => ({ key: c.key, label: c.label, stage: c.stage, gps: !!c.gps, required: !(c.gps && !cfg.requireGps) })),
     categories: PHOTO_CATEGORIES.map((c) => ({ key: c, label: CATEGORY_LABEL[c] })),
     me: { stage: mine, canDecide: myTurn && projectOpen, canChange: myApproved && projectOpen, /** may tick photos / board details and mark them Approved, Rejected or Rework */ canMark: (myTurn || myApproved) && projectOpen, openStage: open, isAdmin: actor.role === 'SUPER_ADMIN', canReopen: (sub.status === 'REJECTED' && (cfg.allowRetryAfterReject ? !!mine || actor.role === 'SUPER_ADMIN' : actor.role === 'SUPER_ADMIN')) || (sub.status === 'APPROVED' && actor.role === 'SUPER_ADMIN') },
+    unitPhotoCategories: cfg.unitPhotoCategories ?? [],
+    // Unit-wise review record (project tracking flow). `boards` above stays the board + photos view the web and phone already read.
+    unitBoards: await presentShopUnits(doc),
+    summary: doc.summary ?? null,
+    unitQuestions: cfg.unitQuestions ?? [],
     viewedAt: new Date(),
   };
 }
@@ -303,6 +315,7 @@ function checkDecisionInput(sub: InstanceType<typeof RecceSubmission>, input: z.
 export async function decide(actor: Actor, id: string, input: z.infer<typeof decideBody>) {
   assertStageRights(actor, input.stage);
   const sub = await loadSubmission(actor, id);
+  if (hasUnits(sub)) throw AppError.conflict('This shop is reviewed unit by unit. Approve or reject each unit.');
   await assertProjectOpen(sub.project);
   if (!(REVIEWABLE as string[]).includes(sub.status)) throw AppError.conflict('This submission is not waiting for review');
   if (input.versionNo !== sub.currentVersion) throw AppError.conflict(`Version ${sub.currentVersion} is current now. Reload before deciding.`);
@@ -327,6 +340,9 @@ export async function decide(actor: Actor, id: string, input: z.infer<typeof dec
     const mandatory = cfg.checklist.filter((c) => (c.stage === 'ALL' || c.stage === input.stage) && !(c.gps && !cfg.requireGps));
     const failed = mandatory.filter((c) => !checklist.find((x) => x.key === c.key)?.passed);
     if (failed.length) throw AppError.badRequest(`Tick every checklist item before approving: ${failed.map((f) => f.label).join(', ')}`);
+    // Project Approval: this stage cannot approve a version while it still rejects a photo or a measurement of it.
+    const rejectedItems = (sub.itemReviews ?? []).filter((i) => i.versionNo === version.version && i.stage === input.stage && i.decision === 'REJECTED').length;
+    if (rejectedItems) throw AppError.conflict(`${rejectedItems} photo / measurement item${rejectedItems > 1 ? 's are' : ' is'} rejected by ${STAGE_LABEL[input.stage]}. Send the submission back for correction or clear the rejection before approving.`);
   }
 
   const decision = input.decision === 'APPROVE' ? 'APPROVED' : input.decision === 'REJECT' ? 'REJECTED' : 'REWORK';
@@ -334,7 +350,7 @@ export async function decide(actor: Actor, id: string, input: z.infer<typeof dec
   // Claim this stage's review entry with a compare-and-set on the shop's document: it must still be PENDING.
   const claimed = await RecceSubmission.updateOne(
     { _id: sub._id, reviews: { $elemMatch: { versionNo: version.version, stage: input.stage, decision: 'PENDING' } } },
-    { $set: { 'reviews.$.decision': decision, 'reviews.$.reviewer': actor.id, 'reviews.$.reviewerRole': actor.role, 'reviews.$.decidedAt': new Date(), 'reviews.$.comment': comment, 'reviews.$.checklist': checklist } },
+    { $set: { 'reviews.$.decision': decision, 'reviews.$.reviewer': actor.id, 'reviews.$.reviewerRole': actor.role, 'reviews.$.decidedAt': new Date(), 'reviews.$.comment': comment, 'reviews.$.checklist': checklist, ...(decision !== 'APPROVED' && input.rejectMode ? { 'reviews.$.rejectMode': input.rejectMode } : {}) } },
   );
   if (!claimed.modifiedCount) throw AppError.conflict('Another reviewer has already decided this stage');
 
@@ -369,7 +385,8 @@ export async function decide(actor: Actor, id: string, input: z.infer<typeof dec
   const pointed = sentItems.map((i) => { const c = (i.category ?? (i.photo ? catOf.get(i.photo) : undefined)) as keyof typeof CATEGORY_LABEL | undefined; return c ? `${CATEGORY_LABEL[c]}${i.note ? ` (${i.note})` : ''}` : i.label ? `${i.label}${i.note ? ` (${i.note})` : ''}` : null; }).filter((x): x is string => !!x);
   const cardRefs = [
     ...photoIds.map((id) => ({ type: 'PHOTO', id })),
-    ...[...new Set(sentItems.filter((i) => !i.photo && i.mediaKey && sub.mediaItems.some((m) => m.key === i.mediaKey)).map((i) => i.mediaKey!))].map((id) => ({ type: 'BOARD', id })),
+    ...[...new Set(sentItems.filter((i) => !i.photo && i.mediaKey && flatItems(sub.mediaItems).some((m) => m.key === i.mediaKey)).map((i) => i.mediaKey!))].map((id) => ({ type: 'BOARD', id })),
+    // ...[...new Set(input.items.filter((i) => !i.photo && i.mediaKey && flatItems(sub.mediaItems).some((m) => m.key === i.mediaKey)).map((i) => i.mediaKey!))].map((id) => ({ type: 'BOARD', id })),
   ];
   const anyRejected = sentItems.some((i) => i.rejected);
   const titles: Record<string, string> = { APPROVE: status === 'APPROVED' ? 'Final approval' : `${STAGE_LABEL[input.stage]} approved`, REJECT: 'Rejected', REWORK: anyRejected ? 'Photos rejected' : 'Rework required', ADDITIONAL: 'Additional photos requested' };
@@ -524,6 +541,7 @@ export async function override(actor: Actor, id: string, input: z.infer<typeof o
     { arrayFilters: [{ 'r.versionNo': version.version, 'r.decision': 'PENDING' }] },
   );
   if (!moved.modifiedCount) throw AppError.conflict('The submission changed. Reload and try again.');
+  await overrideUnits(sub._id, actor, input.action, input.reason);
   await logEvent(actor, { submission: sub._id, project: sub.project, site: sub.site, type: 'ADMIN_OVERRIDE', version: version.version, reason: input.reason, visibility: 'REVIEW', changes: [{ field: 'status', oldValue: sub.status, newValue: status }] });
   const after = (await RecceSubmission.findById(sub._id))!;
   await afterDecision(actor, after, { versionNo: version.version, stage: 'OPS', decision: input.action, comment: input.reason, title: `Admin override: ${status.toLowerCase()}`, tone: input.action === 'APPROVE' ? 'good' : 'bad', finalApproved: input.action === 'APPROVE' });
@@ -547,6 +565,7 @@ export async function reopen(actor: Actor, id: string, input: z.infer<typeof reo
     { arrayFilters: [{ 'p.decision': 'PENDING' }, { 'o.status': 'OPEN' }] },
   );
   if (!moved.modifiedCount) throw AppError.conflict('The submission changed. Reload and try again.');
+  await reopenUnits(sub._id, sub.status);
   await logEvent(actor, { submission: sub._id, project: sub.project, site: sub.site, type: 'REOPENED', reason: input.reason, version: sub.currentVersion, changes: [{ field: 'status', oldValue: sub.status, newValue: 'IN_PROGRESS' }] });
   const site = await Site.findById(sub.site).select('shopName siteCode').lean();
   const p = await Project.findById(sub.project).select('code client clientDetails').lean();
@@ -640,7 +659,7 @@ export async function progress(actor: Actor, q: z.infer<typeof progressQuery>) {
   const reviews = subs.flatMap((s) => (s.reviews ?? []).filter((r) => DECIDED.includes(String(r.decision))).map((r) => ({ ...r, submittedAt: (s.versions ?? []).find((v) => v.version === r.versionNo)?.submittedAt })));
   const durations = reviews.map((r) => (r.submittedAt && r.decidedAt ? (r.decidedAt.getTime() - r.submittedAt.getTime()) / 3600_000 : null)).filter((x): x is number => x != null);
   const mediaDone = new Map<string, { total: number; approved: number }>();
-  for (const s of subs) for (const i of s.mediaItems ?? []) { const k = i.name; const cur = mediaDone.get(k) ?? { total: 0, approved: 0 }; cur.total += i.quantity ?? 1; if (s.status === 'APPROVED') cur.approved += i.quantity ?? 1; mediaDone.set(k, cur); }
+  for (const s of subs) for (const i of s.mediaItems ?? []) { const k = i.name ?? i.mediaType ?? i.mediaKey; const cur = mediaDone.get(k) ?? { total: 0, approved: 0 }; cur.total += i.quantity ?? 1; if (s.status === 'APPROVED') cur.approved += i.quantity ?? 1; mediaDone.set(k, cur); }
   const loadBy = new Map<string, { pending: number; decided: number }>();
   for (const s of subs.filter((x) => PENDING_STATUSES.includes(x.status) && x.pendingStage)) { const k = String(s.reviewers?.[s.pendingStage as ReviewStage] ?? s.pendingStage); const c = loadBy.get(k) ?? { pending: 0, decided: 0 }; c.pending++; loadBy.set(k, c); }
   for (const r of reviews) if (r.reviewer) { const k = String(r.reviewer); const c = loadBy.get(k) ?? { pending: 0, decided: 0 }; c.decided++; loadBy.set(k, c); }

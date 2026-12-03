@@ -1,0 +1,406 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import JSZip from 'jszip';
+import PDFDocument from 'pdfkit';
+import { z } from 'zod';
+import { tabularFile, type ExportColumn } from '../../common/tabular';
+import { AppError } from '../../common/errors';
+import type { Actor } from '../../common/query';
+import { readStoredFile } from '../files/file.service';
+import { Site } from '../sites/site.model';
+import { Vendor } from '../vendors/vendor.model';
+import { visibleProject } from './recceReview.approval';
+import { clientNameFor, nameMap } from './recceReview.common';
+import { RecceSubmission, STAGE_LABEL, type ReviewStage } from './recceReview.model';
+import { trackStatus } from './recceReview.tracking';
+import { hasUnits, storedItemsOf } from './recceReview.units';
+
+/**
+ * Recce Tracking exports for one project (CS / OPS): PDF of every shop, Excel and PPT of fully approved shops only.
+ * Read only: built from the same submissions, units and review entries the screens show. Template files are read, never written.
+ */
+
+/* eslint-disable @typescript-eslint/no-explicit-any */
+type Row = any;
+
+export const pptQuery = z.object({ template: z.enum(['adinn', 'lisha']) });
+
+const UNIT_LABEL: Record<string, string> = { DRAFT: 'Not submitted', SUBMITTED: 'Yet to Review', UNDER_REVIEW: 'Under review', APPROVED: 'Approved', REWORK: 'Rework', REJECTED: 'Rejected' };
+const SHOP_LABEL: Record<string, string> = { NOT_ALLOCATED: 'Not allocated', NOT_STARTED: 'Not started', IN_PROGRESS: 'In progress', SUBMITTED: 'Yet to Review', REWORK: 'Rework', REJECTED: 'Rejected', COMPLETED: 'Approved' };
+const SIDE = (s?: string | null) => (s === 'DOUBLE' ? 'Double side' : s === 'SINGLE' ? 'Single side' : '');
+const human = (s?: string | null) => (s ? s.replace(/_/g, ' ').toLowerCase().replace(/\b\w/g, (c) => c.toUpperCase()) : '');
+const ist = (d?: Date | string | null) =>
+  d ? new Date(d).toLocaleString('en-IN', { timeZone: 'Asia/Kolkata', day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }).replace(/\b(am|pm)\b/i, (m) => m.toUpperCase()) : '';
+const num = (n: number) => String(+n.toFixed(1));
+const size = (m: Row) => (m?.width != null && m?.height != null ? `${num(m.width)} × ${num(m.height)} ${m.unit ?? 'FT'}` : '-');
+/** Width / height in inches, as the PPT templates print them (48” × 36”). */
+const INCH: Record<string, number> = { FT: 12, IN: 1, CM: 1 / 2.54, MM: 1 / 25.4, M: 39.3701 };
+const inches = (m: Row) => (m?.width != null && m?.height != null ? `${num(m.width * (INCH[m.unit ?? 'FT'] ?? 1))}” × ${num(m.height * (INCH[m.unit ?? 'FT'] ?? 1))}”` : '');
+const safeName = (s: string) => s.replace(/[^\w.-]+/g, '_');
+
+interface ExUnit {
+  mediaType: string; unitId: string; side: string; quantity: number; status: string; version: number; installationType: string;
+  measurement: Row; answers: { question: string; answer: string }[];
+  decision: { verb: string; by: string; role: string; at: Date | null; remarks: string } | null;
+  approval: { by: string; role: string; at: Date | null } | null;
+  front: Row | null;
+}
+interface ExShop { code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean }
+
+/** The selected project's shops with their units, current decisions and front photo records (no file bytes yet). */
+async function collect(actor: Actor, projectId: string) {
+  const project = await visibleProject(actor, projectId);
+  const [sites, subs, client] = await Promise.all([
+    Site.find({ project: project._id, deletedAt: null }).select('shopName siteCode district location address1 pincode channel vendor assignedTo').sort({ seq: 1, _id: 1 }).lean<Row[]>().exec(),
+    RecceSubmission.find({ project: project._id }).lean<Row[]>().exec(),
+    clientNameFor(project),
+  ]);
+  const subBy = new Map(subs.map((s) => [String(s.site), s]));
+  const itemsBy = new Map(subs.map((s) => [String(s.site), hasUnits(s) ? storedItemsOf(s) : []]));
+  const reviewers = [...itemsBy.values()].flat().flatMap((m: Row) => (m.units ?? []).flatMap((u: Row) => (u.reviews ?? []).map((r: Row) => r.reviewer)));
+  const [vNames, uNames] = await Promise.all([
+    Vendor.find({ _id: { $in: [...new Set(sites.map((s) => s.vendor).filter(Boolean).map(String))] } }).select('name').lean().then((v) => new Map(v.map((x) => [String(x._id), String(x.name)]))),
+    nameMap([...sites.map((s) => s.assignedTo), ...reviewers]),
+  ]);
+  const who = (id: unknown) => (id ? (uNames.get(String(id)) ?? '').replace(/\s*\(login\)\s*$/i, '') : '');
+
+  const shops: ExShop[] = sites.map((s) => {
+    const sub = subBy.get(String(s._id));
+    const units: ExUnit[] = (itemsBy.get(String(s._id)) ?? []).flatMap((m: Row) =>
+      (m.units ?? []).map((u: Row) => {
+        const cur = u.currentVersion ?? 0;
+        const reviews = (u.reviews ?? []).filter((r: Row) => r.version === cur);
+        const last = [...reviews].reverse().find((r: Row) => ['APPROVED', 'REJECTED', 'REVERTED'].includes(r.decision));
+        const appr = [...reviews].reverse().find((r: Row) => r.decision === 'APPROVED');
+        const ver = (u.versions ?? []).find((v: Row) => v.version === cur);
+        const ids = new Set((ver?.photoIds ?? []).map(String));
+        const photos = (u.photos ?? []).filter((p: Row) => !ids.size || ids.has(String(p._id)));
+        const role = (st: string) => STAGE_LABEL[st as ReviewStage] ?? st;
+        return {
+          mediaType: m.mediaType || m.name || m.mediaKey, unitId: u.unitId ?? `Unit ${u.unitNo}`, side: SIDE(m.sideType), quantity: m.quantity ?? m.units?.length ?? 1,
+          status: u.status, version: cur, installationType: human(u.installationType), measurement: u.measurement ?? null,
+          answers: (u.answers ?? []).map((a: Row) => ({ question: a.question || a.questionId, answer: a.answer ?? '' })),
+          decision: last ? { verb: last.decision === 'APPROVED' ? 'Approved' : last.decision === 'REVERTED' ? 'Reverted' : 'Rejected', by: who(last.reviewer), role: role(last.stage), at: last.decidedAt ?? null, remarks: last.revertReason || last.comment || '' } : null,
+          approval: u.status === 'APPROVED' && appr ? { by: who(appr.reviewer), role: role(appr.stage), at: appr.decidedAt ?? null } : null,
+          front: photos.find((p: Row) => p.category === 'SHOP_FRONT') ?? null,
+        };
+      }),
+    );
+    return {
+      code: s.siteCode ?? '', name: s.shopName ?? s.siteCode ?? '', address: [s.address1, s.location, s.pincode].filter(Boolean).join(', '), district: s.district ?? '',
+      team: s.channel === 'VENDOR' ? (vNames.get(String(s.vendor)) ?? '') : s.channel === 'IN_HOUSE' ? who(s.assignedTo) : '',
+      channel: s.channel === 'VENDOR' ? 'Vendor' : s.channel === 'IN_HOUSE' ? 'In-house' : '', status: SHOP_LABEL[trackStatus(s, sub)] ?? '-',
+      units,
+      // Approved shop = every unit currently approved (CS or OPS); partial / rework / pending / reverted shops are left out.
+      approved: units.length > 0 && units.every((u) => u.status === 'APPROVED'),
+    };
+  });
+  return { project: { code: String(project.code ?? ''), name: String(project.name ?? ''), client: client ?? '' }, shops };
+}
+
+/** Photo bytes (marked-up copy first); null when the file cannot be read. */
+async function bytes(p: Row | null): Promise<Buffer | null> {
+  if (!p) return null;
+  try {
+    const f = await readStoredFile(p.edited?.key ? p.edited : p.original);
+    return Buffer.isBuffer(f.content) ? f.content : Buffer.from(f.content as Uint8Array);
+  } catch {
+    return null;
+  }
+}
+async function loadFronts(units: ExUnit[]) {
+  const out = new Map<ExUnit, Buffer | null>();
+  for (let i = 0; i < units.length; i += 6) {
+    const part = units.slice(i, i + 6);
+    (await Promise.all(part.map((u) => bytes(u.front)))).forEach((b, k) => out.set(part[k]!, b));
+  }
+  return out;
+}
+
+/** Pixel size of a PNG / JPEG (for aspect-ratio fitting); null for anything else. */
+function imageInfo(b: Buffer): { w: number; h: number; ext: 'png' | 'jpeg' } | null {
+  if (b.length > 24 && b.readUInt32BE(0) === 0x89504e47) return { w: b.readUInt32BE(16), h: b.readUInt32BE(20), ext: 'png' };
+  if (b[0] === 0xff && b[1] === 0xd8) {
+    let i = 2;
+    while (i < b.length - 9) {
+      if (b[i] !== 0xff) { i++; continue; }
+      const m = b[i + 1]!;
+      if (m >= 0xc0 && m <= 0xcf && m !== 0xc4 && m !== 0xc8 && m !== 0xcc) return { h: b.readUInt16BE(i + 5), w: b.readUInt16BE(i + 7), ext: 'jpeg' };
+      i += 2 + b.readUInt16BE(i + 2);
+    }
+  }
+  return null;
+}
+
+/* ------------------------------------------------ PDF: every shop ------------------------------------------------ */
+
+const FONT_DIR = path.resolve(process.cwd(), 'assets/fonts');
+const NAVY = '#102449';
+const MUTED = '#5B6B82';
+const LINE = '#D5DCE8';
+const TONE: Record<string, string> = { Approved: '#047857', Rework: '#B91C1C', Rejected: '#B91C1C', 'Yet to Review': '#1D4ED8', 'Under review': '#B45309' };
+
+export async function exportPdf(actor: Actor, projectId: string) {
+  const { project, shops } = await collect(actor, projectId);
+  const fronts = await loadFronts(shops.flatMap((s) => s.units));
+  const buffer = await new Promise<Buffer>((resolve, reject) => {
+    const doc = new PDFDocument({ size: 'A4', margin: 36, bufferPages: true, info: { Title: `${project.code} Recce Report` } });
+    const chunks: Buffer[] = [];
+    doc.on('data', (c: Buffer) => chunks.push(c));
+    doc.on('end', () => resolve(Buffer.concat(chunks)));
+    doc.on('error', reject);
+    const reg = path.join(FONT_DIR, 'DejaVuSans.ttf');
+    const bold = path.join(FONT_DIR, 'DejaVuSans-Bold.ttf');
+    const custom = fs.existsSync(reg) && fs.existsSync(bold);
+    if (custom) { doc.registerFont('Body', reg); doc.registerFont('Bold', bold); }
+    const R = custom ? 'Body' : 'Helvetica';
+    const B = custom ? 'Bold' : 'Helvetica-Bold';
+    const L = 36;
+    const W = doc.page.width - 72;
+    const bottom = () => doc.page.height - 50;
+    const ensure = (h: number) => { if (doc.y + h > bottom()) doc.addPage(); };
+
+    // Cover: project, client and status counts.
+    doc.rect(0, 0, doc.page.width, 110).fill(NAVY);
+    doc.fillColor('#FFFFFF').font(B).fontSize(20).text('Recce Report', L, 34);
+    doc.font(R).fontSize(11).text(`${project.code} · ${project.name}`, L, 64);
+    doc.text(`Client: ${project.client || '-'}`, L, 82);
+    doc.y = 130;
+    const count = (l: string) => shops.filter((s) => s.status === l).length;
+    const tiles: [string, number][] = [['Total shops', shops.length], ['Approved', count('Approved')], ['Yet to Review', count('Yet to Review')], ['Rework', count('Rework') + count('Rejected')], ['Not started', count('Not started') + count('In progress') + count('Not allocated')]];
+    const tw = (W - 4 * 8) / 5;
+    tiles.forEach(([l, v], i) => {
+      const x = L + i * (tw + 8);
+      doc.roundedRect(x, 130, tw, 54, 6).lineWidth(0.8).strokeColor(LINE).stroke();
+      doc.fillColor(NAVY).font(B).fontSize(16).text(String(v), x, 140, { width: tw, align: 'center' });
+      doc.fillColor(MUTED).font(R).fontSize(8.5).text(l, x, 162, { width: tw, align: 'center' });
+    });
+    doc.y = 204;
+
+    shops.forEach((s, si) => {
+      if (si > 0) doc.addPage();
+      // Shop header.
+      const top = doc.y;
+      doc.roundedRect(L, top, W, 70, 6).fill('#F4F7FC');
+      doc.fillColor(NAVY).font(B).fontSize(13).text(`${si + 1}. ${s.name}`, L + 10, top + 8, { width: W - 130 });
+      doc.fillColor(TONE[s.status] ?? MUTED).font(B).fontSize(9).text(s.status, L + W - 120, top + 10, { width: 110, align: 'right' });
+      doc.fillColor(MUTED).font(R).fontSize(9)
+        .text(`Shop code: ${s.code}${s.district ? ` · ${s.district}` : ''}`, L + 10, top + 28, { width: W - 20 })
+        .text(`Address: ${s.address || '-'}`, { width: W - 20 })
+        .text(`Assigned: ${s.team ? `${s.team} (${s.channel})` : 'Not allocated'}`, { width: W - 20 });
+      doc.y = Math.max(doc.y, top + 70) + 10;
+      if (!s.units.length) {
+        doc.fillColor(MUTED).font(R).fontSize(10).text(s.status === 'Not started' || s.status === 'Not allocated' ? 'Recce not started yet.' : 'No board details submitted yet.', L);
+        return;
+      }
+      // Media type → board units.
+      const byMedia = new Map<string, ExUnit[]>();
+      for (const u of s.units) byMedia.set(u.mediaType, [...(byMedia.get(u.mediaType) ?? []), u]);
+      for (const [media, list] of byMedia) {
+        ensure(40);
+        doc.fillColor(NAVY).font(B).fontSize(11).text(`${media} · ${list.length} board${list.length > 1 ? 's' : ''}`, L);
+        doc.moveDown(0.3);
+        for (const u of list) {
+          const lines: [string, string][] = [
+            ['Size', size(u.measurement)], ['Installation', u.installationType || '-'], ['Version', u.version ? `V${u.version}` : '-'],
+            ...(u.decision ? ([[`${u.decision.verb} by`, `${u.decision.by || '-'} (${u.decision.role})`], [`${u.decision.verb} on`, ist(u.decision.at)], ...(u.decision.remarks ? [['Remarks', u.decision.remarks]] : [])] as [string, string][]) : []),
+            ...u.answers.map((a) => [a.question, a.answer || '-'] as [string, string]),
+          ];
+          const tx = L + 180;
+          const twid = W - 190;
+          doc.font(R).fontSize(8.5);
+          const textH = 22 + lines.reduce((h, [k, v]) => h + doc.heightOfString(`${k}: ${v}`, { width: twid }) + 2, 0);
+          const h = Math.max(textH, 130) + 10;
+          ensure(h);
+          const y = doc.y;
+          doc.roundedRect(L, y, W, h, 6).lineWidth(0.8).strokeColor(LINE).stroke();
+          const img = fronts.get(u);
+          let placed = false;
+          if (img && imageInfo(img)) {
+            try { doc.image(img, L + 8, y + 8, { fit: [164, 120], align: 'center', valign: 'center' }); placed = true; } catch { placed = false; }
+          }
+          if (!placed) { doc.rect(L + 8, y + 8, 164, 120).fill('#F3F4F6'); doc.fillColor(MUTED).font(R).fontSize(8).text('No front photo', L + 8, y + 62, { width: 164, align: 'center' }); }
+          doc.fillColor('#111827').font(B).fontSize(10).text(`${u.unitId}${u.side ? ` · ${u.side}` : ''}`, tx, y + 8, { width: twid - 90 });
+          doc.fillColor(TONE[UNIT_LABEL[u.status] ?? ''] ?? MUTED).font(B).fontSize(8.5).text(UNIT_LABEL[u.status] ?? u.status, tx + twid - 90, y + 9, { width: 90, align: 'right' });
+          doc.y = y + 24;
+          for (const [k, v] of lines) doc.fillColor('#111827').font(B).fontSize(8.5).text(`${k}: `, tx, doc.y, { width: twid, continued: true }).font(R).fillColor('#374151').text(v);
+          doc.y = y + h + 8;
+        }
+      }
+    });
+    const range = doc.bufferedPageRange();
+    for (let i = 0; i < range.count; i++) {
+      doc.switchToPage(i);
+      doc.fillColor(MUTED).font(R).fontSize(8).text(`${project.code} · Page ${i + 1} of ${range.count}`, 36, doc.page.height - 30, { width: doc.page.width - 72, align: 'center', lineBreak: false });
+    }
+    doc.end();
+  });
+  return { buffer, name: `${safeName(project.code)}_Recce_Report.pdf`, contentType: 'application/pdf' };
+}
+
+/* ------------------------------------------------ Excel: approved shops only ------------------------------------------------ */
+
+export async function exportExcel(actor: Actor, projectId: string) {
+  const { project, shops } = await collect(actor, projectId);
+  const rows = shops.filter((s) => s.approved).flatMap((s) => s.units.map((u) => ({ s, u })));
+  if (!rows.length) throw AppError.badRequest('No fully approved shops in this project yet.');
+  type R = (typeof rows)[number] & { n: number };
+  const cols: ExportColumn<R>[] = [
+    { header: 'S.No', value: (r) => r.n, width: 7 },
+    { header: 'Project Code', value: () => project.code, width: 16 },
+    { header: 'Client Name', value: () => project.client, width: 22 },
+    { header: 'Shop Code', value: (r) => r.s.code, width: 20 },
+    { header: 'Shop Name', value: (r) => r.s.name, width: 26 },
+    { header: 'Shop Address / Location', value: (r) => [r.s.address, r.s.district].filter(Boolean).join(', '), width: 40 },
+    { header: 'Assigned Vendor / In-house Staff', value: (r) => (r.s.team ? `${r.s.team} (${r.s.channel})` : ''), width: 28 },
+    { header: 'Media Type', value: (r) => r.u.mediaType, width: 18 },
+    { header: 'Board ID', value: (r) => r.u.unitId, width: 10 },
+    { header: 'Board Side', value: (r) => r.u.side.replace(' side', ''), width: 11 },
+    { header: 'Quantity', value: (r) => r.u.quantity, width: 9 },
+    { header: 'Width', value: (r) => (r.u.measurement?.width != null ? `${num(r.u.measurement.width)} ${r.u.measurement.unit ?? 'FT'}` : ''), width: 10 },
+    { header: 'Height', value: (r) => (r.u.measurement?.height != null ? `${num(r.u.measurement.height)} ${r.u.measurement.unit ?? 'FT'}` : ''), width: 10 },
+    { header: 'Installation Type', value: (r) => r.u.installationType, width: 18 },
+    { header: 'Approved Status', value: () => 'Approved', width: 14 },
+    { header: 'Approved By', value: (r) => r.u.approval?.by ?? '', width: 20 },
+    { header: 'Approved Role', value: (r) => r.u.approval?.role ?? '', width: 18 },
+    { header: 'Approved Date & Time', value: (r) => ist(r.u.approval?.at), width: 24 },
+    { header: 'Latest Approved Version', value: (r) => (r.u.version ? `V${r.u.version}` : ''), width: 12 },
+  ];
+  const f = await tabularFile('xlsx', 'Approved Shops', cols, rows.map((r, i) => ({ ...r, n: i + 1 })));
+  return { buffer: f.buffer, name: `${safeName(project.code)}_Approved_Shops.xlsx`, contentType: f.contentType };
+}
+
+/* ------------------------------------------------ PPT: approved shops, existing template ------------------------------------------------ */
+
+type Box = [number, number, number, number];
+interface SlideSpec { from: number; texts?: Record<string, string>; photos?: Record<string, { img: Buffer | null; box: Box }> }
+
+const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
+const shapeRe = (tag: 'sp' | 'pic', name: string) => new RegExp(`<p:${tag}>(?:(?!<p:${tag}>)[\\s\\S])*?<p:cNvPr [^>]*name="${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[\\s\\S]*?</p:${tag}>`);
+
+/** New text in a shape, keeping the first run's formatting. */
+function setText(xml: string, name: string, text: string) {
+  return xml.replace(shapeRe('sp', name), (sp) => {
+    let first = true;
+    return sp.replace(/<a:p>[\s\S]*?<\/a:p>/g, (p) => {
+      if (!first) return '';
+      first = false;
+      let run = true;
+      return p.replace(/<a:r>[\s\S]*?<\/a:r>/g, (r) => {
+        if (!run) return '';
+        run = false;
+        return r.replace(/<a:t>[^<]*<\/a:t>/, `<a:t>${esc(text)}</a:t>`);
+      }).replace(/<a:fld [\s\S]*?<\/a:fld>/g, '');
+    });
+  });
+}
+
+export async function exportPpt(actor: Actor, projectId: string, template: 'adinn' | 'lisha') {
+  const file = path.resolve(process.cwd(), 'refer_template', `${template}_template.pptx`);
+  if (!fs.existsSync(file)) throw AppError.notFound(`The ${template === 'adinn' ? 'Adinn' : 'Lisha'} template file is missing on the server.`);
+  const { project, shops } = await collect(actor, projectId);
+  const approved = shops.filter((s) => s.approved);
+  if (!approved.length) throw AppError.badRequest('No fully approved shops in this project yet.');
+  const fronts = await loadFronts(approved.flatMap((s) => s.units));
+  const up = (s: string) => s.toUpperCase();
+  const specs: SlideSpec[] = [];
+
+  if (template === 'adinn') {
+    // Cover, client, then per district a section slide and one slide per approved board (after photo stays "pending"), closing.
+    const pad = () => String(specs.length + 1).padStart(2, '0');
+    const BEFORE: Box = [594360, 2441448, 5394960, 3346704];
+    specs.push({ from: 1 }, { from: 2, texts: { 'Text 0': up(project.client || project.name) } });
+    const districts = new Map<string, ExShop[]>();
+    for (const s of approved) districts.set(s.district || 'Others', [...(districts.get(s.district || 'Others') ?? []), s]);
+    for (const [d, list] of districts) {
+      specs.push({ from: 5, texts: { 'Rectangle 2': up(d), 'Rectangle 3': pad() } });
+      for (const s of list) for (const u of s.units) {
+        specs.push({
+          from: 6,
+          texts: { 'Text 0': pad(), 'Text 4': [u.mediaType, inches(u.measurement)].filter(Boolean).join(' – '), 'TextBox 20': up(s.name) },
+          photos: { 'Picture 16': { img: fronts.get(u) ?? null, box: BEFORE } },
+        });
+      }
+    }
+    specs.push({ from: 7 });
+  } else {
+    // Per approved shop: a shop slide (front view, assignee), then one slide per board with its size and front view.
+    const AREA: Box = [2204720, 1825625, 9300000, 4351655];
+    approved.forEach((s, i) => {
+      const firstFront = s.units.map((u) => fronts.get(u)).find(Boolean) ?? null;
+      specs.push({ from: 4, texts: { 'Title 3': `${i + 1}. ${up(s.name)}`, 'Text Box 4': s.team }, photos: { 'Content Placeholder 5': { img: firstFront, box: AREA } } });
+      for (const u of s.units) {
+        specs.push({
+          from: 4,
+          texts: { 'Title 3': `${i + 1}. ${up(s.name)}, ${u.unitId} ( ${up(u.mediaType)} )${inches(u.measurement) ? ` - ${inches(u.measurement).replace('×', 'X')}` : ''}`, 'Text Box 4': s.team },
+          photos: { 'Content Placeholder 5': { img: fronts.get(u) ?? null, box: AREA } },
+        });
+      }
+    });
+  }
+
+  const buffer = await fillTemplate(fs.readFileSync(file), specs);
+  return { buffer, name: `${safeName(project.code)}_${template === 'adinn' ? 'Adinn' : 'Lisha'}_Approved_Shops.pptx`, contentType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' };
+}
+
+/** Copies template slides in the given order with new text and photos; the original slides and their notes are dropped. */
+async function fillTemplate(src: Buffer, specs: SlideSpec[]) {
+  const zip = await JSZip.loadAsync(src);
+  const read = (p: string) => zip.file(p)!.async('string');
+  const tpl = new Map<number, { xml: string; rels: string }>();
+  for (const n of new Set(specs.map((s) => s.from))) tpl.set(n, { xml: await read(`ppt/slides/slide${n}.xml`), rels: await read(`ppt/slides/_rels/slide${n}.xml.rels`) });
+
+  let types = await read('[Content_Types].xml');
+  let pres = await read('ppt/presentation.xml');
+  let presRels = await read('ppt/_rels/presentation.xml.rels');
+  // Drop the template's slides and notes.
+  for (const f of Object.keys(zip.files)) if (/^ppt\/(slides|notesSlides)\/(_rels\/)?(slide|notesSlide)\d+\.xml(\.rels)?$/.test(f)) zip.remove(f);
+  types = types.replace(/<Override PartName="\/ppt\/(slides\/slide|notesSlides\/notesSlide)\d+\.xml"[^>]*\/>/g, '');
+  presRels = presRels.replace(/<Relationship [^>]*Target="slides\/slide\d+\.xml"[^>]*\/>/g, '');
+  if (!/Extension="jpeg"/i.test(types)) types = types.replace('<Default ', '<Default Extension="jpeg" ContentType="image/jpeg"/><Default ');
+  if (!/Extension="png"/i.test(types)) types = types.replace('<Default ', '<Default Extension="png" ContentType="image/png"/><Default ');
+
+  const ids: string[] = [];
+  specs.forEach((spec, i) => {
+    const n = i + 1;
+    const t = tpl.get(spec.from)!;
+    let xml = t.xml;
+    let rels = t.rels.replace(/<Relationship [^>]*notesSlide[^>]*\/>/g, '');
+    for (const [name, text] of Object.entries(spec.texts ?? {})) xml = setText(xml, name, text);
+    let k = 0;
+    for (const [name, { img, box }] of Object.entries(spec.photos ?? {})) {
+      const info = img ? imageInfo(img) : null;
+      xml = xml.replace(shapeRe('pic', name), (pic) => {
+        // No photo: the frame stays empty (the template's sample photo is removed).
+        if (!img || !info) return '';
+        const rid = `rIdX${++k}`;
+        const media = `exp_${n}_${k}.${info.ext}`;
+        zip.file(`ppt/media/${media}`, img);
+        rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${media}"/></Relationships>`);
+        // Fit inside the box, keeping the aspect ratio (no stretch, no crop), centred.
+        const [bx, by, bw, bh] = box;
+        const sc = Math.min(bw / info.w, bh / info.h);
+        const w = Math.round(info.w * sc);
+        const h = Math.round(info.h * sc);
+        const x = Math.round(bx + (bw - w) / 2);
+        const y = Math.round(by + (bh - h) / 2);
+        let out = pic.replace(/r:embed="[^"]*"/, `r:embed="${rid}"`).replace(/<a:srcRect[^>]*\/>/, '').replace(/<a:srcRect[^>]*>[\s\S]*?<\/a:srcRect>/, '');
+        out = /<a:xfrm[^>]*>[\s\S]*?<\/a:xfrm>/.test(out)
+          ? out.replace(/<a:xfrm([^>]*)>[\s\S]*?<\/a:xfrm>/, `<a:xfrm$1><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>`)
+          : out.replace(/<p:spPr\s*\/>|<p:spPr>/, (m) => `<p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm>${m.endsWith('/>') ? '</p:spPr>' : ''}`);
+        return out;
+      });
+    }
+    zip.file(`ppt/slides/slide${n}.xml`, xml);
+    zip.file(`ppt/slides/_rels/slide${n}.xml.rels`, rels);
+    types = types.replace('</Types>', `<Override PartName="/ppt/slides/slide${n}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>`);
+    presRels = presRels.replace('</Relationships>', `<Relationship Id="rIdS${n}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/slide" Target="slides/slide${n}.xml"/></Relationships>`);
+    ids.push(`<p:sldId id="${2000 + n}" r:id="rIdS${n}"/>`);
+  });
+  pres = pres.replace(/<p:sldIdLst>[\s\S]*?<\/p:sldIdLst>/, `<p:sldIdLst>${ids.join('')}</p:sldIdLst>`);
+  zip.file('[Content_Types].xml', types);
+  zip.file('ppt/presentation.xml', pres);
+  zip.file('ppt/_rels/presentation.xml.rels', presRels);
+  return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+}
+
