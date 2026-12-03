@@ -95,3 +95,19 @@ describe('GST lookup (paid service)', () => {
     } finally { (env as { GST_VERIFY_KEY?: string }).GST_VERIFY_KEY = keep; }
   });
 });
+
+describe('GST check for the recce phone', () => {
+  it('maps the portal answer to VERIFIED / INACTIVE / NOT_FOUND / UNAVAILABLE and never throws', async () => {
+    const { checkGstForField } = await import('../src/modules/vendors/gstPortal.service');
+    stub(200, REPLY);
+    expect(await checkGstForField(GSTIN)).toMatchObject({ state: 'VERIFIED', legalName: 'EXAMPLE COMPANY PRIVATE LIMITED', status: 'Active' });
+    const { clearGstCache } = await import('../src/modules/vendors/gstPortal.service');
+    clearGstCache();
+    stub(200, { ...REPLY, data: { ...REPLY.data, status: 'Cancelled' } });
+    expect(await checkGstForField(GSTIN)).toMatchObject({ state: 'INACTIVE', status: 'Cancelled' });
+    stub(404, {});
+    expect((await checkGstForField('29AAGCA2094M1ZK')).state).toBe('NOT_FOUND');
+    stub(500, {});
+    expect((await checkGstForField('27AAGCA2094M1ZK')).state).toBe('UNAVAILABLE');
+  });
+});

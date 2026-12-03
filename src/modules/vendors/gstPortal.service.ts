@@ -31,6 +31,32 @@ export const clearGstCache = () => cache.clear();
 
 const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
+/**
+ * What the recce phone shows and prints for a typed GST number. `state`: VERIFIED (portal found it and it is Active),
+ * INACTIVE (found, but Cancelled / Suspended...), NOT_FOUND, UNAVAILABLE (lookup off, down or out of credits: the
+ * number-only format check still passed). Never throws; never blocks the recce.
+ */
+export type GstCheck = {
+  gstin: string;
+  state: 'VERIFIED' | 'INACTIVE' | 'NOT_FOUND' | 'UNAVAILABLE';
+  legalName: string | null;
+  tradeName: string | null;
+  status: string | null;
+  stateName: string | null;
+  message: string | null;
+  checkedAt: string;
+};
+
+export async function checkGstForField(gstin: string): Promise<GstCheck> {
+  const base = { gstin, legalName: null, tradeName: null, status: null, stateName: null, checkedAt: new Date().toISOString() };
+  const r = await lookupGst(gstin);
+  if (!r.available) return { ...base, state: 'UNAVAILABLE', message: 'GST lookup is not set up on the server.' };
+  if (!r.details) return { ...base, state: /not found/i.test(r.error) ? 'NOT_FOUND' : 'UNAVAILABLE', message: r.error };
+  const d = r.details;
+  const active = (d.status ?? '').trim().toLowerCase() === 'active';
+  return { ...base, state: active ? 'VERIFIED' : 'INACTIVE', legalName: d.legalName, tradeName: d.tradeName, status: d.status, stateName: d.state, message: null };
+}
+
 /** True when GST_VERIFY_KEY is set, so the lookup can be used. */
 export const gstLookupConfigured = () => !!env.GST_VERIFY_KEY;
 

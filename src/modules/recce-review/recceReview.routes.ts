@@ -6,6 +6,8 @@ import { authenticate, requireRole } from '../../common/auth.middleware';
 import { AppError } from '../../common/errors';
 import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
+import { GST_RE } from '../sites/site.fields';
+import { checkGstForField } from '../vendors/gstPortal.service';
 import * as f from './recceReview.field';
 import * as r from './recceReview.review';
 import { fieldDashboard, performance, performanceQuery } from './recceReview.dashboard';
@@ -31,6 +33,11 @@ function parseMetas(raw: unknown) {
 export const recceFieldRouter = Router();
 recceFieldRouter.use(authenticate, requireRole('VENDOR', 'RECCE_EXECUTIVE'));
 const A = actorOf;
+recceFieldRouter.get('/gst/:gstin', asyncHandler(async (req, res) => {
+  const gstin = String(req.params.gstin ?? '').trim().toUpperCase();
+  if (!GST_RE.test(gstin)) throw AppError.badRequest('Enter a valid 15-character GST number');
+  ok(res, await checkGstForField(gstin));
+}));
 recceFieldRouter.get('/shops', asyncHandler(async (req, res) => { const out = await f.myShops(A(req), f.myShopsQuery.parse(req.query)); ok(res, out.items, out.meta); }));
 recceFieldRouter.get('/shops/:siteId', asyncHandler(async (req, res) => ok(res, await f.shopDetail(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.post('/shops/:siteId/start', asyncHandler(async (req, res) => ok(res, await f.startVisit(A(req), f.siteParam.parse(req.params).siteId))));
