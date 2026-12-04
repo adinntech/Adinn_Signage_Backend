@@ -4,17 +4,19 @@ import { exportFormat, tabularFile, type ExportColumn } from '../../common/tabul
 import { escapeRegex, listQuery, pageMeta } from '../../common/query';
 import { Vendor } from '../vendors/vendor.model';
 import { VendorPrice } from '../vendors/vendorPrice.model';
-import { pricedZohoContactIds, pricesOfZohoVendors, zohoSnapshot } from '../vendors/vendorPrice.service';
+import { pricedZohoContactIds, pricesOfZohoVendors, zohoSnapshot, zohoVendorContact } from '../vendors/vendorPrice.service';
 import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
 import { zohoGet } from './zoho.client';
+import { saveVendorDetail, saveVendorList } from './zoho.store';
 import { ZohoVendorCity } from './zohoVendorCity.model';
 import { canonicalCity, cityFromAddress, cityOf } from './zohoCity';
 import { toZohoVendorRow, type ZohoContact } from './zoho.mapper';
 
 /**
- * The "Zoho vendors" list. Nothing of Zoho's vendor list is stored here: the list is read from Zoho Books when the screen asks
- * for it. Only a vendor that gets a cost (price per shop, travelling cost) is kept, as a small snapshot on VendorPrice, so
- * "Vendors with cost" and the cost planning work without calling Zoho.
+ * The "Zoho vendors" list. Every Zoho vendor is saved in the database (ZohoVendorCity: list fields at once, full details paced in the
+ * background by the sync). ZOHO_API_ENABLED=true: the list is read live from Zoho Books as before and the sync keeps the copy fresh.
+ * ZOHO_API_ENABLED=false: Zoho is never called, every list, search and count comes from the saved copy. A vendor that gets a cost
+ * (price per shop, travelling cost) also keeps a small snapshot on VendorPrice, so "Vendors with cost" works either way.
  */
 
 export const zohoVendorListQuery = listQuery.extend({
@@ -56,29 +58,26 @@ async function runCitySync() {
   sync.running = true; sync.done = 0; sync.total = 0; sync.startedAt = Date.now(); delete sync.error;
   try {
     await recomputeCities();
-    type Page = { contacts?: { contact_id: string }[]; page_context?: { has_more_page?: boolean } };
+    type Page = { contacts?: ZohoContact[]; page_context?: { has_more_page?: boolean } };
     const ids: string[] = [];
     for (let page = 1; page <= 100; page++) {
       const r = await zohoGet<Page>('/contacts', { contact_type: 'vendor', per_page: 200, page });
+      // Every vendor of the page is saved right away (name, status, GST ...); the address and the rest follow below.
+      await saveVendorList(r.contacts ?? []);
       for (const c of r.contacts ?? []) ids.push(c.contact_id);
       if (!r.page_context?.has_more_page) break;
     }
     const fresh = new Set((await ZohoVendorCity.find({ checkedAt: { $gt: new Date(Date.now() - CITY_TTL_MS) } }).select('zohoContactId').lean()).map((k) => k.zohoContactId));
     // The Signage creditors (a few hundred) are read first, so their cities are ready in minutes; the rest of Zoho follows.
     const signage = new Set((await signageRows().catch(() => [] as Row[])).map((r) => r.zohoContactId));
+    // The Signage list is asked from Zoho by Contact Code, so those vendors carry that code even when the plain list did not show it.
+    if (signage.size) await ZohoVendorCity.updateMany({ zohoContactId: { $in: [...signage] }, contactCode: null }, { $set: { contactCode: env.ZOHO_VENDOR_CONTACT_CODE } });
     const todo = ids.filter((id) => !fresh.has(id)).sort((a, b) => Number(signage.has(b)) - Number(signage.has(a)));
     sync.signageTotal = signage.size; sync.signageLeft = todo.filter((id) => signage.has(id)).length;
     sync.total = ids.length; sync.done = ids.length - todo.length;
     for (const id of todo) {
       try {
-        const s = await zohoSnapshot(id, false);
-        if (s) {
-          await ZohoVendorCity.updateOne({ zohoContactId: id }, { $set: {
-            zohoContactId: id, vendorNo: s.vendorNo ?? null, name: s.name, email: s.email ?? null, mobile: s.mobile ?? null, gstin: s.gstin ?? null, pan: s.pan ?? null,
-            contactCode: s.contactCode ?? null, zohoStatus: s.zohoStatus, zohoCreatedAt: s.zohoCreatedAt ?? null, createdByName: s.createdByName ?? null,
-            city: cityOf(s.city, s.address), address: s.address ?? null, state: s.state ?? null, addresses: s.addresses ?? [], checkedAt: new Date(),
-          } }, { upsert: true });
-        }
+        await saveVendorDetail(await zohoVendorContact(id));
       } catch (e) {
         // Zoho refused (too many calls): wait a little and go on with the next vendor; it is read again on the next sync.
         if (/429|too many|rate/i.test((e as Error).message)) await new Promise((r) => setTimeout(r, 15_000));
@@ -94,22 +93,19 @@ async function runCitySync() {
   }
 }
 
-/** Starts reading the vendors' addresses in the background (once at a time). */
+/** Starts reading every vendor of Zoho into the database in the background (once at a time). Does nothing while Zoho is switched off. */
 export function startZohoCitySync() {
-  if (!sync.running) void runCitySync();
-  return { ...sync };
+  if (!sync.running && env.zohoEnabled) void runCitySync();
+  return { ...sync, disabled: !env.zohoEnabled };
 }
 
-/**
- * Keeps the stored copy in step with Zoho Books: every 30 minutes the vendor list is read and any vendor not stored yet
- * (e.g. the 589th, added in Zoho after the 588th) is read and stored. Vendors already stored are skipped until their weekly refresh.
- */
-const AUTO_SYNC_MS = 30 * 60 * 1000;
-export function startZohoVendorAutoSync() {
-  if (!env.zohoEnabled) return;
-  setTimeout(() => { if (!sync.running) void runCitySync(); }, 30_000).unref();
-  setInterval(() => { if (!sync.running) void runCitySync(); }, AUTO_SYNC_MS).unref();
+/** The vendor part of the Zoho sync, as a promise (the combined sync in zoho.sync.ts runs it after the customers). */
+export async function runVendorSync() {
+  if (!sync.running && env.zohoEnabled) await runCitySync();
 }
+
+/** Progress of the vendor sync, for the Zoho status screen. */
+export const vendorSyncState = () => ({ ...sync });
 
 /** The cities found so far (with how many vendors each) and how far the reading of the addresses is. */
 export async function zohoVendorCities() {
@@ -118,27 +114,43 @@ export async function zohoVendorCities() {
     ZohoVendorCity.estimatedDocumentCount(),
   ]);
   // A fresh start of the server (or nothing read yet): continue reading now. Vendors already read are skipped, so it carries on where it stopped.
-  if (!sync.running && (!started || have === 0)) startZohoCitySync();
+  if (env.zohoEnabled && !sync.running && (!started || have === 0)) startZohoCitySync();
   return { cities: rows.map((r) => ({ name: r._id, count: r.n })), sync: { running: sync.running, done: sync.done, total: sync.total, signageTotal: sync.signageTotal, signageLeft: sync.signageLeft, error: sync.error ?? null } };
 }
 
-/** Vendors of the chosen cities, from the copy read out of Zoho. */
-async function listByCities(q: ListQuery, chosen: string[]) {
-  const names = chosen.map((c) => canonicalCity(c) ?? c);
+const SIGNAGE_CODE = () => new RegExp('^\\s*' + escapeRegex(env.ZOHO_VENDOR_CONTACT_CODE.trim()) + '\\s*$', 'i');
+
+/**
+ * Vendors from the saved copy: those of the chosen cities, or (no city chosen) every vendor. This is the only list used while Zoho
+ * is switched off, so it understands everything the live list does: status, Signage-only, a typed search (name, number, phone, mail,
+ * GST, PAN, city, state, address), "cost added / not added" and "registered / not registered".
+ */
+async function listFromCopy(q: ListQuery, chosen: string[]) {
   const typed = q.q?.trim();
-  const filter: Record<string, unknown> = { city: { $in: names } };
+  const filter: Record<string, unknown> = {};
+  if (chosen.length) filter.city = { $in: chosen.map((c) => canonicalCity(c) ?? c) };
   if (q.status) filter.zohoStatus = q.status;
-  // The Signage-only switch: only the Signage creditors (Zoho Contact Code), as in the browsing list.
-  if ((q.signageOnly ?? env.ZOHO_SIGNAGE_CREDITORS_ONLY) === 'true') filter.contactCode = new RegExp('^\\s*' + escapeRegex(env.ZOHO_VENDOR_CONTACT_CODE.trim()) + '\\s*$', 'i');
-  if (typed) { const re = new RegExp(escapeRegex(typed), 'i'); filter.$or = [{ name: re }, { vendorNo: re }, { mobile: re }, { email: re }, { gstin: re }, { pan: re }]; }
-  const all = await ZohoVendorCity.find(filter).sort({ name: 1 }).lean();
-  const rows: Row[] = all.map((s) => ({ zohoContactId: s.zohoContactId, vendorNo: s.vendorNo ?? undefined, name: s.name ?? 'Zoho vendor', email: s.email ?? undefined, mobile: s.mobile ?? undefined, gstin: s.gstin ?? undefined, pan: s.pan ?? undefined, contactCode: s.contactCode ?? undefined, zohoStatus: s.zohoStatus === 'inactive' ? 'inactive' : 'active', zohoModifiedAt: undefined, zohoCreatedAt: s.zohoCreatedAt ?? undefined, city: s.city ?? null, address: s.address ?? null, createdByName: s.createdByName ?? null }));
-  let items = await decorate(rows);
+  // Signage-only narrows the browsing list and a city filter; a typed search looks through every vendor (as the live list does).
+  if ((chosen.length || !typed) && (q.signageOnly ?? env.ZOHO_SIGNAGE_CREDITORS_ONLY) === 'true') filter.contactCode = SIGNAGE_CODE();
+  if (typed) {
+    const re = new RegExp(escapeRegex(typed), 'i');
+    filter.$or = [{ name: re }, { vendorNo: re }, { mobile: re }, { email: re }, { gstin: re }, { pan: re }, ...(chosen.length ? [] : [{ city: re }, { state: re }, { address: re }])];
+  }
+  const toRows = (all: ZohoVendorCityRow[]): Row[] =>
+    all.map((s) => ({ zohoContactId: s.zohoContactId, vendorNo: s.vendorNo ?? undefined, name: s.name ?? 'Zoho vendor', email: s.email ?? undefined, mobile: s.mobile ?? undefined, gstin: s.gstin ?? undefined, pan: s.pan ?? undefined, contactCode: s.contactCode ?? undefined, zohoStatus: s.zohoStatus === 'inactive' ? 'inactive' : 'active', zohoModifiedAt: undefined, zohoCreatedAt: s.zohoCreatedAt ?? undefined, city: s.city ?? null, address: s.address ?? null, createdByName: s.createdByName ?? null }));
+  const sort = { name: 1, _id: 1 } as const;
+  // Only the cost / registered filters need every row decorated first; otherwise just the page asked for is read.
+  if (q.price !== 'missing' && q.price !== 'set' && q.registered !== 'no') {
+    const [page, total] = await Promise.all([ZohoVendorCity.find(filter).sort(sort).skip((q.page - 1) * q.limit).limit(q.limit).lean(), ZohoVendorCity.countDocuments(filter)]);
+    return { items: await decorate(toRows(page)), meta: { ...pageMeta(q.page, q.limit, total), syncing: sync.running } };
+  }
+  let items = await decorate(toRows(await ZohoVendorCity.find(filter).sort(sort).lean()));
   if (q.price === 'missing') items = items.filter((i) => i.price.ratePerShop == null);
   if (q.price === 'set') items = items.filter((i) => i.price.ratePerShop != null);
   if (q.registered === 'no') items = items.filter((i) => !i.vendor);
   return { items: items.slice((q.page - 1) * q.limit, q.page * q.limit), meta: { ...pageMeta(q.page, q.limit, items.length), syncing: sync.running } };
 }
+type ZohoVendorCityRow = { zohoContactId: string; vendorNo?: string | null; name?: string | null; email?: string | null; mobile?: string | null; gstin?: string | null; pan?: string | null; contactCode?: string | null; zohoStatus?: string | null; zohoCreatedAt?: Date | null; city?: string | null; address?: string | null; createdByName?: string | null };
 
 type ListQuery = z.infer<typeof zohoVendorListQuery>;
 
@@ -285,12 +297,14 @@ async function signageRows(): Promise<Row[]> {
  */
 export async function listZohoVendors(q: ListQuery) {
   const cityList = (q.cities ?? '').split(',').map((c) => c.trim()).filter(Boolean).slice(0, 10);
-  if (cityList.length) return listByCities(q, cityList);
+  if (cityList.length) return listFromCopy(q, cityList);
   if (q.price === 'set' || q.registered === 'yes') {
     const all = await storedRows(q);
     const items = all.slice((q.page - 1) * q.limit, q.page * q.limit);
     return { items: await decorate(items), meta: pageMeta(q.page, q.limit, all.length) };
   }
+  // Zoho switched off: nothing below may run (it all calls Zoho); the saved copy answers instead.
+  if (!env.zohoEnabled) return listFromCopy(q, []);
   // A typed search always looks through every vendor in Zoho (a vendor of another Contact Code, e.g. "Creditors - Admin", must be found too);
   // the Signage-only switch narrows only the browsing list.
   const signage = !q.q?.trim() && (q.signageOnly ?? env.ZOHO_SIGNAGE_CREDITORS_ONLY) === 'true';
@@ -412,11 +426,22 @@ function zohoCounts(signage: boolean, start: boolean) {
   return { ready: !!state.counts && !state.running, counting: state.running, counted: state.counted, error: state.error, ...(state.counts ?? { total: null, active: null, inactive: null }) };
 }
 
-/** Counts for the tiles: vendors with a cost and registered ones come from what is stored; the Zoho counts are counted live and kept in memory. */
+/** Vendor counts of the saved copy (no call to Zoho), in the same shape as the live counts. */
+async function copyCounts(signage: boolean) {
+  const rows = await ZohoVendorCity.aggregate<{ _id: string; n: number }>([{ $match: signage ? { contactCode: SIGNAGE_CODE() } : {} }, { $group: { _id: '$zohoStatus', n: { $sum: 1 } } }]);
+  const active = rows.find((r) => r._id === 'active')?.n ?? 0;
+  const inactive = rows.find((r) => r._id === 'inactive')?.n ?? 0;
+  return { ready: true, counting: false, counted: active + inactive, error: undefined, total: active + inactive, active, inactive };
+}
+
+/**
+ * Counts for the tiles: vendors with a cost and registered ones come from what is stored. The Zoho counts are counted live (and kept
+ * in memory) while Zoho is switched on, and come from the saved copy while it is off. `live` says which one the screen is looking at.
+ */
 export async function zohoVendorStatus(signageOnly?: 'true' | 'false', count = false) {
   const signage = (signageOnly ?? env.ZOHO_SIGNAGE_CREDITORS_ONLY) === 'true';
   const [costed, registered] = await Promise.all([pricedZohoContactIds().then((x) => x.length), Vendor.countDocuments({ zohoContactId: { $exists: true, $ne: null }, deletedAt: null })]);
-  return { live: true, costed, registered, signageOnlyDefault: env.ZOHO_SIGNAGE_CREDITORS_ONLY === 'true', contactCode: env.ZOHO_VENDOR_CONTACT_CODE, scope: signage ? 'signage' : 'all', zoho: zohoCounts(signage, count) };
+  return { live: env.zohoEnabled, source: env.zohoEnabled ? 'zoho' : 'database', costed, registered, signageOnlyDefault: env.ZOHO_SIGNAGE_CREDITORS_ONLY === 'true', contactCode: env.ZOHO_VENDOR_CONTACT_CODE, scope: signage ? 'signage' : 'all', zoho: env.zohoEnabled ? zohoCounts(signage, count) : await copyCounts(signage) };
 }
 
 export const zohoExportQuery = z.object({ format: exportFormat, status: z.enum(['active', 'inactive']).optional(), q: z.string().trim().max(100).optional(), price: z.enum(['set', 'missing']).optional() });

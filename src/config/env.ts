@@ -150,6 +150,13 @@ const schema = z
     ZOHO_VENDOR_CONTACT_CODE: z.string().trim().min(1).default('Creditors - Signage'),
     /** true: the Zoho vendors list keeps only the Signage creditors (Contact Code above, about 577). false: every vendor in Zoho (about 8,111). */
     ZOHO_SIGNAGE_CREDITORS_ONLY: z.enum(['true', 'false']).default('true'),
+    /**
+     * MASTER SWITCH. false (default): no call is ever made to Zoho; vendors, customers and clients are read from the copy saved in
+     * our database. true: Zoho is called (screens, estimates, and the background sync that keeps the database copy up to date).
+     */
+    ZOHO_API_ENABLED: z.enum(['true', 'false']).default('false'),
+    /** How often the background sync re-reads Zoho while the switch is on (minutes). Each run is only list pages: details are re-read weekly. */
+    ZOHO_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(60),
     DO_SPACES_BUCKET: optional,
     DO_SPACES_ENDPOINT: optional,
     DO_SPACES_REGION: optional,
@@ -206,9 +213,16 @@ export const env = {
   signageMailEnabled: !!(parsed.data.SIGNAGE_MAIL_URL && parsed.data.SIGNAGE_MAIL_KEY),
   /** Project code request email (Recce Assign): the signage email API (SIGNAGE_MAIL_API_URL + SIGNAGE_MAIL_API_KEY). */
   signageProjectMailEnabled: !!((parsed.data.SIGNAGE_MAIL_API_URL ?? parsed.data.SIGNAGE_MAIL_URL) && (parsed.data.SIGNAGE_MAIL_API_KEY ?? parsed.data.SIGNAGE_MAIL_KEY)),
-  zohoCustomersLive: !!(parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN),
+  /** The ZOHO_API_ENABLED master switch alone (keys may or may not be there). */
+  zohoApiOn: parsed.data.ZOHO_API_ENABLED === 'true',
+  /** Zoho keys are in the environment (whatever the switch says). */
+  zohoConfigured: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
+  /** CRM customers: keys present AND the switch on. */
+  zohoCustomersLive: parsed.data.ZOHO_API_ENABLED === 'true' && !!(parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN),
   zohoCanRefresh: !!(parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN),
-  zohoEnabled: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
+  /** Zoho may be called right now: the switch is on AND the keys are there. Everything that reads Zoho live checks this. */
+  zohoEnabled: parsed.data.ZOHO_API_ENABLED === 'true' && !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
+  zohoSyncMs: parsed.data.ZOHO_SYNC_INTERVAL_MINUTES * 60_000,
   zohoAccountsUrl: parsed.data.ZOHO_ACCOUNTS_URL.replace(/\/+$/, ''),
   zohoApiUrl: parsed.data.ZOHO_API_URL.replace(/\/+$/, ''),
   pushEnabled: !!(parsed.data.VAPID_PUBLIC_KEY && parsed.data.VAPID_PRIVATE_KEY),

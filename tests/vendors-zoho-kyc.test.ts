@@ -41,6 +41,7 @@ beforeAll(async () => {
   process.env.JWT_ACCESS_SECRET = 'test-secret-test-secret-test-secret-123';
   process.env.STORAGE_TYPE = 'local';
   process.env.LOCAL_UPLOAD_PATH = root;
+  process.env.ZOHO_API_ENABLED = 'true'; // these tests stub fetch; with the switch off Zoho is never called (see tests/zoho-switch.test.ts)
   process.env.ZOHO_ORGANIZATION_ID = '1';
   process.env.ZOHO_ACCESS_TOKEN = 'test-token';
   env = (await import('../src/config/env')).env;
