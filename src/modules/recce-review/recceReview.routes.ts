@@ -109,6 +109,7 @@ recceReviewRouter.get('/tracking/projects/:projectId/export/ppt', trackers, asyn
 // Unit-wise review: approve / reject units for the reviewer's own stage, and the voice note on their unit rejection (multipart: file, boardKey, unitKey, versionNo).
 recceReviewRouter.post('/submissions/:id/units/decision', asyncHandler(async (req, res) => ok(res, await un.decideUnits(A(req), un.submissionParam.parse(req.params).id, un.unitDecisionBody.parse(req.body)))));
 recceReviewRouter.post('/submissions/:id/units/voice-note', upload.single('file'), asyncHandler(async (req, res) => ok(res, await un.addUnitVoiceNote(A(req), un.submissionParam.parse(req.params).id, un.voiceBody.parse(req.body), one(req)), undefined, 201)));
+recceReviewRouter.post('/submissions/:id/voice-note', upload.single('file'), asyncHandler(async (req, res) => ok(res, await un.addReviewVoiceNote(A(req), un.submissionParam.parse(req.params).id, un.reviewVoiceBody.parse(req.body), one(req)), undefined, 201)));
 recceReviewRouter.post('/submissions/:id/items', asyncHandler(async (req, res) => ok(res, await pa.decideItem(A(req), r.idParam.parse(req.params).id, pa.itemBody.parse(req.body)))));
 recceReviewRouter.get('/submissions/:id', asyncHandler(async (req, res) => ok(res, await r.workspace(A(req), r.idParam.parse(req.params).id))));
 recceReviewRouter.get('/submissions/:id/versions/compare', asyncHandler(async (req, res) => ok(res, await r.reviewCompare(A(req), r.idParam.parse(req.params).id, compareQuery.parse(req.query)))));

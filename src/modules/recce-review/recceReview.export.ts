@@ -10,10 +10,10 @@ import { readStoredFile } from '../files/file.service';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
 import { visibleProject } from './recceReview.approval';
-import { clientNameFor, nameMap } from './recceReview.common';
-import { RecceSubmission, STAGE_LABEL, type ReviewStage } from './recceReview.model';
+import { clientNameFor, flatItems, nameMap, type MediaItem } from './recceReview.common';
+import { isRenderCategory, RecceSubmission, STAGE_LABEL, type ReviewStage } from './recceReview.model';
 import { trackStatus } from './recceReview.tracking';
-import { hasUnits, storedItemsOf } from './recceReview.units';
+import { boardLabel } from './recceReview.versions';
 
 /**
  * Recce Tracking exports for one project (CS / OPS): PDF of every shop, Excel and PPT of fully approved shops only.
@@ -47,7 +47,11 @@ interface ExUnit {
 }
 interface ExShop { code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean }
 
-/** The selected project's shops with their units, current decisions and front photo records (no file bytes yet). */
+/**
+ * The selected project's shops with their boards, the shop's review decision and each board's front photo record (no file bytes yet).
+ * Read from the shop-level review (2026-12-04): the current version's boards and photos, the stage decisions (one approval is enough)
+ * and the reviewers' marks / rework items on each board. 2D drawings and 3D previews are not exported (photos only).
+ */
 async function collect(actor: Actor, projectId: string) {
   const project = await visibleProject(actor, projectId);
   const [sites, subs, client] = await Promise.all([
@@ -56,43 +60,56 @@ async function collect(actor: Actor, projectId: string) {
     clientNameFor(project),
   ]);
   const subBy = new Map(subs.map((s) => [String(s.site), s]));
-  const itemsBy = new Map(subs.map((s) => [String(s.site), hasUnits(s) ? storedItemsOf(s) : []]));
-  const reviewers = [...itemsBy.values()].flat().flatMap((m: Row) => (m.units ?? []).flatMap((u: Row) => (u.reviews ?? []).map((r: Row) => r.reviewer)));
+  const reviewers = subs.flatMap((s) => (s.reviews ?? []).map((r: Row) => r.reviewer));
   const [vNames, uNames] = await Promise.all([
     Vendor.find({ _id: { $in: [...new Set(sites.map((s) => s.vendor).filter(Boolean).map(String))] } }).select('name').lean().then((v) => new Map(v.map((x) => [String(x._id), String(x.name)]))),
     nameMap([...sites.map((s) => s.assignedTo), ...reviewers]),
   ]);
   const who = (id: unknown) => (id ? (uNames.get(String(id)) ?? '').replace(/\s*\(login\)\s*$/i, '') : '');
+  const role = (st: string) => STAGE_LABEL[st as ReviewStage] ?? st;
+  const VERB: Record<string, string> = { APPROVED: 'Approved', REJECTED: 'Rejected', REWORK: 'Rework' };
 
   const shops: ExShop[] = sites.map((s) => {
     const sub = subBy.get(String(s._id));
-    const units: ExUnit[] = (itemsBy.get(String(s._id)) ?? []).flatMap((m: Row) =>
-      (m.units ?? []).map((u: Row) => {
-        const cur = u.currentVersion ?? 0;
-        const reviews = (u.reviews ?? []).filter((r: Row) => r.version === cur);
-        const last = [...reviews].reverse().find((r: Row) => ['APPROVED', 'REJECTED', 'REVERTED'].includes(r.decision));
-        const appr = [...reviews].reverse().find((r: Row) => r.decision === 'APPROVED');
-        const ver = (u.versions ?? []).find((v: Row) => v.version === cur);
-        const ids = new Set((ver?.photoIds ?? []).map(String));
-        const photos = (u.photos ?? []).filter((p: Row) => !ids.size || ids.has(String(p._id)));
-        const role = (st: string) => STAGE_LABEL[st as ReviewStage] ?? st;
-        return {
-          mediaType: m.mediaType || m.name || m.mediaKey, unitId: u.unitId ?? `Unit ${u.unitNo}`, side: SIDE(m.sideType), quantity: m.quantity ?? m.units?.length ?? 1,
-          status: u.status, version: cur, installationType: human(u.installationType), measurement: u.measurement ?? null,
-          answers: (u.answers ?? []).map((a: Row) => ({ question: a.question || a.questionId, answer: a.answer ?? '' })),
-          decision: last ? { verb: last.decision === 'APPROVED' ? 'Approved' : last.decision === 'REVERTED' ? 'Reverted' : 'Rejected', by: who(last.reviewer), role: role(last.stage), at: last.decidedAt ?? null, remarks: last.revertReason || last.comment || '' } : null,
-          approval: u.status === 'APPROVED' && appr ? { by: who(appr.reviewer), role: role(appr.stage), at: appr.decidedAt ?? null } : null,
-          front: photos.find((p: Row) => p.category === 'SHOP_FRONT') ?? null,
-        };
-      }),
-    );
+    const cur = sub?.currentVersion ?? 0;
+    const ver = cur ? (sub.versions ?? []).find((v: Row) => v.version === cur) : null;
+    const boards: MediaItem[] = ver?.mediaItems?.length ? ver.mediaItems : flatItems(sub?.mediaItems);
+    const inVersion = new Set((ver?.photos ?? []).map(String));
+    const photos: Row[] = (sub?.photos ?? []).filter((p: Row) => !isRenderCategory(p.category) && (inVersion.size ? inVersion.has(String(p._id)) : p.state !== 'REMOVED'));
+    // The stage decision that sets the shop's state now: the latest real decision on the current version.
+    const decided = (sub?.reviews ?? []).filter((r: Row) => r.versionNo === cur && VERB[r.decision] && r.decidedAt).sort((a: Row, b: Row) => +new Date(a.decidedAt) - +new Date(b.decidedAt));
+    const last = decided.at(-1);
+    const appr = [...decided].reverse().find((r: Row) => r.decision === 'APPROVED');
+    const marks = (sub?.marks ?? []).filter((m: Row) => m.versionNo === cur && (m.decision === 'REJECTED' || m.decision === 'REWORK'));
+    const openItems = (sub?.reworks ?? []).filter((r: Row) => r.versionNo === cur).flatMap((r: Row) => r.items ?? []);
+    const shopStatus = String(sub?.status ?? '');
+    const units: ExUnit[] = boards.map((b) => {
+      const mine = photos.filter((p) => p.mediaKey === b.key);
+      const mineIds = new Set(mine.map((p) => String(p._id)));
+      const flagged = [...marks.filter((m: Row) => m.mediaKey === b.key || (m.photo && mineIds.has(String(m.photo)))), ...openItems.filter((i: Row) => i.mediaKey === b.key || (i.photo && mineIds.has(String(i.photo))))];
+      // Board state: the shop's outcome, narrowed to this board when the reviewers pointed at it.
+      const status = shopStatus === 'APPROVED' ? 'APPROVED'
+        : shopStatus === 'REJECTED' ? 'REJECTED'
+        : shopStatus === 'REWORK_REQUIRED' ? (flagged.length || !openItems.length ? 'REWORK' : 'APPROVED')
+        : shopStatus === 'SUBMITTED' || shopStatus === 'UNDER_REVIEW' ? (flagged.length ? 'REWORK' : 'SUBMITTED')
+        : 'DRAFT';
+      const answers = b.answers && typeof b.answers === 'object' ? Object.entries(b.answers as Record<string, unknown>).filter(([, v]) => v != null && v !== '').map(([k, v]) => ({ question: human(k), answer: Array.isArray(v) ? v.join(', ') : String(v) })) : [];
+      return {
+        mediaType: b.mediaType || b.name || b.key, unitId: boardLabel(b), side: SIDE(b.sided), quantity: b.quantity ?? 1,
+        status, version: cur, installationType: human(b.installationType), measurement: b.width || b.height ? { width: b.width ?? null, height: b.height ?? null, unit: b.unit ?? 'FT' } : null,
+        answers,
+        decision: last ? { verb: VERB[last.decision]!, by: who(last.reviewer), role: role(last.stage), at: last.decidedAt ?? null, remarks: last.comment || '' } : null,
+        approval: shopStatus === 'APPROVED' && appr ? { by: who(appr.reviewer), role: role(appr.stage), at: appr.decidedAt ?? null } : null,
+        front: mine.filter((p) => p.category === 'SHOP_FRONT').at(-1) ?? null,
+      };
+    });
     return {
       code: s.siteCode ?? '', name: s.shopName ?? s.siteCode ?? '', address: [s.address1, s.location, s.pincode].filter(Boolean).join(', '), district: s.district ?? '',
       team: s.channel === 'VENDOR' ? (vNames.get(String(s.vendor)) ?? '') : s.channel === 'IN_HOUSE' ? who(s.assignedTo) : '',
       channel: s.channel === 'VENDOR' ? 'Vendor' : s.channel === 'IN_HOUSE' ? 'In-house' : '', status: SHOP_LABEL[trackStatus(s, sub)] ?? '-',
-      units,
-      // Approved shop = every unit currently approved (CS or OPS); partial / rework / pending / reverted shops are left out.
-      approved: units.length > 0 && units.every((u) => u.status === 'APPROVED'),
+      units: cur ? units : [],
+      // Approved shop = the shop's review is approved (one stage, CS or OPS, is enough); rework / pending / rejected shops are left out.
+      approved: shopStatus === 'APPROVED' && units.length > 0,
     };
   });
   return { project: { code: String(project.code ?? ''), name: String(project.name ?? ''), client: client ?? '' }, shops };

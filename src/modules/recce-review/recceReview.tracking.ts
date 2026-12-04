@@ -51,7 +51,7 @@ export const bucketOf = (s: TrackStatus) => (s === 'COMPLETED' ? 'completed' : s
 const pct = (n: number, d: number) => (d ? Math.round((n / d) * 100) : 0);
 const memberKey = (s: Row) => (s.channel === 'VENDOR' ? (s.vendor ? String(s.vendor) : 'none') : s.assignedTo ? String(s.assignedTo) : 'none');
 
-const SITE_FIELDS = 'shopName siteCode district location address1 pincode lat lng channel vendor assignedTo allocatedAt assignedToAt';
+const SITE_FIELDS = 'shopName dealerName siteCode district location address1 pincode lat lng channel vendor assignedTo allocatedAt assignedToAt';
 const SUB_FIELDS = 'site status currentVersion submittedAt finalApprovedAt reviews.versionNo reviews.stage reviews.decision reviews.reviewer reviews.decidedAt';
 
 async function load(projectId: Types.ObjectId) {
@@ -171,7 +171,7 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
     const cs = stageDecision(sub, 'CS');
     const ops = stageDecision(sub, 'OPS');
     return {
-      siteId: String(s._id), submissionId: sub ? String(sub._id) : null, siteCode: s.siteCode, shopName: s.shopName ?? null,
+      siteId: String(s._id), submissionId: sub ? String(sub._id) : null, siteCode: s.siteCode, shopName: s.shopName ?? null, dealerName: s.dealerName ?? null,
       location: [s.location, s.district].filter(Boolean).join(', ') || null, district: s.district ?? null, address: [s.address1, s.pincode].filter(Boolean).join(', ') || null,
       lat: s.lat ?? null, lng: s.lng ?? null, channel: s.channel ?? null, memberId: s.channel ? memberKey(s) : null, team: team(s),
       allocatedAt: s.assignedToAt ?? s.allocatedAt ?? null, status: trackStatus(s, sub), recceStatus: sub?.status ?? null, version: sub?.currentVersion ?? 0,

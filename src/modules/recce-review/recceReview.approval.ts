@@ -10,7 +10,6 @@ import { Vendor } from '../vendors/vendor.model';
 import { assertCanSeeProject, assertProjectOpen, clientNameFor, EVENT_LABEL, logEvent, nameMap, oid, presentPhoto, REVIEWABLE, reviewProjectFilter, stageOf } from './recceReview.common';
 import { ITEM_KINDS, RecceSubmission, REVIEW_STAGES, STAGE_LABEL, type ReviewStage } from './recceReview.model';
 import { workspace } from './recceReview.review';
-import { hasUnits } from './recceReview.units';
 
 /**
  * Project Approval (Client Servicing and Recce Operations): project-wise and shop-wise views over the SAME recce submissions and
@@ -302,7 +301,6 @@ export async function decideItem(actor: Actor, id: string, input: z.infer<typeof
   const sub = await RecceSubmission.findById(id);
   if (!sub) throw AppError.notFound('Submission not found');
   await assertCanSeeProject(actor, sub.project);
-  if (hasUnits(sub)) throw AppError.conflict('This shop is reviewed unit by unit. Approve or reject each unit.');
   await assertProjectOpen(sub.project);
   if (!(REVIEWABLE as string[]).includes(sub.status)) throw AppError.conflict('This submission is not waiting for review');
   if (input.versionNo !== sub.currentVersion) throw AppError.conflict(`Version ${sub.currentVersion} is current now. Reload before deciding.`);

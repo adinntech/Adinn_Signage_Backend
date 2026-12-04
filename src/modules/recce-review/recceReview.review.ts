@@ -14,7 +14,7 @@ import { User } from '../users/user.model';
 import {
   assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, getConfig, link, logEvent, MONITOR_ROLES, flatItems, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
-import { hasUnits, overrideUnits, presentShopUnits, reopenUnits } from './recceReview.units';
+import { overrideUnits, presentShopUnits, reopenUnits } from './recceReview.units';
 import { OPEN_STAGE } from './recceReview.field';
 import { nestBoards } from './recceReview.boards';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
@@ -71,12 +71,15 @@ const DECIDED = ['APPROVED', 'REJECTED', 'REWORK'];
 const CHANGEABLE: RecceStatus[] = [...REVIEWABLE, 'APPROVED'];
 const byTime = (a: { createdAt?: Date | null }, b: { createdAt?: Date | null }) => timeOf(a.createdAt) - timeOf(b.createdAt);
 
-/** Overall status of a version from the decision of every stage. Rejection beats rework, rework beats approval. */
-function overallOutcome(stages: ReviewStage[], map: Record<string, string>): { status: string; pendingStage: ReviewStage | null } {
+/**
+ * Overall status of a version from the decision of every stage. Rejection beats rework, rework beats approval.
+ * ONE approval is enough (2026-12-04): the first stage that approves completes the version; the other stage's waiting review becomes VOID ("not needed").
+ */
+export function overallOutcome(stages: ReviewStage[], map: Record<string, string>): { status: string; pendingStage: ReviewStage | null } {
   const of = (d: string) => stages.some((s) => map[s] === d);
   if (of('REJECTED')) return { status: 'REJECTED', pendingStage: null };
   if (of('REWORK')) return { status: 'REWORK_REQUIRED', pendingStage: null };
-  if (stages.every((s) => map[s] === 'APPROVED')) return { status: 'APPROVED', pendingStage: null };
+  if (of('APPROVED')) return { status: 'APPROVED', pendingStage: null };
   return { status: 'UNDER_REVIEW', pendingStage: OPEN_STAGE(stages, map) };
 }
 
@@ -116,7 +119,7 @@ export async function notifyFinalApproval(actor: Actor, sub: InstanceType<typeof
   const clientName = p ? await clientNameFor(p) : null;
   await notify({
     recipients: people, kind: 'RECCE_REVIEWED', path: reviewPath(sub._id), site: sub.site, actorId: actor.id, project: p ? { _id: sub.project, code: p.code, clientName: clientName ?? undefined } : undefined as never,
-    title: 'Shop approved by all stages', body: `${site ? siteLabel(site) : 'Shop'}: version ${versionNo} is approved by ${stages.map((s) => STAGE_LABEL[s]).join(' and ')}.`,
+    title: 'Shop approved', body: `${site ? siteLabel(site) : 'Shop'}: version ${versionNo} is approved (${stages.map((s) => STAGE_LABEL[s]).join(' / ')}).`,
     dedupe: (r) => `recce-final:${String(sub._id)}:${versionNo}:${r}`,
   });
 }
@@ -315,7 +318,6 @@ function checkDecisionInput(sub: InstanceType<typeof RecceSubmission>, input: z.
 export async function decide(actor: Actor, id: string, input: z.infer<typeof decideBody>) {
   assertStageRights(actor, input.stage);
   const sub = await loadSubmission(actor, id);
-  if (hasUnits(sub)) throw AppError.conflict('This shop is reviewed unit by unit. Approve or reject each unit.');
   await assertProjectOpen(sub.project);
   if (!(REVIEWABLE as string[]).includes(sub.status)) throw AppError.conflict('This submission is not waiting for review');
   if (input.versionNo !== sub.currentVersion) throw AppError.conflict(`Version ${sub.currentVersion} is current now. Reload before deciding.`);
@@ -369,7 +371,8 @@ export async function decide(actor: Actor, id: string, input: z.infer<typeof dec
     }
   }
   const weMoved = !!moved.modifiedCount;
-  if (status === 'REJECTED' || status === 'REWORK_REQUIRED') await RecceSubmission.updateOne({ _id: sub._id }, { $set: { 'reviews.$[r].decision': 'VOID' } }, { arrayFilters: [{ 'r.versionNo': version.version, 'r.decision': 'PENDING' }] });
+  // Any outcome ends the round: the other stage's waiting review is not needed any more (one approval is enough).
+  if (status === 'REJECTED' || status === 'REWORK_REQUIRED' || status === 'APPROVED') await RecceSubmission.updateOne({ _id: sub._id }, { $set: { 'reviews.$[r].decision': 'VOID' } }, { arrayFilters: [{ 'r.versionNo': version.version, 'r.decision': 'PENDING' }] });
   if (decision === 'REWORK') {
     await RecceSubmission.updateOne({ _id: sub._id }, {
       $push: { reworks: { _id: new Types.ObjectId(), versionNo: version.version, stage: input.stage, kind: input.decision === 'ADDITIONAL' ? 'ADDITIONAL' : 'REWORK', instructions: comment, requestedBy: actor.id, status: 'OPEN', createdAt: new Date(), items: sentItems.map((i) => ({ _id: new Types.ObjectId(), ...i, resolved: false })) } },
