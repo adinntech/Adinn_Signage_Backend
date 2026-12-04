@@ -1,6 +1,6 @@
 import { Types } from 'mongoose';
 import { AppError } from '../../common/errors';
-import { isScoped, projectScope } from '../../common/project-access';
+import { isScoped } from '../../common/project-access';
 import type { Actor } from '../../common/query';
 import { AuditLog } from '../audit/auditLog.model';
 import { Client } from '../clients/client.model';
@@ -79,7 +79,8 @@ export async function csProjectFilter(actor: Actor) {
 /** Mongo filter on projects the person may review. Everyone else gets nothing. */
 export async function reviewProjectFilter(actor: Actor): Promise<Record<string, unknown> | null> {
   if (actor.role === 'SUPER_ADMIN' || actor.role === 'MANAGEMENT') return { deletedAt: null };
-  if (OPS_ROLES.includes(actor.role)) return { deletedAt: null, ...(await projectScope(actor)) };
+  // Operations review every project's recce submissions (not only the projects assigned to them): CS and OPS both decide each shop.
+  if (OPS_ROLES.includes(actor.role)) return { deletedAt: null };
   if (actor.role === 'CLIENT_SERVICING') return { deletedAt: null, ...(await csProjectFilter(actor)) };
   return null;
 }

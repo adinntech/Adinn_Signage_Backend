@@ -318,10 +318,10 @@ describe('who can read a thread', () => {
       expect((await say(who, ids.S1, 'hello')).status, who).toBe(404);
     }
   });
-  it('field logins cannot use the review thread; reviewers outside the project get 404', async () => {
+  it('field logins cannot use the review thread; every reviewer (also another Operations login) can read it', async () => {
     const sub = (await detail('VA', ids.S1)).submissionId;
     expect((await api().get(`/api/v1/recce-review/submissions/${sub}/messages`).set(as('VA'))).status).toBe(404);
-    expect((await api().get(`/api/v1/recce-review/submissions/${sub}/messages/unread`).set(as('OPS2'))).status).toBe(404);
+    expect((await api().get(`/api/v1/recce-review/submissions/${sub}/messages/unread`).set(as('OPS2'))).status).toBe(200);
     expect((await api().get(`/api/v1/recce-review/submissions/${sub}/messages`).set(as('OPS')).query({ limit: 1 })).status).toBe(200);
   });
 });
@@ -394,12 +394,12 @@ describe('staff performance', () => {
     expect(d.vendors.map((v: { name: string; started: number; completed: number }) => [v.name, v.started, v.completed])).toEqual([['VND-A', 2, 1], ['VND-B', 1, 0]]);
     expect(d.vendors[0].reworkCount).toBe(1);
   });
-  it('Operations and Client Servicing see only their projects; another project is 404; Management sees all', async () => {
-    expect((await perf('OPS')).body.data.totals.started).toBe(4);
-    expect((await perf('OPS2')).body.data.totals.started).toBe(1);
+  it('Operations and Management see every project; Client Servicing only theirs', async () => {
+    expect((await perf('OPS')).body.data.totals.started).toBe(5);
+    expect((await perf('OPS2')).body.data.totals.started).toBe(5);
     expect((await perf('CS')).body.data.totals.started).toBe(4); // created P-M3 only
     expect((await perf('MGMT')).body.data.totals.started).toBe(5);
-    expect((await perf('OPS', `?projectId=${ids.P2}`)).status).toBe(404);
+    expect((await perf('OPS', `?projectId=${ids.P2}`)).body.data.totals.started).toBe(1);
     expect((await perf('OPS2', `?projectId=${ids.P2}`)).body.data.totals.started).toBe(1);
     expect((await perf('ADMIN', `?projectId=${ids.P1}`)).body.data.totals.started).toBe(4);
   });

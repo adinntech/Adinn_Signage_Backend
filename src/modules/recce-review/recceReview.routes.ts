@@ -91,7 +91,7 @@ recceReviewRouter.get('/approval/projects/:projectId', asyncHandler(async (req, 
 recceReviewRouter.get('/approval/projects/:projectId/shops', asyncHandler(async (req, res) => { const out = await pa.approvalShops(A(req), pa.projectParam.parse(req.params).projectId, pa.shopsQuery.parse(req.query)); ok(res, out); }));
 recceReviewRouter.get('/approval/shops/:siteId', asyncHandler(async (req, res) => ok(res, await pa.approvalShopRef(A(req), pa.siteParam.parse(req.params).siteId))));
 // Project Tracking (Client Servicing): allocation mind map, shop-wise progress and activity of one project (read-only).
-// Operations see only the projects assigned to them (visibleProject → reviewProjectFilter).
+// Operations see every project (visibleProject → reviewProjectFilter).
 const trackers = requireRole('OPERATIONS', 'RECCE_COORDINATOR', 'CLIENT_SERVICING', 'SUPER_ADMIN');
 recceReviewRouter.get('/tracking/projects/:projectId', trackers, asyncHandler(async (req, res) => ok(res, await pt.trackingOverview(A(req), pa.projectParam.parse(req.params).projectId))));
 recceReviewRouter.get('/tracking/projects/:projectId/shops', trackers, asyncHandler(async (req, res) => { const out = await pt.trackingShops(A(req), pa.projectParam.parse(req.params).projectId, pt.trackingShopsQuery.parse(req.query)); ok(res, out); }));
