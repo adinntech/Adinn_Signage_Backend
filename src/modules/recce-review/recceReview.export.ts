@@ -7,6 +7,7 @@ import { tabularFile, type ExportColumn } from '../../common/tabular';
 import { AppError } from '../../common/errors';
 import type { Actor } from '../../common/query';
 import { readStoredFile } from '../files/file.service';
+import { LOGO_PATHS, LOGO_VIEWBOX } from '../ratecards/adinn-logo';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
 import { visibleProject } from './recceReview.approval';
@@ -36,7 +37,9 @@ const size = (m: Row) => (m?.width != null && m?.height != null ? `${num(m.width
 /** Width / height in inches, as the PPT templates print them (48” × 36”). */
 const INCH: Record<string, number> = { FT: 12, IN: 1, CM: 1 / 2.54, MM: 1 / 25.4, M: 39.3701 };
 const inches = (m: Row) => (m?.width != null && m?.height != null ? `${num(m.width * (INCH[m.unit ?? 'FT'] ?? 1))}” × ${num(m.height * (INCH[m.unit ?? 'FT'] ?? 1))}”` : '');
-const safeName = (s: string) => s.replace(/[^\w.-]+/g, '_');
+/** Download name: the project name as the team knows it ("AGNI STEELS PRIVATE LIMITED - 20261117ORD#3"), else client - code. Only characters a file name and the download header accept. */
+const fileBase = (p: { code: string; name: string; client: string }) =>
+  (p.name.trim() || [p.client, p.code].filter(Boolean).join(' - ') || 'Recce').replace(/[\\/:*?"<>|]+/g, '-').replace(/[^\x20-\x7E]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 150);
 
 interface ExUnit {
   mediaType: string; unitId: string; side: string; quantity: number; status: string; version: number; installationType: string;
@@ -55,7 +58,7 @@ interface ExShop { code: string; name: string; address: string; district: string
 async function collect(actor: Actor, projectId: string) {
   const project = await visibleProject(actor, projectId);
   const [sites, subs, client] = await Promise.all([
-    Site.find({ project: project._id, deletedAt: null }).select('shopName siteCode district location address1 pincode channel vendor assignedTo').sort({ seq: 1, _id: 1 }).lean<Row[]>().exec(),
+    Site.find({ project: project._id, deletedAt: null }).select('shopName dealerName siteCode district location address1 pincode channel vendor assignedTo').sort({ seq: 1, _id: 1 }).lean<Row[]>().exec(),
     RecceSubmission.find({ project: project._id }).lean<Row[]>().exec(),
     clientNameFor(project),
   ]);
@@ -100,11 +103,12 @@ async function collect(actor: Actor, projectId: string) {
         answers,
         decision: last ? { verb: VERB[last.decision]!, by: who(last.reviewer), role: role(last.stage), at: last.decidedAt ?? null, remarks: last.comment || '' } : null,
         approval: shopStatus === 'APPROVED' && appr ? { by: who(appr.reviewer), role: role(appr.stage), at: appr.decidedAt ?? null } : null,
-        front: mine.filter((p) => p.category === 'SHOP_FRONT').at(-1) ?? null,
+        // The board's Front view; when it was not taken, the first other photo of the board in this order (any photo at the end).
+        front: mine.filter((p) => p.category === 'SHOP_FRONT').at(-1) ?? FRONT_FALLBACK.map((c) => mine.find((p) => p.category === c)).find(Boolean) ?? mine[0] ?? null,
       };
     });
     return {
-      code: s.siteCode ?? '', name: s.shopName ?? s.siteCode ?? '', address: [s.address1, s.location, s.pincode].filter(Boolean).join(', '), district: s.district ?? '',
+      code: s.siteCode ?? '', name: s.shopName?.trim() || s.dealerName?.trim() || s.siteCode || '', address: [s.address1, s.location, s.pincode].filter(Boolean).join(', '), district: s.district ?? '',
       team: s.channel === 'VENDOR' ? (vNames.get(String(s.vendor)) ?? '') : s.channel === 'IN_HOUSE' ? who(s.assignedTo) : '',
       channel: s.channel === 'VENDOR' ? 'Vendor' : s.channel === 'IN_HOUSE' ? 'In-house' : '', status: SHOP_LABEL[trackStatus(s, sub)] ?? '-',
       units: cur ? units : [],
@@ -157,6 +161,9 @@ const MUTED = '#5B6B82';
 const LINE = '#D5DCE8';
 const TONE: Record<string, string> = { Approved: '#047857', Rework: '#B91C1C', Rejected: '#B91C1C', 'Yet to Review': '#1D4ED8', 'Under review': '#B45309' };
 
+/** Photo used for a board in the PDF / PPT when it has no Front view (closest views first). */
+const FRONT_FALLBACK = ['CLOSE_UP', 'LEFT_SIDE', 'RIGHT_SIDE', 'BACK_VIEW', 'SIDE_VIEW', 'ANNOTATED_VIEW', 'NAME_BOARD', 'LONG_SHOT', 'SURROUNDINGS', 'LOCATION_VIEW', 'EXISTING_BOARD', 'MOUNTING_AREA', 'MEASUREMENT', 'ADDITIONAL'];
+
 export async function exportPdf(actor: Actor, projectId: string) {
   const { project, shops } = await collect(actor, projectId);
   const fronts = await loadFronts(shops.flatMap((s) => s.units));
@@ -178,10 +185,20 @@ export async function exportPdf(actor: Actor, projectId: string) {
     const ensure = (h: number) => { if (doc.y + h > bottom()) doc.addPage(); };
 
     // Cover: project, client and status counts.
-    doc.rect(0, 0, doc.page.width, 110).fill(NAVY);
-    doc.fillColor('#FFFFFF').font(B).fontSize(20).text('Recce Report', L, 34);
-    doc.font(R).fontSize(11).text(`${project.code} · ${project.name}`, L, 64);
-    doc.text(`Client: ${project.client || '-'}`, L, 82);
+    // White header: ADINN logo (vector, same as the quotation PDF) on the left, the report title and project beside it, a line below.
+    doc.rect(0, 0, doc.page.width, 110).fill('#FFFFFF');
+    const lw = 120;
+    const ls = lw / LOGO_VIEWBOX.width;
+    const lh = LOGO_VIEWBOX.height * ls;
+    doc.save().translate(L, 55 - lh / 2).scale(ls);
+    for (const p of LOGO_PATHS) doc.path(p.d).fill(p.fill, p.evenOdd ? 'even-odd' : 'non-zero');
+    doc.restore();
+    const hx = L + lw + 24;
+    doc.moveTo(hx - 12, 30).lineTo(hx - 12, 80).lineWidth(0.8).strokeColor(LINE).stroke();
+    doc.fillColor(NAVY).font(B).fontSize(20).text('Recce Report', hx, 30, { width: L + W - hx });
+    doc.fillColor('#374151').font(R).fontSize(11).text(`${project.code} · ${project.name}`, hx, 58, { width: L + W - hx });
+    doc.fillColor(MUTED).text(`Client: ${project.client || '-'}`, hx, 76, { width: L + W - hx });
+    doc.moveTo(L, 108).lineTo(L + W, 108).lineWidth(1).strokeColor(LINE).stroke();
     doc.y = 130;
     const count = (l: string) => shops.filter((s) => s.status === l).length;
     const tiles: [string, number][] = [['Total shops', shops.length], ['Approved', count('Approved')], ['Yet to Review', count('Yet to Review')], ['Rework', count('Rework') + count('Rejected')], ['Not started', count('Not started') + count('In progress') + count('Not allocated')]];
@@ -252,7 +269,7 @@ export async function exportPdf(actor: Actor, projectId: string) {
     }
     doc.end();
   });
-  return { buffer, name: `${safeName(project.code)}_Recce_Report.pdf`, contentType: 'application/pdf' };
+  return { buffer, name: `${fileBase(project)}.pdf`, contentType: 'application/pdf' };
 }
 
 /* ------------------------------------------------ Excel: approved shops only ------------------------------------------------ */
@@ -284,7 +301,7 @@ export async function exportExcel(actor: Actor, projectId: string) {
     { header: 'Latest Approved Version', value: (r) => (r.u.version ? `V${r.u.version}` : ''), width: 12 },
   ];
   const f = await tabularFile('xlsx', 'Approved Shops', cols, rows.map((r, i) => ({ ...r, n: i + 1 })));
-  return { buffer: f.buffer, name: `${safeName(project.code)}_Approved_Shops.xlsx`, contentType: f.contentType };
+  return { buffer: f.buffer, name: `${fileBase(project)}.xlsx`, contentType: f.contentType };
 }
 
 /* ------------------------------------------------ PPT: approved shops, existing template ------------------------------------------------ */
@@ -357,7 +374,7 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
   }
 
   const buffer = await fillTemplate(fs.readFileSync(file), specs);
-  return { buffer, name: `${safeName(project.code)}_${template === 'adinn' ? 'Adinn' : 'Lisha'}_Approved_Shops.pptx`, contentType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' };
+  return { buffer, name: `${fileBase(project)}${template === 'adinn' ? '' : ' - Lisha'}.pptx`, contentType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' };
 }
 
 /** Copies template slides in the given order with new text and photos; the original slides and their notes are dropped. */
