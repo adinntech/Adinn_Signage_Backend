@@ -101,10 +101,8 @@ describe('physical boards', () => {
     expect(lacks('b3')).toHaveLength(1);
   });
 
-  it('refuses a photo for a board that does not exist, and keeps a board with photos from being removed', async () => {
+  it('refuses a photo for a board that does not exist', async () => {
     expect((await upload('SHOP_FRONT', 'b9')).status).toBe(400);
-    const res = await saveBoards([GSB2, ACR1]); // GSB-01 (b1) has a photo
-    expect(res.status).toBe(409);
   });
 
   it('lets a second board of the same type take the same angle without touching the first', async () => {
@@ -113,5 +111,21 @@ describe('physical boards', () => {
     const byBoard = Object.fromEntries(d.photos.filter((p: { category: string }) => p.category === 'SHOP_FRONT').map((p: { mediaKey: string; id: string }) => [p.mediaKey, p.id]));
     expect(Object.keys(byBoard).sort()).toEqual(['b1', 'b2']);
     expect(byBoard.b1).not.toBe(byBoard.b2);
+  });
+
+  it('removing a media type with DRAFT photos persists: its photos go with it, the other boards keep theirs', async () => {
+    const res = await saveBoards([GSB2, ACR1]); // GSB-01 (b1) has a draft photo
+    expect(res.status).toBe(200);
+    const d = await detail();
+    expect(d.mediaItems.map((m: { key: string }) => m.key)).toEqual(['b2', 'b3']);
+    expect(d.photos.some((p: { mediaKey: string }) => p.mediaKey === 'b1')).toBe(false);
+    expect(d.photos.some((p: { mediaKey: string }) => p.mediaKey === 'b2')).toBe(true);
+  });
+
+  it('removing the last media type is saved (empty list), and the same type can be added again with a new key', async () => {
+    expect((await saveBoards([])).status).toBe(200);
+    expect((await detail()).mediaItems).toHaveLength(0);
+    expect((await saveBoards([{ ...GSB1, key: 'b4' }])).status).toBe(200);
+    expect((await detail()).mediaItems.map((m: { key: string }) => m.key)).toEqual(['b4']);
   });
 });
