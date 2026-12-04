@@ -12,7 +12,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import {
-  assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, getConfig, logEvent, MONITOR_ROLES, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
+  assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, getConfig, logEvent, MONITOR_ROLES, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, shopDisplayName, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { OPEN_STAGE } from './recceReview.field';
 import { nestBoards } from './recceReview.boards';
@@ -88,7 +88,7 @@ function assertStageRights(actor: Actor, stage: ReviewStage) {
 const DECISION_WORD: Record<string, string> = { APPROVE: 'approved', REJECT: 'rejected', REWORK: 'asked for rework', ADDITIONAL: 'asked for more photos' };
 
 async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmission>, info: { versionNo: number; stage: ReviewStage; decision: string; comment: string; title: string; tone: string; extra?: { label: string; value: string }[]; refs?: { type: string; id: string }[]; /** both stages approved: `notifyFinalApproval` tells the review teams, so they are not told twice */ finalApproved?: boolean }) {
-  const site = await Site.findById(sub.site).select('shopName siteCode').lean();
+  const site = await Site.findById(sub.site).select('shopName dealerName siteCode').lean();
   const p = await Project.findById(sub.project).select('code client clientDetails').lean();
   const who = (await User.findById(actor.id).select('name').lean())?.name ?? STAGE_LABEL[info.stage];
   const name = site ? siteLabel(site) : 'Shop';
@@ -109,7 +109,7 @@ async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmiss
  * complete. The person who made the last decision is never notified (notify skips the actor).
  */
 async function notifyFinalApproval(actor: Actor, sub: InstanceType<typeof RecceSubmission>, versionNo: number, stages: ReviewStage[]) {
-  const [site, p] = await Promise.all([Site.findById(sub.site).select('shopName siteCode').lean(), Project.findById(sub.project).select('code client clientDetails').lean()]);
+  const [site, p] = await Promise.all([Site.findById(sub.site).select('shopName dealerName siteCode').lean(), Project.findById(sub.project).select('code client clientDetails').lean()]);
   const people = (await Promise.all(REVIEW_STAGES.map((s) => stageRecipients(s, sub.project, sub.reviewers?.[s] ?? null)))).flat().filter((id) => String(id) !== String(sub.assignee));
   const clientName = p ? await clientNameFor(p) : null;
   await notify({
@@ -181,7 +181,7 @@ type SubLean = any;
 async function presentRows(rows: SubLean[]) {
   // Each row is the shop's own document, so its versions and reviews are already here.
   const [sites, projects] = await Promise.all([
-    Site.find({ _id: { $in: rows.map((r) => r.site) } }).select('shopName siteCode district').lean(),
+    Site.find({ _id: { $in: rows.map((r) => r.site) } }).select('shopName dealerName siteCode district').lean(),
     Project.find({ _id: { $in: rows.map((r) => r.project) } }).select('code name client clientDetails').lean(),
   ]);
   const names = await nameMap([...rows.map((r) => r.assignee), ...rows.flatMap((r) => [r.reviewers?.OPS, r.reviewers?.CS]), ...rows.flatMap((r) => (r.reviews ?? []).map((x: { reviewer?: Types.ObjectId }) => x.reviewer))]);
@@ -198,7 +198,7 @@ async function presentRows(rows: SubLean[]) {
     const pending = ['SUBMITTED', 'UNDER_REVIEW'].includes(r.status);
     const due = r.dueAt ? new Date(r.dueAt).getTime() : null;
     return {
-      id: String(r._id), siteId: String(r.site), shopName: s?.shopName ?? null, siteCode: s?.siteCode ?? '', district: s?.district ?? null, projectId: String(r.project), projectCode: p?.code ?? '', projectName: p?.name ?? '', client: clients.get(String(r.project)) ?? null,
+      id: String(r._id), siteId: String(r.site), shopName: s ? shopDisplayName(s) : null, siteCode: s?.siteCode ?? '', district: s?.district ?? null, projectId: String(r.project), projectCode: p?.code ?? '', projectName: p?.name ?? '', client: clients.get(String(r.project)) ?? null,
       assignee: names.get(String(r.assignee)) ?? null, channel: r.channel ?? null, submittedAt: r.submittedAt ?? null, photoCount: v?.photos.length ?? 0, mediaTypes: (r.mediaItems ?? []).map((i: MediaItem) => i.name),
       version: r.currentVersion, attempts: r.attempts, status: r.status, priority: r.priority,
       stages: rv.map((x: { stage: string; decision: string; reviewer?: Types.ObjectId }) => ({ stage: x.stage, label: STAGE_LABEL[x.stage as ReviewStage], decision: x.decision, reviewer: x.reviewer ? (names.get(String(x.reviewer)) ?? null) : null })),
@@ -241,7 +241,7 @@ export async function workspace(actor: Actor, id: string) {
     overdue: (REVIEWABLE as string[]).includes(sub.status) && !!sub.dueAt && sub.dueAt.getTime() < Date.now(), pendingStage: (REVIEWABLE as string[]).includes(sub.status) ? (sub.pendingStage ?? null) : null,
     assignee: names.get(String(sub.assignee)) ?? null, channel: sub.channel ?? null, notes: sub.notes, mediaItems: sub.mediaItems, installation: presentInstallation(sub.installation as never),
     reviewers: { OPS: sub.reviewers?.OPS ? { id: String(sub.reviewers.OPS), name: names.get(String(sub.reviewers.OPS)) ?? '' } : null, CS: sub.reviewers?.CS ? { id: String(sub.reviewers.CS), name: names.get(String(sub.reviewers.CS)) ?? '' } : null },
-    shop: { id: String(site._id), code: site.siteCode, name: site.shopName ?? null, dealer: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null, address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, boardType: site.boardType ?? null },
+    shop: { id: String(site._id), code: site.siteCode, name: shopDisplayName(site), dealer: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null, address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, boardType: site.boardType ?? null },
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), requirementType: project.requirementType ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
     versions: versions.map((v) => ({
       id: String(v._id), version: v.version, submittedAt: v.submittedAt, submittedBy: names.get(String(v.submittedBy)) ?? null, photoIds: v.photos.map(String), addedIds: v.added.map(String), removedIds: v.removed.map(String), notes: v.notes, mediaItems: v.mediaItems, installation: presentInstallation(v.installation as never), installationRecorded: !!v.installation, stages: v.stages, sequential: v.sequential, dueAt: v.dueAt ?? null,
@@ -490,7 +490,7 @@ async function notifyMarks(actor: Actor, sub: InstanceType<typeof RecceSubmissio
   const other = REVIEW_STAGES.filter((s) => s !== input.stage);
   const recipients = (await Promise.all(other.map((s) => stageRecipients(s, sub.project, sub.reviewers?.[s] ?? null)))).flat();
   if (!recipients.length) return;
-  const [site, p, who] = await Promise.all([Site.findById(sub.site).select('shopName siteCode').lean(), Project.findById(sub.project).select('code client clientDetails').lean(), User.findById(actor.id).select('name').lean()]);
+  const [site, p, who] = await Promise.all([Site.findById(sub.site).select('shopName dealerName siteCode').lean(), Project.findById(sub.project).select('code client clientDetails').lean(), User.findById(actor.id).select('name').lean()]);
   const clientName = p ? await clientNameFor(p) : null;
   const at = Date.now();
   await notify({
@@ -548,7 +548,7 @@ export async function reopen(actor: Actor, id: string, input: z.infer<typeof reo
   );
   if (!moved.modifiedCount) throw AppError.conflict('The submission changed. Reload and try again.');
   await logEvent(actor, { submission: sub._id, project: sub.project, site: sub.site, type: 'REOPENED', reason: input.reason, version: sub.currentVersion, changes: [{ field: 'status', oldValue: sub.status, newValue: 'IN_PROGRESS' }] });
-  const site = await Site.findById(sub.site).select('shopName siteCode').lean();
+  const site = await Site.findById(sub.site).select('shopName dealerName siteCode').lean();
   const p = await Project.findById(sub.project).select('code client clientDetails').lean();
   await notify({ recipients: [sub.assignee], kind: 'RECCE_REVIEWED', path: undefined, site: sub.site, actorId: actor.id, project: p ? { _id: sub.project, code: p.code } : undefined as never, title: 'Shop reopened', body: `${site ? siteLabel(site) : 'Shop'} was reopened for a new attempt: ${input.reason}`, dedupe: (r) => `recce-reopen:${String(sub._id)}:${sub.rev}:${r}` });
   await postShopMessage(sub.project, sub.site, actor, { eventKey: `reopen:${String(sub._id)}:${sub.rev}`, refs: sub.currentVersion ? [{ type: 'VERSION', id: String(sub.currentVersion) }] : [], card: { title: 'Shop Reopened', tone: 'warn', path: reviewPath(sub._id), lines: [{ label: 'Shop', value: site ? siteLabel(site) : 'Shop' }, { label: 'Reason', value: input.reason }, { label: 'Previous status', value: sub.status }] } });

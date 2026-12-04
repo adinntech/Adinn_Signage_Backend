@@ -41,6 +41,7 @@ recceFieldRouter.get('/gst/:gstin', asyncHandler(async (req, res) => {
 recceFieldRouter.get('/shops', asyncHandler(async (req, res) => { const out = await f.myShops(A(req), f.myShopsQuery.parse(req.query)); ok(res, out.items, out.meta); }));
 recceFieldRouter.get('/shops/:siteId', asyncHandler(async (req, res) => ok(res, await f.shopDetail(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.post('/shops/:siteId/start', asyncHandler(async (req, res) => ok(res, await f.startVisit(A(req), f.siteParam.parse(req.params).siteId))));
+recceFieldRouter.put('/shops/:siteId/gst', asyncHandler(async (req, res) => ok(res, await f.saveGst(A(req), f.siteParam.parse(req.params).siteId, f.gstBody.parse(req.body)))));
 recceFieldRouter.put('/shops/:siteId/draft', asyncHandler(async (req, res) => ok(res, await f.saveDraft(A(req), f.siteParam.parse(req.params).siteId, f.draftBody.parse(req.body)))));
 recceFieldRouter.post('/shops/:siteId/photos', upload.array('photos', 10), asyncHandler(async (req, res) => ok(res, await f.uploadPhotos(A(req), f.siteParam.parse(req.params).siteId, files(req), parseMetas(req.body?.meta)), undefined, 201)));
 // The 2D drawing / 3D preview picture of ONE board (multipart, field "file"): stored inside the shop's document with that board.

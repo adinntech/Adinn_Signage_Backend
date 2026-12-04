@@ -1,4 +1,6 @@
+import mongoose from 'mongoose';
 import { env } from '../../config/env';
+import { GstDetail } from './gstDetail.model';
 
 /** What the GST lookup returns for one GST number (the names the CRM uses, not the provider's). */
 export interface GstDetails {
@@ -19,7 +21,7 @@ export interface GstDetails {
 }
 export type GstLookup =
   | { available: false; reason: 'NOT_CONFIGURED' }
-  | { available: true; details: GstDetails; error: null }
+  | { available: true; details: GstDetails; error: null; local?: boolean }
   | { available: true; details: null; error: string };
 
 const TIMEOUT_MS = 10_000;
@@ -28,6 +30,30 @@ const CACHE_MS = 24 * 3600_000;
 const CACHE_MAX = 500;
 const cache = new Map<string, { at: number; details: GstDetails }>();
 export const clearGstCache = () => cache.clear();
+
+/** The registration kept in the company's own records (collection gstdetails), or null. Never throws and never waits for a database that is not connected. */
+async function ownGstRecord(gstin: string): Promise<GstDetails | null> {
+  if (mongoose.connection.readyState !== 1) return null;
+  try {
+    const r = await GstDetail.findOne({ gst_number: gstin }).lean();
+    if (!r) return null;
+    return {
+      gstin, legalName: text(r.business_name), tradeName: null, status: text(r.status), constitution: text(r.business_entity_type), taxpayerType: text(r.business_registration_type),
+      registrationDate: r.business_registration_date ? r.business_registration_date.toISOString().slice(0, 10) : null, state: STATE_NAMES[gstin.slice(0, 2)] ?? null,
+      pan: text(r.business_pan), address: text(r.business_address), district: null, pincode: null, natureOfBusiness: r.nature_of_business ? [r.nature_of_business] : [],
+    };
+  } catch {
+    return null;
+  }
+}
+/** GST state / UT codes (first two digits of a GSTIN). */
+const STATE_NAMES: Record<string, string> = {
+  '01': 'Jammu & Kashmir', '02': 'Himachal Pradesh', '03': 'Punjab', '04': 'Chandigarh', '05': 'Uttarakhand', '06': 'Haryana', '07': 'Delhi', '08': 'Rajasthan',
+  '09': 'Uttar Pradesh', '10': 'Bihar', '11': 'Sikkim', '12': 'Arunachal Pradesh', '13': 'Nagaland', '14': 'Manipur', '15': 'Mizoram', '16': 'Tripura',
+  '17': 'Meghalaya', '18': 'Assam', '19': 'West Bengal', '20': 'Jharkhand', '21': 'Odisha', '22': 'Chhattisgarh', '23': 'Madhya Pradesh', '24': 'Gujarat',
+  '26': 'Dadra & Nagar Haveli and Daman & Diu', '27': 'Maharashtra', '29': 'Karnataka', '30': 'Goa', '31': 'Lakshadweep', '32': 'Kerala', '33': 'Tamil Nadu',
+  '34': 'Puducherry', '35': 'Andaman & Nicobar Islands', '36': 'Telangana', '37': 'Andhra Pradesh', '38': 'Ladakh',
+};
 
 const text = (v: unknown) => (typeof v === 'string' && v.trim() ? v.trim() : null);
 
@@ -45,6 +71,13 @@ export type GstCheck = {
   stateName: string | null;
   message: string | null;
   checkedAt: string;
+  /** More of what is known about the registration (null when the source did not say). */
+  pan?: string | null;
+  address?: string | null;
+  entityType?: string | null;
+  registrationDate?: string | null;
+  /** Where the answer came from: the company's own GST records, or the paid GST provider. */
+  source?: 'LOCAL' | 'PORTAL';
 };
 
 export async function checkGstForField(gstin: string): Promise<GstCheck> {
@@ -54,7 +87,10 @@ export async function checkGstForField(gstin: string): Promise<GstCheck> {
   if (!r.details) return { ...base, state: /not found/i.test(r.error) ? 'NOT_FOUND' : 'UNAVAILABLE', message: r.error };
   const d = r.details;
   const active = (d.status ?? '').trim().toLowerCase() === 'active';
-  return { ...base, state: active ? 'VERIFIED' : 'INACTIVE', legalName: d.legalName, tradeName: d.tradeName, status: d.status, stateName: d.state, message: null };
+  return {
+    ...base, state: active ? 'VERIFIED' : 'INACTIVE', legalName: d.legalName, tradeName: d.tradeName, status: d.status, stateName: d.state, message: null,
+    pan: d.pan, address: d.address, entityType: d.constitution, registrationDate: d.registrationDate, source: r.local ? 'LOCAL' : 'PORTAL',
+  };
 }
 
 /** True when GST_VERIFY_KEY is set, so the lookup can be used. */
@@ -84,6 +120,9 @@ function normalise(gstin: string, d: Record<string, unknown>): GstDetails {
  * with the number-only checks. Without a key the lookup is simply off.
  */
 export async function lookupGst(gstin: string): Promise<GstLookup> {
+  // The company's own GST records first: free, instant, and works without a provider key.
+  const own = await ownGstRecord(gstin);
+  if (own) return { available: true, details: own, error: null, local: true };
   const key = env.GST_VERIFY_KEY;
   if (!key) return { available: false, reason: 'NOT_CONFIGURED' };
   const hit = cache.get(gstin);
