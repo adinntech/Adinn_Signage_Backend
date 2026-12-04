@@ -4,8 +4,10 @@ import type { Actor } from '../../common/query';
 import { recordAudit } from '../audit/audit.service';
 import { AuditLog } from '../audit/auditLog.model';
 import { normKey } from '../sites/site.fields';
+import { env } from '../../config/env';
 import { zohoGet } from '../zoho/zoho.client';
 import { toZohoVendorDetail, toZohoVendorRow, type ZohoContact } from '../zoho/zoho.mapper';
+import { ZohoVendorCity } from '../zoho/zohoVendorCity.model';
 import { Vendor } from './vendor.model';
 import type { priceBody, skillBody } from './vendor.service';
 import { VendorPrice } from './vendorPrice.model';
@@ -41,9 +43,43 @@ async function checkedSkills(names: string[]): Promise<string[]> {
   return keys.map((k) => found.find((f) => f.nameKey === k)!.name);
 }
 
-/** One Zoho vendor read live: the list fields plus address and who created it. Returns null when Zoho cannot be reached and `keepOnFail` is set (an earlier snapshot exists). */
-export async function zohoSnapshot(contactId: string, keepOnFail: boolean) {
-  const detail = await zohoGet<{ contact: ZohoContact & { created_by_name?: string; cf_contact_code?: string; created_time?: string; last_modified_time?: string } }>(`/contacts/${encodeURIComponent(contactId)}`).then((d) => d.contact, (e) => { if (keepOnFail) return null; throw e; });
+export type ZohoVendorContact = ZohoContact & { created_by_name?: string; cf_contact_code?: string; created_time?: string; last_modified_time?: string };
+type Snapshot = ReturnType<typeof toZohoVendorRow> & ReturnType<typeof toZohoVendorDetail>;
+
+/** One Zoho vendor exactly as Zoho answers (a call to Zoho: only while the switch is on). The sync uses it to fill the database copy. */
+export const zohoVendorContact = (contactId: string) => zohoGet<{ contact: ZohoVendorContact }>(`/contacts/${encodeURIComponent(contactId)}`).then((d) => d.contact);
+
+/**
+ * One Zoho vendor: the list fields plus address and who created it. Zoho on: read live. Zoho off: read from the saved copy (no call).
+ * Returns null when it cannot be had and `keepOnFail` is set (an earlier snapshot exists).
+ */
+export async function zohoSnapshot(contactId: string, keepOnFail: boolean): Promise<Snapshot | null> {
+  if (!env.zohoEnabled) {
+    const s = await ZohoVendorCity.findOne({ zohoContactId: contactId }).lean();
+    if (!s) {
+      if (keepOnFail) return null;
+      throw AppError.notFound('This vendor is not in the saved Zoho copy yet. Switch Zoho on (ZOHO_API_ENABLED) so the sync can read it.');
+    }
+    return {
+      zohoContactId: s.zohoContactId,
+      vendorNo: s.vendorNo ?? undefined,
+      name: s.name ?? 'Zoho vendor',
+      email: s.email ?? undefined,
+      mobile: s.mobile ?? undefined,
+      gstin: s.gstin ?? undefined,
+      pan: s.pan ?? undefined,
+      contactCode: s.contactCode ?? undefined,
+      zohoStatus: s.zohoStatus === 'inactive' ? 'inactive' : 'active',
+      zohoModifiedAt: undefined,
+      zohoCreatedAt: s.zohoCreatedAt ?? undefined,
+      city: s.city ?? undefined,
+      address: s.address ?? undefined,
+      state: s.state ?? undefined,
+      addresses: (s.addresses ?? []) as Snapshot['addresses'],
+      createdByName: s.createdByName ?? undefined,
+    };
+  }
+  const detail = await zohoVendorContact(contactId).then((c) => c, (e) => { if (keepOnFail) return null; throw e; });
   return detail ? { ...toZohoVendorRow(detail), ...toZohoVendorDetail(detail) } : null;
 }
 

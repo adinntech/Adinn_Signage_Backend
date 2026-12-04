@@ -9,9 +9,10 @@ import type { StoredFile } from '../files/storedFile.schema';
 import { notify } from '../notifications/notification.service';
 import { Project } from '../projects/project.model';
 import { Site } from '../sites/site.model';
+import { checkGstForField } from '../vendors/gstPortal.service';
 import { User } from '../users/user.model';
 import {
-  assertProjectOpen, clientNameFor, CLOSED_PROJECT, displayStatus, flatItems, mergeFieldItems, EDITABLE, FIELD_ROLES, getConfig, hasUsableGps, installationPending, isLivePhoto, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
+  assertProjectOpen, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, getConfig, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { storedItemsOf, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
@@ -22,6 +23,7 @@ import { nestBoards } from './recceReview.boards';
 /* ------------------------------------------------ validators ------------------------------------------------ */
 
 export const siteParam = z.object({ siteId: objectId });
+export const gstBody = z.object({ gstNumber: z.string().trim().toUpperCase().max(20) });
 export const photoParam = siteParam.extend({ photoId: objectId });
 const text = (n: number) => z.string().trim().max(n);
 
@@ -212,7 +214,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
   if (q.projectId) filter.project = oid(q.projectId);
   const open = await Project.find({ status: { $nin: ['CANCELLED', 'LOSS'] }, deletedAt: null }).select('_id').lean();
   filter.project = q.projectId ? { $in: open.map((p) => p._id).filter((id) => String(id) === q.projectId) } : { $in: open.map((p) => p._id) };
-  if (q.q) { const re = new RegExp(escapeRegex(q.q), 'i'); filter.$and = [{ $or: [{ shopName: re }, { siteCode: re }, { district: re }, { location: re }] }]; }
+  if (q.q) { const re = new RegExp(escapeRegex(q.q), 'i'); filter.$and = [{ $or: [{ shopName: re }, { dealerName: re }, { siteCode: re }, { district: re }, { location: re }] }]; }
   const sites = await Site.find(filter).select('project siteCode seq shopName dealerName location district address1 address2 address3 pincode mobile contactPerson boardType width height unit quantity remarks assignedTo assignedToAt').sort({ project: 1, seq: 1 }).lean();
   const cfg = await getConfig();
   // The photos and rework requests of a shop are inside its own document: one read, only the few fields the list needs.
@@ -233,7 +235,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
     const status = displayStatus(sub, draftCount, m.missing.length === 0);
     return {
       siteId: String(s._id), projectId: String(s.project), projectCode: project?.code ?? '', projectName: project?.name ?? '', client: clientNames.get(String(s.project)) ?? null,
-      siteCode: s.siteCode, shopName: s.shopName ?? null, dealerName: s.dealerName ?? null, district: s.district ?? null, location: s.location ?? null,
+      siteCode: s.siteCode, shopName: shopDisplayName(s), dealerName: s.dealerName ?? null, district: s.district ?? null, location: s.location ?? null,
       address: [s.address1, s.address2, s.address3, s.pincode].filter(Boolean).join(', '), contactPerson: s.contactPerson ?? null, mobile: s.mobile ?? null,
       mediaTypes: items.map((i) => ({ name: i.name, quantity: i.quantity ?? 1 })), assignedAt: s.assignedToAt ?? null, expectedBy: project?.targetDate ?? null,
       status, progress: shownPercent(status, m.percent), photoCount: ph.length, missing: m.missing.length, reworkOpen: reworkBy.has(String(sub?._id)), version: sub?.currentVersion ?? 0, submissionId: sub ? String(sub._id) : null,
@@ -265,8 +267,8 @@ export async function shopDetail(actor: Actor, siteId: string) {
   const status = displayStatus(sub, draftCount, m.missing.length === 0);
   const presented = await Promise.all(photos.map(async (p) => ({ ...(await presentPhoto(p as never, names, { withHistory: false, roles })), review: reviewOf.get(String(p._id))! })));
   return {
-    siteId: String(site._id), siteCode: site.siteCode, shopName: site.shopName ?? null, dealerName: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null,
-    address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null,
+    siteId: String(site._id), siteCode: site.siteCode, shopName: shopDisplayName(site), dealerName: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null,
+    address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null, gstNumber: sub?.gstNumber ?? '', gstCheck: sub?.gstCheck?.gstin && sub.gstCheck.gstin === sub.gstNumber ? sub.gstCheck : null,
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), expectedBy: project.targetDate ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
     submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || (EDITABLE as string[]).includes(sub.status), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
     mediaItems: items.map((i) => ({ ...presentItem(i), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
@@ -367,6 +369,27 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     if (changes.length) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: 'INSTALLATION_UPDATED', changes });
   }
   return shopDetail(actor, siteId);
+}
+
+/**
+ * The shop's GST number, typed by the recce person (empty clears it). Checked here as well (format and check character), kept with the
+ * shop's recce record and asked once of the GST portal; a portal that cannot be reached never blocks: the check is then UNAVAILABLE.
+ * Returns what is stored, so the phone shows the same on every device.
+ */
+export async function saveGst(actor: Actor, siteId: string, input: z.infer<typeof gstBody>) {
+  const site = await mySite(actor, siteId);
+  await assertProjectOpen(site.project);
+  const sub = await ensureSubmission(actor, site);
+  assertEditable(sub.status);
+  const number = input.gstNumber.replace(/\s+/g, '');
+  if (number && !isValidGstin(number)) throw AppError.badRequest('Enter a valid GST number (15 characters, correct check character)');
+  if (number === (sub.gstNumber ?? '') && (!number || sub.gstCheck?.gstin === number)) return { gstNumber: number, gstCheck: number ? sub.gstCheck ?? null : null };
+  let check: Record<string, unknown> | null = null;
+  if (number) check = (await checkGstForField(number).catch(() => ({ gstin: number, state: 'UNAVAILABLE', message: 'GST portal could not be reached.', checkedAt: new Date().toISOString() }))) as unknown as Record<string, unknown>;
+  const res = await RecceSubmission.updateOne({ _id: sub._id, status: { $in: EDITABLE } }, check ? { $set: { gstNumber: number, gstCheck: check } } : { $set: { gstNumber: '' }, $unset: { gstCheck: 1 } });
+  if (!res.matchedCount) throw AppError.conflict('This shop cannot be changed now');
+  await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: 'DRAFT_SAVED', changes: [{ field: 'gstNumber', oldValue: sub.gstNumber ?? '', newValue: number }] });
+  return { gstNumber: number, gstCheck: check };
 }
 
 export async function startVisit(actor: Actor, siteId: string) {

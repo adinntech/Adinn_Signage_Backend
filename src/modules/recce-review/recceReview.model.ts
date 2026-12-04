@@ -467,6 +467,12 @@ const submissionSchema = new Schema(
     currentVersion: { type: Number, default: 0 },
     mediaItems: { type: [mediaItemSchema], default: [] },
     notes: { type: String, default: '', maxlength: 2000 },
+    /** The shop's GST number as the recce person typed it (checksum-valid, upper case; empty = none) and what the GST portal said about it. */
+    gstNumber: { type: String, default: '', maxlength: 15 },
+    gstCheck: {
+      type: new Schema({ gstin: String, state: String, legalName: String, tradeName: String, status: String, message: String, stateName: String, checkedAt: String, pan: String, address: String, entityType: String, registrationDate: String, source: String }, { _id: false }),
+      default: undefined,
+    },
     /** Installation feasibility (draft, editable while the shop is open). Copied into each version at submit. */
     installation: { type: installationSchema },
     /**

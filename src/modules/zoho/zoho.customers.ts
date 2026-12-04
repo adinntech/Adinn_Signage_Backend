@@ -1,7 +1,10 @@
 import { AppError } from '../../common/errors';
+import { escapeRegex } from '../../common/query';
 import { env } from '../../config/env';
 import { zohoGet as booksGet } from './zoho.client';
 import { customerNoOf, toClientFields, type ZohoContact } from './zoho.mapper';
+import { digitsOf, saveCustomerDetail } from './zoho.store';
+import { ZohoCustomer, type ZohoCustomerDoc } from './zohoCustomer.model';
 
 /**
  * Existing clients come from Zoho (Books contacts or CRM Accounts, set by ZOHO_PRODUCT). Until the OAuth keys are in
@@ -31,9 +34,15 @@ export interface ZohoClient {
   contacts?: { name: string; designation?: string | undefined; phone?: string | undefined; email?: string | undefined; isPrimary: boolean }[] | undefined;
 }
 
-/** Books uses the Admin > Zoho Import settings (ZOHO_ORGANIZATION_ID ...); CRM its own OAuth keys. */
+/** Books uses the Admin > Zoho Import settings (ZOHO_ORGANIZATION_ID ...); CRM its own OAuth keys. Both also need ZOHO_API_ENABLED=true. */
 const live = () => (env.ZOHO_PRODUCT === 'books' ? env.zohoEnabled : env.zohoCustomersLive);
-export const zohoMode = (): 'live' | 'sample' => (live() ? 'live' : 'sample');
+/** The Zoho keys are in the environment (whatever the switch says). */
+const hasKeys = () => (env.ZOHO_PRODUCT === 'books' ? env.zohoConfigured : env.zohoCanRefresh);
+/**
+ * live = Zoho is called now. stored = Zoho has keys but is switched off: the saved copy in the database answers, Zoho is not called.
+ * sample = no Zoho keys at all: the fixed sample list below, so the screens can be tried before Zoho is connected.
+ */
+export const zohoMode = (): 'live' | 'stored' | 'sample' => (live() ? 'live' : hasKeys() ? 'stored' : 'sample');
 
 const SAMPLE: ZohoClient[] = ([
   { zohoId: 'sample-1001', name: 'Aditya Birla Fashion and Retail Ltd', clientName: 'Suresh Kumar', email: 'accounts@abfrl.example.com', phone: '02266917000', gstin: '27AAACP7247N1ZS', city: 'Mumbai', state: 'Maharashtra' },
@@ -60,10 +69,7 @@ const cleanGstin = (v: unknown) => {
   const g = clean(v)?.toUpperCase();
   return g && GSTIN.test(g) ? g : undefined;
 };
-const digits = (v: unknown) => {
-  const d = clean(v)?.replace(/\D/g, '');
-  return d && d.length >= 10 ? d.slice(-12) : undefined;
-};
+const digits = digitsOf;
 
 /* ------------------------------- OAuth token ------------------------------- */
 
@@ -133,11 +139,34 @@ const fromCrm = (a: CrmAccount): ZohoClient => ({
   state: clean(a.Billing_State),
 });
 
+/** A customer of the saved copy as a ZohoClient; contact persons only when the full details have been read. */
+const fromCopy = (d: ZohoCustomerDoc): ZohoClient => ({
+  zohoId: d.zohoContactId,
+  name: d.name ?? 'Unnamed',
+  clientName: d.contactName ?? undefined,
+  email: d.email ?? undefined,
+  phone: d.phone ?? undefined,
+  gstin: d.gstin ?? undefined,
+  city: d.city ?? undefined,
+  state: d.state ?? undefined,
+  zohoCustomerNo: d.customerNo ?? undefined,
+  address: d.address ?? undefined,
+  pincode: d.pincode ?? undefined,
+  industry: d.industry ?? undefined,
+  contacts: d.detailAt ? d.contacts.map((k) => ({ name: k.name ?? '', designation: k.designation ?? undefined, phone: k.phone ?? undefined, email: k.email ?? undefined, isPrimary: !!k.isPrimary })) : undefined,
+});
+
 /* --------------------------------- queries --------------------------------- */
 
 /** Up to 25 Zoho customers matching `q` (company or contact name), A-Z. */
 export async function searchZohoClients(q: string): Promise<ZohoClient[]> {
   const term = q.trim();
+  if (!live() && hasKeys()) {
+    // Switched off: the saved copy answers (active customers; name, customer number, GST, e-mail, contact person), no call to Zoho.
+    const re = term ? new RegExp(escapeRegex(term), 'i') : null;
+    const rows = await ZohoCustomer.find({ zohoStatus: 'active', ...(re ? { $or: [{ name: re }, { customerNo: re }, { gstin: re }, { email: re }, { contactName: re }] } : {}) }).sort({ name: 1, _id: 1 }).limit(25).lean();
+    return rows.map((d) => { const { contacts: _, ...row } = fromCopy(d); return row; });
+  }
   if (!live()) {
     const t = term.toLowerCase();
     return SAMPLE.filter((c) => !t || [c.name, c.clientName, c.gstin, c.zohoCustomerNo].some((v) => v?.toLowerCase().includes(t)))
@@ -173,7 +202,9 @@ export async function searchZohoClients(q: string): Promise<ZohoClient[]> {
 export async function findZohoByGstin(gstin: string): Promise<{ checked: boolean; match: ZohoClient | null }> {
   try {
     const match = (await searchZohoClients(gstin)).find((c) => c.gstin === gstin) ?? null;
-    return { checked: !!match || !live() || env.ZOHO_PRODUCT === 'books', match };
+    // Saved copy: a miss only counts as "not in Zoho" once the copy holds customers at all (the sync has run).
+    const complete = live() ? env.ZOHO_PRODUCT === 'books' : hasKeys() ? (await ZohoCustomer.estimatedDocumentCount()) > 0 : true;
+    return { checked: !!match || complete, match };
   } catch {
     return { checked: false, match: null };
   }
@@ -181,12 +212,18 @@ export async function findZohoByGstin(gstin: string): Promise<{ checked: boolean
 
 /** One Zoho customer by id (null when Zoho no longer has it). */
 export async function getZohoClient(zohoId: string): Promise<ZohoClient | null> {
+  if (!live() && hasKeys()) {
+    const d = await ZohoCustomer.findOne({ zohoContactId: zohoId }).lean();
+    return d ? fromCopy(d) : null;
+  }
   if (!live()) return SAMPLE.find((c) => c.zohoId === zohoId) ?? null;
   if (env.ZOHO_PRODUCT === 'books') {
     const r = await booksGet<{ contact?: ZohoContact }>(`/contacts/${encodeURIComponent(zohoId)}`).catch((e: AppError) => {
       if (e.statusCode === 404) return { contact: undefined };
       throw e;
     });
+    // Read in full just now: keep the saved copy up to date at no extra call.
+    if (r.contact && isCustomer(r.contact)) await saveCustomerDetail(r.contact).catch(() => undefined);
     // A vendor id is never a client company.
     return r.contact && isCustomer(r.contact) ? fromBooks(r.contact) : null;
   }
