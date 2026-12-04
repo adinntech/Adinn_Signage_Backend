@@ -589,3 +589,31 @@ export async function presentBoards(rawItems: Row[]) {
 
 /** The units of a shop for the review screens, moving an older record on the fly (read only). */
 export const presentShopUnits = (sub: Row) => presentBoards(hasUnits(sub) ? itemsOf(sub) : []);
+
+/** Shop review (Recce Tracking): the voice note on my own stage's send-back / rejection of that version (multipart: file, versionNo). */
+export const reviewVoiceBody = z.object({ versionNo: z.coerce.number().int().min(1) });
+export async function addReviewVoiceNote(actor: Actor, id: string, body: z.infer<typeof reviewVoiceBody>, file: UploadedFile | undefined) {
+  const stage = stageOf(actor.role);
+  if (!stage) throw AppError.forbidden('Only Client Servicing or Recce Operations can add a review voice note');
+  if (!file) throw AppError.badRequest('Attach the voice note file');
+  const sub = await RecceSubmission.findById(id).select('project site reviews').lean<Row>().exec();
+  if (!sub) throw AppError.notFound('Submission not found');
+  await assertCanSeeProject(actor, sub.project);
+  const ri = (sub.reviews ?? []).findIndex((r: Row) => r.versionNo === body.versionNo && r.stage === stage);
+  const review = ri >= 0 ? sub.reviews[ri] : null;
+  if (!review || String(review.reviewer) !== actor.id || !['REJECTED', 'REWORK'].includes(review.decision)) throw AppError.conflict(`Add a voice note only to your own ${STAGE_LABEL[stage]} rejection`);
+  if (review.voiceNote?.key) throw AppError.conflict('A voice note is already attached to this decision');
+  const [project, site] = await Promise.all([Project.findById(sub.project).select('code client clientDetails').lean(), Site.findById(sub.site).select('siteCode').lean()]);
+  const stored = await storeEmbeddedFile({
+    category: 'RECCE_REVIEW_VOICE_NOTE', clientName: (project ? await clientNameFor(project) : null) ?? 'Client', folderKey: `${project?.code ?? 'project'}_${site?.siteCode ?? 'shop'}`,
+    file, actor, workflowAuthorized: true, owner: { entity: 'RecceSubmission', id: sub._id },
+  });
+  const path = `reviews.${ri}.voiceNote`;
+  const r = await RecceSubmission.updateOne({ _id: sub._id, [`${path}.key`]: { $exists: false }, [`reviews.${ri}.versionNo`]: body.versionNo, [`reviews.${ri}.stage`]: stage }, { $set: { [path]: stored } });
+  if (!r.modifiedCount) {
+    await discardStoredFiles([stored]);
+    throw AppError.conflict('The shop changed. Reload and try again.');
+  }
+  await logEvent(actor, { submission: sub._id, project: sub.project, site: sub.site, type: 'VOICE_NOTE_ADDED', version: body.versionNo });
+  return { attached: true };
+}
