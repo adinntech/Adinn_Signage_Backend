@@ -333,21 +333,7 @@ export async function stageRecipients(stage: ReviewStage, projectId: Types.Objec
 export const shopDisplayName = (s: { shopName?: string | null; dealerName?: string | null }) => s.shopName?.trim() || s.dealerName?.trim() || null;
 export const siteLabel = (s: { shopName?: string | null; dealerName?: string | null; siteCode?: string | null }) => shopDisplayName(s) || s.siteCode || 'Shop';
 
-const GST_CHARS = '0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ';
-/** The check character (15th) a GSTIN must end with, worked out from its first 14 characters (null when they are not letters / digits). */
-export function gstCheckChar(first14: string): string | null {
-  if (first14.length < 14) return null;
-  let sum = 0;
-  for (let i = 0; i < 14; i++) {
-    const v = GST_CHARS.indexOf(first14[i]!);
-    if (v < 0) return null;
-    const p = v * (i % 2 === 0 ? 1 : 2);
-    sum += Math.floor(p / 36) + (p % 36);
-  }
-  return GST_CHARS[(36 - (sum % 36)) % 36]!;
-}
-/** Complete GSTIN: published format and the right check character. (Registration is a separate portal check.) */
-export const isValidGstin = (n: string) => /^\d{2}[A-Z]{5}\d{4}[A-Z][1-9A-Z]Z[0-9A-Z]$/.test(n) && gstCheckChar(n) === n[14];
+export { gstCheckChar, isValidGstin } from '../../common/gst';
 
 export async function siteOrFail(siteId: string) {
   const s = await Site.findOne({ _id: siteId, deletedAt: null }).lean();

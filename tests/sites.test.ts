@@ -3,6 +3,10 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
 import ExcelJS from 'exceljs';
 import type { Express } from 'express';
+import { gstCheckChar } from '../src/common/gst';
+
+/** A GSTIN with a correct check character (the import now checks it). */
+const gstOf = (i: number) => { const f = `33AAACA${String(i).padStart(4, '0')}M1Z`; return f + gstCheckChar(f + '0'); };
 
 let mongod: MongoMemoryServer;
 let app: Express;
@@ -65,7 +69,7 @@ describe('Scenario 2: 260-row client sheet', () => {
   it('uploads, extracts and auto-maps', async () => {
     const rows: unknown[][] = [H2];
     for (let i = 1; i <= 250; i++) {
-      rows.push([i, `Dealer ${i}`, districts[i % 5], i % 7 === 0 ? '12 x 5' : '10 x 4', `${i} Main Road`, 'Near bus stand', 9000000000 + i, `33AAACA${String(i).padStart(4, '0')}M1ZK`, i % 3 ? 'North' : '']);
+      rows.push([i, `Dealer ${i}`, districts[i % 5], i % 7 === 0 ? '12 x 5' : '10 x 4', `${i} Main Road`, 'Near bus stand', 9000000000 + i, gstOf(i), i % 3 ? 'North' : '']);
     }
     rows.push([251, 'Bad Phone Dealer', 'Vellore', '10 x 4', 'addr', '', '12345', '', '']); // sheet row 252
     rows.push([252, 'Bad Gst Dealer', 'Vellore', '10 x 4', 'addr', '', '9876500001', 'XYZ', '']); // 253
@@ -156,7 +160,7 @@ describe('Scenario 2: 260-row client sheet', () => {
   });
 
   it('revised sheet with policy=update changes existing sites without duplicating', async () => {
-    const buf = await xlsx([H2, [1, 'Dealer 1', districts[1], '20 x 6', '1 Main Road', 'Near bus stand', 9000000001, '33AAACA2094M1ZK', 'North']]);
+    const buf = await xlsx([H2, [1, 'Dealer 1', districts[1], '20 x 6', '1 Main Road', 'Near bus stand', 9000000001, '33AAACA2094M1ZQ', 'North']]);
     const up = await api().post(`${base('s2')}/imports`).set(as('BD')).attach('file', buf, 'revised.xlsx');
     const b = up.body.data.batch._id;
     const pv = await api().post(`${base('s2')}/imports/${b}/preview`).set(as('BD')).send({ mapping: up.body.data.suggestedMapping, duplicatePolicy: 'update' });
@@ -232,8 +236,8 @@ describe('Scenario 1 manual entry', () => {
     expect((await api().post(base('s1')).set(as('BD')).send({ shopName: 'Phone Shop A', district: 'Madurai', mobile: '9111111111' })).status).toBe(201);
     expect((await api().post(base('s1')).set(as('BD')).send({ shopName: 'Phone Shop B', district: 'Madurai', mobile: '91111 11111' })).status).toBe(409);
     // The same GST number alone is not a duplicate
-    expect((await api().post(base('s1')).set(as('BD')).send({ shopName: 'Gst Shop A', district: 'Madurai', gstin: '33AAACA1111M1ZK' })).status).toBe(201);
-    expect((await api().post(base('s1')).set(as('BD')).send({ shopName: 'Gst Shop B', district: 'Madurai', gstin: '33AAACA1111M1ZK' })).status).toBe(201);
+    expect((await api().post(base('s1')).set(as('BD')).send({ shopName: 'Gst Shop A', district: 'Madurai', gstin: '33AAACA1111M1ZA' })).status).toBe(201);
+    expect((await api().post(base('s1')).set(as('BD')).send({ shopName: 'Gst Shop B', district: 'Madurai', gstin: '33AAACA1111M1ZA' })).status).toBe(201);
     expect((await api().post(base('s1')).set(as('BD')).send(body)).status).toBe(409);
     expect((await api().post(base('s1')).set(as('BD')).send({ ...body, allowDuplicate: true })).status).toBe(201);
     const bad = await api().post(base('s1')).set(as('BD')).send({ district: 'X', mobile: 'abc' });

@@ -75,7 +75,7 @@ describe('an ASO survey goes straight to the recce team', () => {
   });
 
   it('lets them add each shop as they reach it, with their position', async () => {
-    const r = await api().post(`/api/v1/projects/${aso}/sites`).set(as('REC')).send({ shopName: 'Murugan Stores', dealerName: 'Murugan', district: 'Madurai', mobile: '9843011122', gstin: '33AAACA2094M1ZK', lat: 9.9252, lng: 78.1198 });
+    const r = await api().post(`/api/v1/projects/${aso}/sites`).set(as('REC')).send({ shopName: 'Murugan Stores', dealerName: 'Murugan', district: 'Madurai', mobile: '9843011122', gstin: '33AAACA2094M1ZQ', lat: 9.9252, lng: 78.1198 });
     expect(r.status).toBe(201);
     const site = r.body.data.site;
     expect(site).toMatchObject({ lat: 9.9252, lng: 78.1198, geoQuality: 'GPS', scenario: 'MEASUREMENT_REQUIRED' });

@@ -18,7 +18,8 @@ import { User } from '../users/user.model';
 import { ensureVendorLoginQuietly } from '../users/vendorLogin.service';
 import { VendorPrice } from './vendorPrice.model';
 import { VendorTypeOption } from './vendorType.model';
-import { lookupGst } from './gstPortal.service';
+import { lookupGst, gstQuickCheck, type GstLookup } from './gstPortal.service';
+import { isValidGstin } from '../../common/gst';
 
 const PAN_RE = /^[A-Z]{5}\d{4}[A-Z]$/;
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
@@ -152,13 +153,19 @@ export function onboardingIssues(v: { hasGst?: boolean | undefined; fullDetails?
 export async function verifyGstin(raw: string) {
   const gstin = raw.trim().toUpperCase();
   if (!GST_RE.test(gstin)) throw new AppError(422, 'VALIDATION_ERROR', 'Validation failed', [{ path: 'gstin', message: 'Enter a valid GST number' }]);
+  const valid = isValidGstin(gstin);
   const [zoho, registered, portal] = await Promise.all([
     VendorPrice.findOne({ gstin }).select('name vendorNo zohoStatus city zohoContactId').lean(),
     Vendor.findOne({ gstin, deletedAt: null }).select('name code status').lean(),
-    lookupGst(gstin),
+    // A wrong check character is answered here without spending a paid lookup.
+    valid ? lookupGst(gstin) : Promise.resolve<GstLookup>({ available: false, reason: 'NOT_CONFIGURED' }),
   ]);
+  const quick = await gstQuickCheck(gstin);
   return {
     gstin,
+    /** The short answer: valid (shape + check character), state / PAN / business type read from the number, company name when any source knows it. */
+    valid, state: quick.state, pan: quick.pan, businessType: quick.businessType,
+    companyName: quick.companyName ?? zoho?.name ?? registered?.name ?? null,
     /** The GST portal's own details (legal name, status, address, PAN) when the paid lookup is set up (GST_VERIFY_KEY). */
     portal,
     zoho: zoho?.name ? { name: zoho.name, vendorNo: zoho.vendorNo ?? null, status: zoho.zohoStatus, city: zoho.city ?? null, zohoContactId: zoho.zohoContactId } : null,

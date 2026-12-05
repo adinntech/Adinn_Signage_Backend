@@ -56,7 +56,7 @@ describe('typed input is checked on the server too', () => {
     expect(fieldOf(await site({ pincode: '62925a', shopName: 'P2' }))).toContain('pincode');
     expect(fieldOf(await site({ gstin: '33AAACA2094M1Z', shopName: 'G1', mobile: '9843011123' }))).toContain('gstin');
     expect((await site({ width: 'abc', height: 4, scenario: 'CLIENT_PROVIDED', shopName: 'W1', mobile: '9843011124' })).status).toBe(422);
-    expect((await site({ pincode: '629251', gstin: '33AAACA2094M1ZK', shopName: 'Good', mobile: '9843011125' })).status).toBe(201);
+    expect((await site({ pincode: '629251', gstin: '33AAACA2094M1ZQ', shopName: 'Good', mobile: '9843011125' })).status).toBe(201);
   });
 
   it('a vendor needs a valid phone, PAN, GST, IFSC and a 9 to 18 digit account number', async () => {

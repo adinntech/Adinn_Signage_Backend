@@ -26,6 +26,7 @@ import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
 import { calculateLeg, DEFAULT_RATES, estimateTrip, PLANNING, totalsOf, type Channel, type CostRates, type LegInput } from './costing.calc';
 import { BaseLocation } from './baseLocation.model';
 import { CHANNELS, CostPlan, CostPolicy } from './costing.model';
+import { createAllocation, discardAllocation, idempotencyKey, prepareAllocation, suspenseInput } from '../suspense/suspense.service';
 
 const money = z.coerce.number().min(0).max(100_000_000);
 const dateTime = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, 'Pick the date and time').optional().or(z.literal('').transform(() => undefined));
@@ -376,7 +377,12 @@ export async function assignPlan(projectId: string, actor: Actor) {
   return { ...(await getPlan(projectId)), assigned, skipped, stage, vendorsWithoutLogin };
 }
 
-export const loginsBody = z.object({ legs: z.array(z.object({ key: z.string().trim().min(1).max(80), userId: objectId })).min(1).max(100) });
+export const loginsBody = z.object({
+  legs: z.array(z.object({ key: z.string().trim().min(1).max(80), userId: objectId })).min(1).max(100),
+  /** Optional: cash advance for ONE in-house area. Vendor areas are rejected. */
+  suspense: suspenseInput.optional(),
+  idempotencyKey: idempotencyKey.optional(),
+});
 
 /** Active recce mobile logins that may take a plan area: the vendor's own logins, or the in-house recce executives. */
 async function loginsFor(leg: { channel?: string | null; vendor?: unknown }) {
@@ -419,6 +425,22 @@ export async function assignLogins(projectId: string, body: z.infer<typeof login
   const legs = await legLogins(projectId);
   const plan = await CostPlan.findOne({ project: projectId });
   let given = 0;
+  // Suspense (in-house only): everything is checked first, the record is written before the shops move, and removed again if they fail.
+  let suspense: Awaited<ReturnType<typeof createAllocation>> | null = null;
+  let suspenseIsNew = false;
+  if (body.suspense) {
+    const s = body.suspense;
+    const pick = body.legs.find((l) => l.key === s.legKey);
+    const view = legs.find((l) => l.key === s.legKey);
+    const leg = plan?.legs.find((l) => l.key === s.legKey);
+    if (!pick || !view || !leg) throw AppError.badRequest('Suspense must name an area that is being assigned');
+    const rates = plan?.rates ? ratesOf(plan.rates as unknown as Record<string, unknown>) : await getPolicy();
+    const estimated = calculateLeg(legInput(leg as unknown as LegDoc), rates).inHouse.total; // worked out here, never taken from the client
+    const check = await prepareAllocation({ projectId, userId: pick.userId, legChannel: leg.channel, legKey: s.legKey, input: s, key: body.idempotencyKey });
+    suspenseIsNew = !check.existing;
+    suspense = await createAllocation({ projectId, userId: pick.userId, legKey: s.legKey, legName: view.name, shops: view.shops, estimatedRupees: estimated, input: s, key: body.idempotencyKey, check, actor });
+  }
+  try {
   for (const pick of body.legs) {
     const view = legs.find((l) => l.key === pick.key);
     const leg = plan?.legs.find((l) => l.key === pick.key);
@@ -435,8 +457,15 @@ export async function assignLogins(projectId: string, body: z.infer<typeof login
       });
     }
   }
+  } catch (e) {
+    if (suspense && suspenseIsNew) await discardAllocation(suspense._id);
+    throw e;
+  }
   await recordAudit({ actor, action: 'COST_ASSIGN_LOGIN', entity: 'CostPlan', entityId: plan!._id, project: projectId, reason: `${given} shop(s) given to recce logins` });
-  return { given, legs: await legLogins(projectId) };
+  return {
+    given, legs: await legLogins(projectId),
+    ...(suspense ? { suspense: { id: String(suspense._id), amount: suspense.amountPaise / 100, estimated: suspense.estimatedPaise / 100, status: suspense.status } } : {}),
+  };
 }
 
 /** The client's answer to the cost. A rejected cost closes the project as LOSS, with the reason. */

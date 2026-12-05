@@ -4,6 +4,7 @@ import request from 'supertest';
 import ExcelJS from 'exceljs';
 import type { Express } from 'express';
 import { dupKeysOf } from '../src/modules/sites/site.fields';
+import { gstCheckChar } from '../src/common/gst';
 
 let mongod: MongoMemoryServer;
 let app: Express;
@@ -19,6 +20,8 @@ async function xlsx(rows: unknown[][]) {
   rows.forEach((r) => ws.addRow(r));
   return Buffer.from((await wb.xlsx.writeBuffer()) as ArrayBuffer);
 }
+/** A GSTIN with a correct check character (the import checks it). */
+const gstOf = (i: number) => { const f = `33BBBCB${String(i).padStart(4, '0')}M1Z`; return f + gstCheckChar(f + '0'); };
 const HEAD = ['S.no', 'Shop Name', 'Owner Name', 'Address', 'Mobile no', 'GST', 'Area', 'District'];
 
 beforeAll(async () => {
@@ -55,25 +58,25 @@ describe('what counts as a duplicate shop', () => {
     expect(same({ shopName: 'Ganesh Traders', dealerName: 'Ganesh', location: 'Dindigul' }, { shopName: 'Ganesh Traders', dealerName: 'Mani', location: 'Dindigul' })).toBe(false);
     expect(same({ shopName: 'Ganesh Traders', dealerName: 'Ganesh', location: 'Dindigul' }, { shopName: 'Ganesh Traders', dealerName: 'Ganesh', location: 'Palani' })).toBe(false);
     // a GST number is never an identity
-    expect(dupKeysOf({ shopName: 'A', gstin: '33AAACA1111M1ZK' } as never).some((k) => k.startsWith('gst'))).toBe(false);
+    expect(dupKeysOf({ shopName: 'A', gstin: '33AAACA1111M1ZA' } as never).some((k) => k.startsWith('gst'))).toBe(false);
   });
 });
 
 describe('review step: duplicates and bulk skip', () => {
   let batch = '';
   it('flags only real duplicates (same mobile, or same shop + dealer + location)', async () => {
-    const first = await api().post(`/api/v1/projects/${pid}/sites/imports`).set(auth()).attach('file', await xlsx([HEAD, [1, 'Existing Shop', 'Owner One', '10 Main Road Palani', 9000000001, '33AAACA0001M1ZK', 'Palani', 'Dindigul']]), 'a.xlsx');
+    const first = await api().post(`/api/v1/projects/${pid}/sites/imports`).set(auth()).attach('file', await xlsx([HEAD, [1, 'Existing Shop', 'Owner One', '10 Main Road Palani', 9000000001, '33AAACA0001M1ZF', 'Palani', 'Dindigul']]), 'a.xlsx');
     const b1 = first.body.data.batch._id;
     await api().post(`/api/v1/projects/${pid}/sites/imports/${b1}/preview`).set(auth()).send({ mapping: first.body.data.suggestedMapping, duplicatePolicy: 'skip' });
     expect((await api().post(`/api/v1/projects/${pid}/sites/imports/${b1}/commit`).set(auth()).send({})).status).toBe(200);
 
     const rows = [
       HEAD,
-      [1, 'Renamed Shop', 'Owner Z', '99 Other Street', 9000000001, '33AAACA0009M1ZK', 'Ammapatti', 'Dindigul'], // same mobile as the existing shop
+      [1, 'Renamed Shop', 'Owner Z', '99 Other Street', 9000000001, '33AAACA0009M1Z7', 'Ammapatti', 'Dindigul'], // same mobile as the existing shop
       [2, 'Existing Shop', 'Owner One', '10 Main Road Palani', 9000000003, '', 'Palani', 'Dindigul'], // same shop + dealer + location
-      [8, 'Existing Shop', 'Owner Two', '10 Main Road Palani', 9000000008, '33AAACA0001M1ZK', 'Palani', 'Dindigul'], // same shop name, other dealer, same GST: not a duplicate
-      [3, 'Ram Electricals', 'Ram', '10 Cinema Road', 9000000004, '33AAACA0003M1ZK', 'Oddanchatram', 'Dindigul'],
-      [4, 'Sri Ram Electricals', 'Ram', '22 Bus Stand Road', 9000000005, '33AAACA0004M1ZK', 'Oddanchatram', 'Dindigul'], // same owner, different shop
+      [8, 'Existing Shop', 'Owner Two', '10 Main Road Palani', 9000000008, '33AAACA0001M1ZF', 'Palani', 'Dindigul'], // same shop name, other dealer, same GST: not a duplicate
+      [3, 'Ram Electricals', 'Ram', '10 Cinema Road', 9000000004, '33AAACA0003M1ZD', 'Oddanchatram', 'Dindigul'],
+      [4, 'Sri Ram Electricals', 'Ram', '22 Bus Stand Road', 9000000005, '33AAACA0004M1ZC', 'Oddanchatram', 'Dindigul'], // same owner, different shop
       [5, 'Ganesh Traders', 'Ganesh', '1 Market Street', 9000000006, '', 'Dindigul', 'Dindigul'],
       [6, 'Ganesh Traders', 'Mani', '9 Temple Road', 9000000007, '', 'Dindigul', 'Dindigul'], // same shop name, different dealer
       [7, 'No Mobile Shop', '', '', '', '', 'Dindigul', 'Dindigul'],
@@ -107,7 +110,7 @@ describe('review step: duplicates and bulk skip', () => {
 describe('importing the same Excel again adds only the new shops', () => {
   const rows = (n: number) => [
     HEAD,
-    ...Array.from({ length: n }, (_, i) => [i + 1, `Again Shop ${i + 1}`, `Owner ${i + 1}`, `${i + 1} Again Street`, 9100000000 + i, `33BBBCB${String(i).padStart(4, '0')}M1ZK`, 'Natham', 'Dindigul']),
+    ...Array.from({ length: n }, (_, i) => [i + 1, `Again Shop ${i + 1}`, `Owner ${i + 1}`, `${i + 1} Again Street`, 9100000000 + i, gstOf(i), 'Natham', 'Dindigul']),
   ];
   const run = async (data: unknown[][]) => {
     const up = await api().post(`/api/v1/projects/${pid}/sites/imports`).set(auth()).attach('file', await xlsx(data), 'again.xlsx');
