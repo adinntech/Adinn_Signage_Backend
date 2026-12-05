@@ -121,7 +121,7 @@ export function requiredCategories(cfg: Config, item: MediaItem, requirementType
 
 /** The seven angle photos of one board and how many of them a submit needs (any of them; the phone checks the same rule). */
 export const ANGLE_CATEGORIES: string[] = ['SHOP_FRONT', 'LEFT_SIDE', 'RIGHT_SIDE', 'BACK_VIEW', 'CLOSE_UP', 'LONG_SHOT', 'SURROUNDINGS'];
-export const MIN_ANGLES = 2;
+export const MIN_ANGLES = 1;
 
 type PhotoLite ={ _id: Types.ObjectId; category: string; mediaKey?: string | null | undefined; state: string; supersededBy?: unknown };
 /** What is still missing for submit: required categories without a live photo, and missing dimensions where a measurement is required. */
