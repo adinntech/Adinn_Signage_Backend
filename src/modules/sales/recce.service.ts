@@ -335,6 +335,8 @@ export async function getRecce(id: string, actor: Actor) {
     clientType: o.clientType,
     /** Client ID in Zoho: Existing clients have it from Zoho (read-only); New clients type it at Project Code. */
     zohoClientId: { value: codes?.clientId ?? zohoNo, fromZoho: existing },
+    /** Zoho is switched on (ZOHO_API_ENABLED=true): codes are chosen from Zoho estimates. Off: they are typed by hand. */
+    zohoLive: env.zohoApiOn,
     /** Sent automatically with every request email (besides the client details and contacts in the message). */
     autoAttachments: {
       shopExcel: shopRows ? { rows: shopRows, sized: o.handoverType === 'SHOP_MEASUREMENT', name: o.shopList?.fileName ? shopExcelName(o) : undefined } : null,
@@ -673,12 +675,17 @@ export async function saveCodes(id: string, input: z.infer<typeof recceCodesBody
   await claimRecce(o, actor);
   if (!(await emailDone(o._id))) throw invalid('projectCode', 'Send the project code request email first');
   await assertCodesFree(o._id, input.projectCode, input.estimationCode);
-  // The codes come only from the client's Zoho estimate: it is read again and must match.
-  const est = await getZohoEstimate(input.zohoEstimateId);
+  // Zoho on: the codes come only from the client's Zoho estimate (read again, must match). Zoho off: typed by hand,
+  // checked only for format and that no other order or project uses them.
+  let est: Awaited<ReturnType<typeof getZohoEstimate>> | null = null;
+  if (env.zohoApiOn) {
+    if (!input.zohoEstimateId) throw invalid('projectCode', 'Choose the project code from Zoho');
+    est = await getZohoEstimate(input.zohoEstimateId);
+    if (!belongsTo(est, await estimateOwnerOf(o, input.clientId))) throw invalid('projectCode', 'This Zoho estimate does not belong to this client. Choose the project code again.');
+    if (est.reference_number?.trim() !== input.projectCode || (est.estimate_number ?? '').trim().toUpperCase() !== input.estimationCode)
+      throw invalid('projectCode', 'The estimate changed in Zoho. Reload the project code list and choose again.');
+  }
   const estimation = input.estimationCode || undefined;
-  if (!belongsTo(est, await estimateOwnerOf(o, input.clientId))) throw invalid('projectCode', 'This Zoho estimate does not belong to this client. Choose the project code again.');
-  if (est.reference_number?.trim() !== input.projectCode || (est.estimate_number ?? '').trim().toUpperCase() !== input.estimationCode)
-    throw invalid('projectCode', 'The estimate changed in Zoho. Reload the project code list and choose again.');
   // Client ID in Zoho: an Existing client's comes from Zoho; a New client's is typed (created in Zoho after the email).
   const c = await clientOf(o);
   const fromZoho = o.clientType === 'EXISTING' ? await zohoClientIdOf(c) : null;
@@ -693,7 +700,7 @@ export async function saveCodes(id: string, input: z.infer<typeof recceCodesBody
     const r = await SalesOrder.updateOne(
       branchFilter(o, actor),
       {
-        $set: { recce: { ...previous, projectCode: input.projectCode, estimationCode: input.estimationCode, zohoEstimateId: input.zohoEstimateId, zohoEstimate: { date: est.date ?? null, total: est.total ?? null, status: est.status_formatted || est.status || null, salesperson: est.salesperson_name ?? null, location: est.location_name ?? null }, clientId: clientId ?? null, codesSavedAt: new Date(), codesSavedBy: actor.id }, updatedBy: actor.id },
+        $set: { recce: { ...previous, projectCode: input.projectCode, estimationCode: input.estimationCode, zohoEstimateId: est ? input.zohoEstimateId : null, zohoEstimate: est ? { date: est.date ?? null, total: est.total ?? null, status: est.status_formatted || est.status || null, salesperson: est.salesperson_name ?? null, location: est.location_name ?? null } : null, clientId: clientId ?? null, codesSavedAt: new Date(), codesSavedBy: actor.id }, updatedBy: actor.id },
         $push: {
           leadLogsArray: leadLog(actor, 'STEP', null, null, `Codes saved: ${input.projectCode}${estimation ? ` / ${estimation}` : ''}${clientId ? ` · Client ID ${clientId}` : ''}`, {
             step: 'codes',
