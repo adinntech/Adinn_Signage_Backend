@@ -280,14 +280,35 @@ export const link = async (f: StoredFile | null | undefined) => {
   return l ? { url: l.url, expiresAt: l.expiresAt } : null;
 };
 
-type PhotoRow = { _id: Types.ObjectId; clientId?: string | null; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
+type PhotoRow = { _id: Types.ObjectId; angleNo?: number | null; clientId?: string | null; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
 // type PhotoRow = { _id: Types.ObjectId; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
 
+/** The counter / number scope of a photo: its board (media group) and its angle. */
+export const angleScope = (p: { mediaKey?: string | null; category: string }) => `${p.mediaKey || '_'}__${p.category}`;
+
+/**
+ * The "#n" of every photo of the shop: the stored `angleNo`, and for older photos (no stored number) a deterministic one, counted in
+ * capture order inside the same (board, angle) scope. Pass ALL photos of the shop (removed and superseded too) so a number never shifts.
+ */
+export function angleNumbers(photos: { _id: Types.ObjectId; mediaKey?: string | null; category: string; angleNo?: number | null; createdAt?: Date | null }[]) {
+  const out = new Map<string, number>();
+  const legacy = new Map<string, number>();
+  const order = photos.map((p, i) => ({ p, i })).sort((a, b) => (a.p.createdAt ? +new Date(a.p.createdAt) : 0) - (b.p.createdAt ? +new Date(b.p.createdAt) : 0) || a.i - b.i);
+  for (const { p } of order) {
+    if (p.angleNo) { out.set(String(p._id), p.angleNo); continue; }
+    const s = angleScope(p);
+    const n = (legacy.get(s) ?? 0) + 1;
+    legacy.set(s, n);
+    out.set(String(p._id), n);
+  }
+  return out;
+}
+
 /** `withHistory` is for reviewers and admin: removal reason and flags. Field users get only the live photo data. */
-export async function presentPhoto(p: PhotoRow, names: Map<string, string>, opts: { withHistory: boolean; roles?: Map<string, string> }) {
+export async function presentPhoto(p: PhotoRow, names: Map<string, string>, opts: { withHistory: boolean; roles?: Map<string, string>; angleNo?: number | null }) {
   const [o, e] = await Promise.all([link(p.original), link(p.edited)]);
   return {
-    id: String(p._id), clientId: p.clientId ?? null, category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
+    id: String(p._id), clientId: p.clientId ?? null, angleNo: opts.angleNo ?? p.angleNo ?? null, category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
     // id: String(p._id), category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
     url: o?.url ?? null, editedUrl: e?.url ?? null, hasEdited: !!p.edited, annotations: p.annotations ?? null,
     capturedAt: p.capturedAt ?? null, uploadedAt: p.createdAt ?? null, uploadedBy: p.uploadedBy ? (names.get(String(p.uploadedBy)) ?? null) : null,
