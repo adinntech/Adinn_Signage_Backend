@@ -11,6 +11,7 @@ const list = asyncHandler(async (req, res) => {
 });
 const create = asyncHandler(async (req, res) => ok(res, await s.createRateItem(rateItemBody.parse(req.body), actorOf(req)), undefined, 201));
 const update = asyncHandler(async (req, res) => ok(res, await s.updateRateItem(objectId.parse(req.params.id), rateItemPatch.parse(req.body), actorOf(req))));
+const sync = asyncHandler(async (req, res) => ok(res, await s.syncMediaRates(actorOf(req))));
 const remove = asyncHandler(async (req, res) => ok(res, await s.deleteRateItem(objectId.parse(req.params.id), actorOf(req))));
 
 /** Master rate card. Reading is open to the sales pipeline (Copy From Master / Compare Rates); changes need ratecards:manage. */
@@ -18,5 +19,6 @@ export const rateItemRouter = Router();
 rateItemRouter.use(authenticate);
 rateItemRouter.get('/', requirePermission('sales:read'), list);
 rateItemRouter.post('/', requirePermission('ratecards:manage'), create);
+rateItemRouter.post('/sync-media', requirePermission('ratecards:manage'), sync);
 rateItemRouter.patch('/:id', requirePermission('ratecards:manage'), update);
 rateItemRouter.delete('/:id', requirePermission('ratecards:manage'), remove);

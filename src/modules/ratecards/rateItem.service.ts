@@ -3,6 +3,7 @@ import { AppError } from '../../common/errors';
 import { nextSeq } from '../../common/counter.model';
 import { escapeRegex, pageMeta, parseSort, type Actor } from '../../common/query';
 import { diff, recordAudit } from '../audit/audit.service';
+import { CatalogMedia } from '../catalog/catalog.model';
 import { normKey } from '../sites/site.fields';
 import { RATE_ITEM_SEED, RateItem } from './ratecard.model';
 import type { rateItemBody, rateItemListQuery, rateItemPatch } from './ratecard.validators';
@@ -29,6 +30,9 @@ export async function listRateItems(q: z.infer<typeof rateItemListQuery>) {
   await ensureSeeded();
   const filter: Record<string, unknown> = { deletedAt: null };
   if (q.unit) filter.unit = q.unit;
+  if (q.kind) filter.mediaCode = { $type: 'string' };
+  if (q.kind === 'notset') filter.rate = null;
+  else if (q.priced) filter.rate = { $gt: 0 };
   if (q.q) {
     const re = new RegExp(escapeRegex(q.q), 'i');
     filter.$or = [{ particulars: re }, { specifications: re }];
@@ -59,6 +63,11 @@ export async function createRateItem(input: z.infer<typeof rateItemBody>, actor:
 
 export async function updateRateItem(id: string, patch: z.infer<typeof rateItemPatch>, actor: Actor) {
   const before = await getLive(id);
+  // A media rate row keeps its name and unit (they come from the Media Catalog): only the rate and specifications change.
+  if (before.mediaCode) {
+    delete patch.particulars;
+    delete patch.unit;
+  }
   await assertUnique({ particulars: patch.particulars ?? before.particulars, specifications: patch.specifications ?? before.specifications ?? undefined }, id);
   const changes = diff(before as never, patch as never, FIELDS);
   if (!changes.length) return before;
@@ -73,6 +82,47 @@ export async function deleteRateItem(id: string, actor: Actor) {
   await RateItem.updateOne({ _id: id }, { deletedAt: new Date(), deletedBy: actor.id, updatedBy: actor.id });
   await recordAudit({ actor, action: 'DELETE', entity: 'RateItem', entityId: id, reason: 'Archived (quotation snapshots are kept)' });
   return { id, archived: true };
+}
+
+const SIDE_NAME = { SINGLE: 'Single Side', DOUBLE: 'Double Side' } as const;
+
+/**
+ * Sync from Media Catalog: one rate row per active media type and side (SELECTABLE = single and double, else its own side).
+ * Adds only the missing rows (rate "Not set"); a row deleted on purpose is not brought back. A renamed media type renames its rows.
+ * Rates already typed are never touched.
+ */
+export async function syncMediaRates(actor: Actor) {
+  const [media, rows] = await Promise.all([
+    CatalogMedia.find({ active: { $ne: false }, legacy: { $ne: true } }).sort({ order: 1, name: 1 }).lean(),
+    RateItem.find({ mediaCode: { $type: 'string' } }).lean(),
+  ]);
+  let created = 0;
+  let renamed = 0;
+  for (const m of media) {
+    const sides = m.sidedness === 'SELECTABLE' ? (['SINGLE', 'DOUBLE'] as const) : m.sidedness === 'DOUBLE' ? (['DOUBLE'] as const) : (['SINGLE'] as const);
+    for (const side of sides) {
+      const particulars = `${m.name} - ${SIDE_NAME[side]}`.slice(0, 150);
+      const mine = rows.filter((r) => r.mediaCode === m.code && r.side === side);
+      const live = mine.find((r) => !r.deletedAt);
+      if (live) {
+        if (live.particulars !== particulars) {
+          await RateItem.updateOne({ _id: live._id }, { particulars, updatedBy: actor.id });
+          renamed++;
+        }
+      } else if (!mine.length) {
+        await RateItem.create({ particulars, specifications: m.description || undefined, unit: 'SQFT', rate: null, mediaCode: m.code, side, createdBy: actor.id, updatedBy: actor.id });
+        created++;
+      }
+    }
+  }
+  if (created || renamed) await recordAudit({ actor, action: 'UPDATE', entity: 'RateItem', entityId: actor.id, reason: `Synced from Media Catalog: ${created} added, ${renamed} renamed` });
+  return { created, renamed };
+}
+
+/** Rate per Sq.ft by media code and side (live media rate rows that have a rate), for the Recce Tracking Excel. */
+export async function mediaRateMap() {
+  const rows = await RateItem.find({ deletedAt: null, mediaCode: { $type: 'string' }, rate: { $gt: 0 } }).select('mediaCode side rate').lean();
+  return new Map(rows.map((r) => [`${r.mediaCode}|${r.side}`, r.rate as number]));
 }
 
 /** Current live master rates by id (for Copy From Master and Compare Rates). */
