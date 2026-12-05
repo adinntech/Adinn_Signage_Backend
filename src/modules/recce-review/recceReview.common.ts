@@ -107,7 +107,7 @@ export async function assertProjectOpen(projectId: Types.ObjectId | string) {
 
 /* ------------------------------------------------ requirements & progress ------------------------------------------------ */
 
-export type MediaItem = { key: string; name: string; mediaType?: string | null | undefined; seq?: number | null | undefined; quantity?: number | null | undefined; width?: number | null | undefined; height?: number | null | undefined; unit?: string | null | undefined; notes?: string | null | undefined; sided?: string | null | undefined; condition?: string | null | undefined; position?: string | null | undefined; installationNotes?: string | null | undefined; mediaCode?: string | null | undefined; installationType?: string | null | undefined; answers?: Record<string, string | number | boolean> | null | undefined; units?: { key: string; unitNo: number; width?: number | null; height?: number | null; unit?: string | null; answers?: { key?: string; question?: string; answer?: string }[] | null; notes?: string | null }[] | null | undefined };
+export type MediaItem = { key: string; name: string; mediaType?: string | null | undefined; seq?: number | null | undefined; quantity?: number | null | undefined; width?: number | null | undefined; height?: number | null | undefined; unit?: string | null | undefined; notes?: string | null | undefined; sided?: string | null | undefined; condition?: string | null | undefined; position?: string | null | undefined; installationNotes?: string | null | undefined; mediaCode?: string | null | undefined; installationType?: string | null | undefined; answers?: Record<string, string | number | boolean> | null | undefined; units?: { key: string; unitNo: number; width?: number | null; height?: number | null; unit?: string | null; installationType?: string | null; answers?: { key?: string; question?: string; answer?: string }[] | null; notes?: string | null }[] | null | undefined };
 
 /** Photo categories this media item needs. Configurable: the first config key contained in the media name wins, else the project rule, else default. */
 export function requiredCategories(cfg: Config, item: MediaItem, requirementType?: string | null): PhotoCategory[] {
@@ -226,6 +226,7 @@ export function flatItems(items: AnyRow[] | null | undefined): MediaItem[] {
       ...(fieldUnits
         ? { units: units.map((u) => ({
             key: u.fieldKey ?? u.key ?? `${key}-u${u.unitNo}`, unitNo: u.unitNo, width: num(u.measurement?.width ?? u.width), height: num(u.measurement?.height ?? u.height), unit: u.measurement?.unit ?? u.unit ?? 'FT',
+            installationType: u.installationType ?? undefined,
             answers: (u.answers ?? []).map((a: AnyRow) => ({ key: a.questionId ?? a.key, question: a.question, answer: a.answer })), notes: u.notes,
           })) }
         : {}),
@@ -252,7 +253,7 @@ export function mergeFieldItems(existing: AnyRow[] | null | undefined, incoming:
       const u = ex?.units?.find((x: AnyRow) => x.unitNo === s.unitNo) ?? { unitId: unitIdOf(sideType, s.unitNo), unitNo: s.unitNo, status: 'DRAFT', currentVersion: 0, photos: [], versions: [], reviews: [], reworks: [] };
       if (EDITABLE_UNIT.includes(u.status)) {
         Object.assign(u, {
-          fieldKey: s.key ?? undefined, measurement: { width: num(s.width), height: num(s.height), unit: s.unit || i.unit || 'FT' },
+          fieldKey: s.key ?? undefined, ...(s.installationType ? { installationType: s.installationType } : {}), measurement: { width: num(s.width), height: num(s.height), unit: s.unit || i.unit || 'FT' },
           answers: (s.answers ?? []).map((a: AnyRow) => ({ questionId: a.key, question: a.question, answer: a.answer })), notes: s.notes,
         });
       }
@@ -279,14 +280,14 @@ export const link = async (f: StoredFile | null | undefined) => {
   return l ? { url: l.url, expiresAt: l.expiresAt } : null;
 };
 
-type PhotoRow = { _id: Types.ObjectId; clientId?: string | null; category: string; mediaKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
+type PhotoRow = { _id: Types.ObjectId; clientId?: string | null; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
 // type PhotoRow = { _id: Types.ObjectId; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
 
 /** `withHistory` is for reviewers and admin: removal reason and flags. Field users get only the live photo data. */
 export async function presentPhoto(p: PhotoRow, names: Map<string, string>, opts: { withHistory: boolean; roles?: Map<string, string> }) {
   const [o, e] = await Promise.all([link(p.original), link(p.edited)]);
   return {
-    id: String(p._id), clientId: p.clientId ?? null, category: p.category, mediaKey: p.mediaKey ?? '', caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
+    id: String(p._id), clientId: p.clientId ?? null, category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
     // id: String(p._id), category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
     url: o?.url ?? null, editedUrl: e?.url ?? null, hasEdited: !!p.edited, annotations: p.annotations ?? null,
     capturedAt: p.capturedAt ?? null, uploadedAt: p.createdAt ?? null, uploadedBy: p.uploadedBy ? (names.get(String(p.uploadedBy)) ?? null) : null,

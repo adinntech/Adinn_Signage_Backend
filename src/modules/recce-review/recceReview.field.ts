@@ -79,9 +79,31 @@ export const mediaItemBody = z.object({
     .record(z.string().regex(/^[a-z0-9_]{1,50}$/), z.union([text(300), z.number(), z.boolean()]))
     .refine((o) => Object.keys(o).length <= 60, 'Too many answers')
     .optional(),
+  /**
+   * The pieces of this board (quantity 2 = two units), each with its OWN size, installation, answers and notes (2026-12-05). Optional: a phone
+   * that sends none keeps the old behaviour (one unit made of the board's own size). `key` is the phone's permanent id of the unit; photos and
+   * the 2D / 3D pictures point at it through `unitKey`.
+   */
+  units: z
+    .array(
+      z.object({
+        key: z.string().trim().min(1).max(40).regex(/^[a-z0-9_-]+$/i),
+        unitNo: z.coerce.number().int().min(1).max(999).optional(),
+        width: z.coerce.number().min(0).max(100000).optional(),
+        height: z.coerce.number().min(0).max(100000).optional(),
+        unit: z.enum(['FT', 'IN', 'M', 'CM', 'MM']).optional(),
+        installationType: z.string().trim().regex(/^[a-z0-9_]{2,40}$/).optional(),
+        answers: z.array(z.object({ key: z.string().trim().min(1).max(40), question: text(200).optional(), answer: text(500).optional() })).max(60).optional(),
+        notes: text(500).optional(),
+      }),
+    )
+    .max(100)
+    .optional(),
   /** Phone-only data of this board, stored apart from the board (absent = keep what is stored, null = delete it). */
   details: detailsBody.nullable().optional(),
 });
+/** The unit a photo or a 2D / 3D picture belongs to: the phone's unit key (mediaItems[].units[].key). Optional; absent = the board's first unit. */
+const unitKeyRule = z.string().trim().min(1).max(40).regex(/^[a-z0-9_-]+$/i);
 const tri = z.enum(TRI_STATES);
 const list = (n: number, each: number) => z.array(z.string().trim().min(1).max(each)).max(n);
 /** Every field optional: a save only changes the fields it sends. Arrays are replaced as a whole. */
@@ -99,6 +121,7 @@ export const photoMeta = z.object({
   clientId: z.string().trim().min(8).max(80).optional(),
   category: z.enum(PHOTO_CATEGORIES),
   mediaKey: z.string().trim().max(20).default(''),
+  unitKey: unitKeyRule.optional(),
   caption: text(300).default(''),
   capturedAt: z.coerce.date().optional(),
   lat: z.coerce.number().min(-90).max(90).optional(),
@@ -110,7 +133,7 @@ export const photoMeta = z.object({
   height: z.coerce.number().int().min(1).max(100000).optional(),
   replaces: objectId.optional(),
 });
-export const photoPatch = z.object({ category: z.enum(PHOTO_CATEGORIES).optional(), mediaKey: z.string().trim().max(20).optional(), caption: text(300).optional(), order: z.coerce.number().int().min(0).max(1000).optional() });
+export const photoPatch = z.object({ category: z.enum(PHOTO_CATEGORIES).optional(), mediaKey: z.string().trim().max(20).optional(), unitKey: unitKeyRule.optional(), caption: text(300).optional(), order: z.coerce.number().int().min(0).max(1000).optional() });
 export const reorderBody = z.object({ ids: z.array(objectId).min(1).max(100) });
 /** Every key at every depth of a mark is a plain word (no "$" or "."), so it is safe to store as a Mongo field name. */
 const safeMarkKeys = (v: unknown, depth = 0): boolean => {
@@ -484,7 +507,7 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
       const file = await storeEmbeddedFile({ category: 'RECCE_SHOP_PHOTO', clientName, folderKey: `${project.code}_${site.siteCode}`, file: x.f, actor, owner: { entity: 'RecceSubmission', id: sub._id } });
       stored.push(file);
       entries.push({
-        _id: new Types.ObjectId(), mediaKey: x.m.mediaKey, category: x.m.category, caption: x.m.caption, order: base + i, state: 'DRAFT', original: file,
+        _id: new Types.ObjectId(), mediaKey: x.m.mediaKey, ...(x.m.unitKey ? { unitKey: x.m.unitKey } : {}), category: x.m.category, caption: x.m.caption, order: base + i, state: 'DRAFT', original: file,
         capturedAt: x.m.capturedAt, lat: x.m.lat, lng: x.m.lng, gpsAccuracy: x.m.gpsAccuracy, source: x.m.source, device: x.m.device, width: x.m.width, height: x.m.height, flags: flagsFor(x.m, site, cfg, now),
         uploadedBy: actor.id, clientId: x.m.clientId, replaces: x.m.replaces, createdAt: now,
       });
@@ -503,6 +526,10 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
 }
 
 export const renderParam = siteParam.extend({ mediaKey: z.string().trim().min(1).max(20).regex(/^[a-z0-9_-]+$/i), kind: z.enum(['2d', '3d']) });
+/** `?unitKey=` : the unit of the board this picture is for. Absent = the board's own picture (older phones). */
+export const renderQuery = z.object({ unitKey: unitKeyRule.optional() });
+/** The same unit? A photo without a unitKey is the board's (first) unit's own, so it only matches a request without a unitKey. */
+const sameUnit = (a?: string | null, b?: string | null) => (a || '') === (b || '');
 const RENDER_OF = { '2d': 'DRAWING_2D', '3d': 'VIEW_3D' } as const;
 
 /**
@@ -510,7 +537,7 @@ const RENDER_OF = { '2d': 'DRAWING_2D', '3d': 'VIEW_3D' } as const;
  * board's key, like the board's photos, so it is part of the version that is submitted and shows with the board in review. A newer picture
  * of the same kind replaces the draft one (its file is erased); a picture already submitted is kept as history and marked as replaced at the next submit.
  */
-export async function saveBoardRender(actor: Actor, siteId: string, mediaKey: string, kind: '2d' | '3d', file: UploadedFile | undefined) {
+export async function saveBoardRender(actor: Actor, siteId: string, mediaKey: string, kind: '2d' | '3d', file: UploadedFile | undefined, unitKey?: string) {
   if (!file) throw AppError.badRequest('Attach the picture in the "file" field');
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
@@ -522,18 +549,19 @@ export async function saveBoardRender(actor: Actor, siteId: string, mediaKey: st
   const project = await projectOf(site.project);
   const stored = await storeEmbeddedFile({ category: 'RECCE_SHOP_PHOTO', clientName: (await clientNameFor(project)) ?? 'Client', folderKey: `${project.code}_${site.siteCode}`, file, actor, owner: { entity: 'RecceSubmission', id: sub._id } });
   const now = new Date();
-  const same = sub.photos.filter((p) => p.mediaKey === mediaKey && p.category === category);
+  const same = sub.photos.filter((p) => p.mediaKey === mediaKey && p.category === category && sameUnit(p.unitKey, unitKey));
   const drafts = same.filter((p) => p.state === 'DRAFT');
   const submitted = same.filter((p) => p.state === 'SUBMITTED').at(-1);
   const entry = {
-    _id: new Types.ObjectId(), mediaKey, category, caption: CATEGORY_LABEL[category], order: 900 + sub.photos.length, state: 'DRAFT', original: stored, source: undefined, device: 'APP_RENDER', flags: [],
+    _id: new Types.ObjectId(), mediaKey, ...(unitKey ? { unitKey } : {}), category, caption: CATEGORY_LABEL[category], order: 900 + sub.photos.length, state: 'DRAFT', original: stored, source: undefined, device: 'APP_RENDER', flags: [],
     uploadedBy: actor.id, replaces: submitted?._id, createdAt: now,
   };
   try {
     // One atomic update: the older draft of this kind leaves and the new one comes in together.
     const r = await RecceSubmission.updateOne(
       { _id: sub._id, status: { $in: EDITABLE } },
-      { $pull: { photos: { mediaKey, category, state: 'DRAFT' } } },
+      // Only this unit's draft picture leaves (a draft without unitKey for an older phone; the same unit's for a new one).
+      { $pull: { photos: { mediaKey, category, state: 'DRAFT', unitKey: unitKey ? unitKey : { $in: [null, ''] } } } },
     );
     if (!r.matchedCount) throw AppError.conflict('The shop was just submitted. Reload and try again.');
     await RecceSubmission.updateOne({ _id: sub._id, status: { $in: EDITABLE } }, { $push: { photos: entry } }, { runValidators: true });

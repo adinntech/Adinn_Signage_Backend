@@ -109,6 +109,7 @@ const fieldUnitSchema = new Schema(
     width: { type: Number, min: 0, max: 100000 },
     height: { type: Number, min: 0, max: 100000 },
     unit: { type: String, enum: ['FT', 'IN', 'M', 'CM', 'MM'], default: 'FT' },
+    installationType: { type: String, maxlength: 40 },
     answers: { type: [{ _id: false, key: { type: String, maxlength: 40 }, question: { type: String, maxlength: 200 }, answer: { type: String, maxlength: 500 } }], default: [] },
     notes: { type: String, maxlength: 500 },
   },
@@ -262,6 +263,8 @@ const reworkSchema = new Schema({
       type: { type: String, enum: REWORK_ITEM_TYPES, required: true },
       category: { type: String, enum: PHOTO_CATEGORIES },
       mediaKey: String,
+      /** The unit of the board the item is about (a FIX_MEASUREMENT of Unit 2); absent = the whole board. */
+      unitKey: { type: String, maxlength: 40 },
       photo: { type: Schema.Types.ObjectId },
       note: { type: String, maxlength: 500 },
       /** A REPLACE_PHOTO item the reviewer REJECTED on the review screen: the photo is shown "Rejected" with `note` as the reason (same work for the recce person: retake it). */
@@ -289,6 +292,8 @@ const markSchema = new Schema({
   stage: { type: String, enum: REVIEW_STAGES, required: true },
   photo: { type: Schema.Types.ObjectId },
   mediaKey: { type: String, default: '' },
+  /** A board field mark about ONE unit of the board (SIZE of Unit 2): the unit's key. Absent = the whole board (media type, quantity, or the size of every unit). */
+  unitKey: { type: String, maxlength: 40 },
   field: { type: String, enum: BOARD_FIELDS },
   /** A checklist item (its key), when the mark is about one. */
   check: String,
@@ -347,7 +352,8 @@ const unitVersionSchema = new Schema(
     shopVersion: Number,
     submittedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     submittedAt: Date,
-    installationType: { type: String, enum: [...INSTALLATION_TYPES, null] },
+    // A free catalog installation code (eg "wall_mount"), as the phone sends it per unit (2026-12-05). Older values (WALL_MOUNT ...) stay valid.
+    installationType: { type: String, maxlength: 40 },
     measurement: { type: measurementSchema },
     answers: { type: [answerSchema], default: [] },
     photoIds: [{ type: Schema.Types.ObjectId }],
@@ -415,7 +421,7 @@ const mediaUnitSchema = new Schema(
     status: { type: String, enum: UNIT_STATUSES, default: 'DRAFT' },
     currentVersion: { type: Number, default: 0 },
     approvedAt: Date,
-    installationType: { type: String, enum: [...INSTALLATION_TYPES, null] },
+    installationType: { type: String, maxlength: 40 },
     measurement: { type: measurementSchema },
     answers: { type: [answerSchema], default: [] },
     notes: { type: String, maxlength: 500 },

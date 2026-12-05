@@ -39,13 +39,13 @@ const inches = (m: Row) => (m?.width != null && m?.height != null ? `${num(m.wid
 const safeName = (s: string) => s.replace(/[^\w.-]+/g, '_');
 
 interface ExUnit {
-  mediaType: string; unitId: string; side: string; quantity: number; status: string; version: number; installationType: string;
+  mediaType: string; unitId: string; boardKey: string; unitKey: string; side: string; quantity: number; status: string; version: number; installationType: string;
   measurement: Row; answers: { question: string; answer: string }[];
   decision: { verb: string; by: string; role: string; at: Date | null; remarks: string } | null;
   approval: { by: string; role: string; at: Date | null } | null;
   front: Row | null;
 }
-interface ExShop { code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean }
+interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean }
 
 /**
  * The selected project's shops with their boards, the shop's review decision and each board's front photo record (no file bytes yet).
@@ -83,28 +83,40 @@ async function collect(actor: Actor, projectId: string) {
     const marks = (sub?.marks ?? []).filter((m: Row) => m.versionNo === cur && (m.decision === 'REJECTED' || m.decision === 'REWORK'));
     const openItems = (sub?.reworks ?? []).filter((r: Row) => r.versionNo === cur).flatMap((r: Row) => r.items ?? []);
     const shopStatus = String(sub?.status ?? '');
-    const units: ExUnit[] = boards.map((b) => {
-      const mine = photos.filter((p) => p.mediaKey === b.key);
+    // One entry per UNIT (quantity 2 = Unit 1 and Unit 2): each has its own size, installation, answers and front photo. A board without
+    // units (older data) is one unit made of the board's own details.
+    const pieces = boards.flatMap((b) => {
+      const us = b.units?.length ? b.units : [{ key: '', unitNo: 1 }];
+      return us.map((u, n) => ({ b, u: u as Row, n, many: us.length > 1 }));
+    });
+    const units: ExUnit[] = pieces.map(({ b, u, n, many }) => {
+      const firstKey = (b.units?.[0] as Row | undefined)?.key ?? '';
+      const mine = photos.filter((p) => p.mediaKey === b.key && (!many || (p.unitKey || firstKey) === u.key));
       const mineIds = new Set(mine.map((p) => String(p._id)));
-      const flagged = [...marks.filter((m: Row) => m.mediaKey === b.key || (m.photo && mineIds.has(String(m.photo)))), ...openItems.filter((i: Row) => i.mediaKey === b.key || (i.photo && mineIds.has(String(i.photo))))];
+      const ofThisUnit = (x: Row) => !many || !x.unitKey || x.unitKey === u.key; // a mark about another unit does not flag this one
+      const flagged = [...marks.filter((m: Row) => (m.mediaKey === b.key && ofThisUnit(m)) || (m.photo && mineIds.has(String(m.photo)))), ...openItems.filter((i: Row) => (i.mediaKey === b.key && ofThisUnit(i)) || (i.photo && mineIds.has(String(i.photo))))];
       // Board state: the shop's outcome, narrowed to this board when the reviewers pointed at it.
       const status = shopStatus === 'APPROVED' ? 'APPROVED'
         : shopStatus === 'REJECTED' ? 'REJECTED'
         : shopStatus === 'REWORK_REQUIRED' ? (flagged.length || !openItems.length ? 'REWORK' : 'APPROVED')
         : shopStatus === 'SUBMITTED' || shopStatus === 'UNDER_REVIEW' ? (flagged.length ? 'REWORK' : 'SUBMITTED')
         : 'DRAFT';
-      const answers = b.answers && typeof b.answers === 'object' ? Object.entries(b.answers as Record<string, unknown>).filter(([, v]) => v != null && v !== '').map(([k, v]) => ({ question: human(k), answer: Array.isArray(v) ? v.join(', ') : String(v) })) : [];
+      const boardAnswers = b.answers && typeof b.answers === 'object' ? Object.entries(b.answers as Record<string, unknown>).filter(([, v]) => v != null && v !== '').map(([k, v]) => ({ question: human(k), answer: Array.isArray(v) ? v.join(', ') : String(v) })) : [];
+      const unitAnswers = ((u.answers ?? []) as Row[]).filter((a) => a.answer).map((a) => ({ question: a.question || human(a.key), answer: String(a.answer) }));
+      const own = many || u.key ? unitAnswers : [];
+      const sized = u.width != null || u.height != null ? u : b;
       return {
-        mediaType: b.mediaType || b.name || b.key, unitId: boardLabel(b), side: SIDE(b.sided), quantity: b.quantity ?? 1,
-        status, version: cur, installationType: human(b.installationType), measurement: b.width || b.height ? { width: b.width ?? null, height: b.height ?? null, unit: b.unit ?? 'FT' } : null,
-        answers,
+        mediaType: b.mediaType || b.name || b.key, unitId: many ? `${boardLabel(b)} · Unit ${u.unitNo ?? n + 1}` : boardLabel(b), side: SIDE(b.sided), quantity: b.quantity ?? 1,
+        boardKey: b.key, unitKey: u.key ?? '',
+        status, version: cur, installationType: human(u.installationType || b.installationType), measurement: sized.width || sized.height ? { width: sized.width ?? null, height: sized.height ?? null, unit: sized.unit ?? b.unit ?? 'FT' } : null,
+        answers: own.length ? own : boardAnswers,
         decision: last ? { verb: VERB[last.decision]!, by: who(last.reviewer), role: role(last.stage), at: last.decidedAt ?? null, remarks: last.comment || '' } : null,
         approval: shopStatus === 'APPROVED' && appr ? { by: who(appr.reviewer), role: role(appr.stage), at: appr.decidedAt ?? null } : null,
         front: mine.filter((p) => p.category === 'SHOP_FRONT').at(-1) ?? null,
       };
     });
     return {
-      code: s.siteCode ?? '', name: s.shopName ?? s.siteCode ?? '', address: [s.address1, s.location, s.pincode].filter(Boolean).join(', '), district: s.district ?? '',
+      siteId: String(s._id), code: s.siteCode ?? '', name: s.shopName ?? s.siteCode ?? '', address: [s.address1, s.location, s.pincode].filter(Boolean).join(', '), district: s.district ?? '',
       team: s.channel === 'VENDOR' ? (vNames.get(String(s.vendor)) ?? '') : s.channel === 'IN_HOUSE' ? who(s.assignedTo) : '',
       channel: s.channel === 'VENDOR' ? 'Vendor' : s.channel === 'IN_HOUSE' ? 'In-house' : '', status: SHOP_LABEL[trackStatus(s, sub)] ?? '-',
       units: cur ? units : [],
@@ -157,8 +169,16 @@ const MUTED = '#5B6B82';
 const LINE = '#D5DCE8';
 const TONE: Record<string, string> = { Approved: '#047857', Rework: '#B91C1C', Rejected: '#B91C1C', 'Yet to Review': '#1D4ED8', 'Under review': '#B45309' };
 
-export async function exportPdf(actor: Actor, projectId: string) {
-  const { project, shops } = await collect(actor, projectId);
+/** The report of ONE unit: `unitKey` empty = the board's only unit (a board without units). */
+export const unitPdfQuery = z.object({ siteId: z.string().regex(/^[a-f0-9]{24}$/i), boardKey: z.string().trim().min(1).max(40), unitKey: z.string().trim().max(40).default('') });
+
+export async function exportPdf(actor: Actor, projectId: string, only?: z.infer<typeof unitPdfQuery>) {
+  const all = await collect(actor, projectId);
+  const { project } = all;
+  const shops = only
+    ? all.shops.filter((s) => s.siteId === only.siteId).map((s) => ({ ...s, units: s.units.filter((u) => u.boardKey === only.boardKey && u.unitKey === only.unitKey) }))
+    : all.shops;
+  if (only && !shops.some((s) => s.units.length)) throw AppError.notFound('This unit has no submitted report yet');
   const fronts = await loadFronts(shops.flatMap((s) => s.units));
   const buffer = await new Promise<Buffer>((resolve, reject) => {
     const doc = new PDFDocument({ size: 'A4', margin: 36, bufferPages: true, info: { Title: `${project.code} Recce Report` } });
@@ -252,7 +272,9 @@ export async function exportPdf(actor: Actor, projectId: string) {
     }
     doc.end();
   });
-  return { buffer, name: `${safeName(project.code)}_Recce_Report.pdf`, contentType: 'application/pdf' };
+  const hit = only ? shops.find((s) => s.units.length) : null;
+  const what = hit ? safeName(`${hit.code}_${hit.units[0]!.unitId}`) : 'Recce';
+  return { buffer, name: `${safeName(project.code)}_${what}_Report.pdf`, contentType: 'application/pdf' };
 }
 
 /* ------------------------------------------------ Excel: approved shops only ------------------------------------------------ */

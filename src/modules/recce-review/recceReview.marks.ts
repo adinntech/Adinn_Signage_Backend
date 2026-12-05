@@ -28,7 +28,7 @@ export const marksBody = z.object({
   reason: z.string().trim().max(500).default(''),
   targets: z.array(z.union([
     z.object({ kind: z.literal('PHOTO'), photo: objectId, reason: ownReason }),
-    z.object({ kind: z.literal('BOARD'), mediaKey: z.string().min(1).max(40), field: z.enum(BOARD_FIELDS), reason: ownReason }),
+    z.object({ kind: z.literal('BOARD'), mediaKey: z.string().min(1).max(40), unitKey: z.string().trim().min(1).max(40).regex(/^[a-z0-9_-]+$/i).optional(), field: z.enum(BOARD_FIELDS), reason: ownReason }),
     z.object({ kind: z.literal('CHECK'), key: z.string().min(1).max(40), reason: ownReason }),
   ])).min(1).max(60),
 }).superRefine((v, ctx) => {
@@ -44,7 +44,10 @@ export const isProblem = (m: { decision: string }) => m.decision === 'REJECTED' 
 /** This stage's Rejected / Rework marks of one version that no rework request has carried yet. */
 export const unsentProblems = (marks: MarkEntry[], stage: ReviewStage, versionNo: number) => marks.filter((m) => m.versionNo === versionNo && m.stage === stage && !m.sent && isProblem(m));
 
-export type NewItem = { type: string; category?: string | undefined; mediaKey?: string | undefined; photo?: string | undefined; note?: string | undefined; rejected?: boolean | undefined; section?: string | undefined; label?: string | undefined };
+/** "b1_u2" -> "Unit 2" (the phone's unit ids end in _uN); any other key is shown as it is. */
+export const unitName = (key: string) => { const n = /(?:^|[_-])u(\d+)$/i.exec(key)?.[1]; return n ? `Unit ${Number(n)}` : `Unit ${key}`; };
+
+export type NewItem = { type: string; category?: string | undefined; mediaKey?: string | undefined; unitKey?: string | undefined; photo?: string | undefined; note?: string | undefined; rejected?: boolean | undefined; section?: string | undefined; label?: string | undefined };
 
 /**
  * Rework items made from the marks. A photo mark becomes a REPLACE_PHOTO item (the photo is shown Rejected / Rework required with the
@@ -66,8 +69,9 @@ export function itemsFromMarks(marks: MarkEntry[], photos: { _id: Types.ObjectId
       out.push({ type: rule.type, section: rule.section, label: labels.get(m.check) ?? m.check, note: m.reason, rejected: m.decision === 'REJECTED' });
     } else if (m.field) {
       const type = BOARD_FIELD_ITEM[m.field];
-      if (given.some((g) => g.type === type && g.mediaKey === m.mediaKey)) continue;
-      out.push({ type, mediaKey: m.mediaKey ?? '', note: m.reason, rejected: m.decision === 'REJECTED' });
+      if (given.some((g) => g.type === type && g.mediaKey === m.mediaKey && (g.unitKey ?? '') === (m.unitKey ?? ''))) continue;
+      // A mark about ONE unit names it in the remark, so the recce person (and the phone's rework list) knows which unit to correct.
+      out.push({ type, mediaKey: m.mediaKey ?? '', ...(m.unitKey ? { unitKey: m.unitKey } : {}), note: (m.unitKey ? `${unitName(m.unitKey)}: ${m.reason}` : m.reason).slice(0, 500), rejected: m.decision === 'REJECTED' });
     }
   }
   return out;
@@ -76,9 +80,10 @@ export function itemsFromMarks(marks: MarkEntry[], photos: { _id: Types.ObjectId
 /** Checklist key -> label, as the config holds them. */
 type Labels = ReadonlyMap<string | null | undefined, string | null | undefined>;
 type Target = MarksInput['targets'][number];
-const keyOf = (t: Target) => (t.kind === 'PHOTO' ? { photo: oid(t.photo) } : t.kind === 'CHECK' ? { check: t.key } : { mediaKey: t.mediaKey, field: t.field });
-const sameKey = (m: MarkEntry, t: Target) => (t.kind === 'PHOTO' ? !!m.photo && String(m.photo) === String(t.photo).toLowerCase() : t.kind === 'CHECK' ? m.check === t.key : !m.photo && !m.check && m.mediaKey === t.mediaKey && m.field === t.field);
-const describe = (t: Target) => (t.kind === 'PHOTO' ? `photo:${t.photo}` : t.kind === 'CHECK' ? `check:${t.key}` : `board:${t.mediaKey}:${t.field}`);
+// A board mark of a whole board has no unitKey (stored null: `unitKey: null` in a query also matches the older marks that have none).
+const keyOf = (t: Target) => (t.kind === 'PHOTO' ? { photo: oid(t.photo) } : t.kind === 'CHECK' ? { check: t.key } : { mediaKey: t.mediaKey, field: t.field, unitKey: t.unitKey ?? null });
+const sameKey = (m: MarkEntry, t: Target) => (t.kind === 'PHOTO' ? !!m.photo && String(m.photo) === String(t.photo).toLowerCase() : t.kind === 'CHECK' ? m.check === t.key : !m.photo && !m.check && m.mediaKey === t.mediaKey && m.field === t.field && (m.unitKey ?? '') === (t.unitKey ?? ''));
+const describe = (t: Target) => (t.kind === 'PHOTO' ? `photo:${t.photo}` : t.kind === 'CHECK' ? `check:${t.key}` : `board:${t.mediaKey}${t.unitKey ? `:${t.unitKey}` : ''}:${t.field}`);
 
 /**
  * Writes the marks of one stage on the current version. The caller has already checked the stage rights and that the stage may still
@@ -98,7 +103,12 @@ export async function writeMarks(actor: Actor, sub: InstanceType<typeof RecceSub
       if (!p || !inVersion.has(String(p._id))) throw AppError.badRequest('A selected photo is not part of this version');
     } else if (t.kind === 'CHECK') {
       if (!checkKeys.has(t.key)) throw AppError.badRequest('A selected checklist item is not part of this review');
-    } else if (!(version.mediaItems as unknown as { key: string }[]).some((b) => b.key === t.mediaKey)) throw AppError.badRequest('A selected board is not part of this version');
+    } else {
+      const board = (version.mediaItems as unknown as { key: string; units?: { key?: string | null }[] | null }[]).find((b) => b.key === t.mediaKey);
+      if (!board) throw AppError.badRequest('A selected board is not part of this version');
+      if (t.unitKey && !(board.units ?? []).some((u) => u.key === t.unitKey)) throw AppError.badRequest('A selected unit is not part of this board in this version');
+      if (t.unitKey && t.field !== 'SIZE') throw AppError.badRequest('Only the size can be marked for one unit; media type and quantity belong to the whole board');
+    }
   }
   const now = new Date();
   const base = { versionNo: input.versionNo, stage: input.stage };
@@ -131,9 +141,9 @@ export async function writeMarks(actor: Actor, sub: InstanceType<typeof RecceSub
 export function presentMarks(marks: MarkEntry[], names: Map<string, string>, labels: Labels = new Map()) {
   const who = (id: unknown) => (id ? (names.get(String(id)) ?? null) : null);
   return [...marks].sort((a, b) => a.versionNo - b.versionNo || (a.at?.getTime() ?? 0) - (b.at?.getTime() ?? 0)).map((m) => ({
-    id: m.photo ? `p:${String(m.photo)}:${m.stage}:${m.versionNo}` : m.check ? `c:${m.check}:${m.stage}:${m.versionNo}` : `b:${m.mediaKey}:${m.field}:${m.stage}:${m.versionNo}`,
+    id: m.photo ? `p:${String(m.photo)}:${m.stage}:${m.versionNo}` : m.check ? `c:${m.check}:${m.stage}:${m.versionNo}` : `b:${m.mediaKey}${m.unitKey ? `:${m.unitKey}` : ''}:${m.field}:${m.stage}:${m.versionNo}`,
     versionNo: m.versionNo, stage: m.stage, stageLabel: STAGE_LABEL[m.stage as ReviewStage],
-    kind: m.photo ? ('PHOTO' as const) : m.check ? ('CHECK' as const) : ('BOARD' as const), photo: m.photo ? String(m.photo) : null, mediaKey: m.mediaKey ?? '', field: m.field ?? null, check: m.check ?? null, label: m.check ? (labels.get(m.check) ?? m.check) : null,
+    kind: m.photo ? ('PHOTO' as const) : m.check ? ('CHECK' as const) : ('BOARD' as const), photo: m.photo ? String(m.photo) : null, mediaKey: m.mediaKey ?? '', unitKey: m.unitKey ?? null, field: m.field ?? null, check: m.check ?? null, label: m.check ? (labels.get(m.check) ?? m.check) : null,
     decision: m.decision, reason: m.reason ?? '', reviewer: who(m.reviewer), at: m.at ?? null, sent: !!m.sent,
     history: (m.history ?? []).map((h) => ({ decision: h.decision ?? null, reason: h.reason ?? '', reviewer: who(h.reviewer), at: h.at ?? null, changedAt: h.changedAt ?? null })),
   }));

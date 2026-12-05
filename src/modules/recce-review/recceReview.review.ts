@@ -18,7 +18,7 @@ import { overrideUnits, presentShopUnits, reopenUnits } from './recceReview.unit
 import { OPEN_STAGE } from './recceReview.field';
 import { nestBoards } from './recceReview.boards';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
-import { itemsFromMarks, marksBody, presentMarks, unsentProblems, writeMarks, type NewItem } from './recceReview.marks';
+import { itemsFromMarks, marksBody, presentMarks, unitName, unsentProblems, writeMarks, type NewItem } from './recceReview.marks';
 import { boardLabel, byPhotoOrder, compareVersions, versionHistory, compareQuery } from './recceReview.versions';
 import { CATEGORY_LABEL, PHOTO_CATEGORIES, REVIEW_STAGES, REWORK_ITEM_TYPES, RECCE_STATUSES, RecceConfig, RecceSubmission, STAGE_LABEL, type RecceStatus, type ReviewStage } from './recceReview.model';
 
@@ -258,7 +258,7 @@ export async function workspace(actor: Actor, id: string) {
     photos: presented,
     // Each board with its photos, 2D drawing and 3D preview inside it (the live ones of the submitted versions).
     ...nestBoards(flatItems(doc.mediaItems), presented),
-    reworks: reworks.map((r) => ({ id: String(r._id), versionNo: r.versionNo, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], kind: r.kind, status: r.status, instructions: r.instructions, requestedBy: names.get(String(r.requestedBy)) ?? null, requestedAt: r.createdAt, items: r.items.map((i) => ({ id: String(i._id), type: i.type, category: i.category ?? null, categoryLabel: i.category ? CATEGORY_LABEL[i.category as keyof typeof CATEGORY_LABEL] : null, mediaKey: i.mediaKey ?? '', photo: i.photo ? String(i.photo) : null, note: i.note ?? '', rejected: !!i.rejected, section: (i as { section?: string | null }).section ?? null, label: (i as { label?: string | null }).label ?? '', resolved: i.resolved, resolvedInVersion: i.resolvedInVersion ?? null })) })),
+    reworks: reworks.map((r) => ({ id: String(r._id), versionNo: r.versionNo, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], kind: r.kind, status: r.status, instructions: r.instructions, requestedBy: names.get(String(r.requestedBy)) ?? null, requestedAt: r.createdAt, items: r.items.map((i) => ({ id: String(i._id), type: i.type, category: i.category ?? null, categoryLabel: i.category ? CATEGORY_LABEL[i.category as keyof typeof CATEGORY_LABEL] : null, mediaKey: i.mediaKey ?? '', unitKey: (i as { unitKey?: string | null }).unitKey ?? null, photo: i.photo ? String(i.photo) : null, note: i.note ?? '', rejected: !!i.rejected, section: (i as { section?: string | null }).section ?? null, label: (i as { label?: string | null }).label ?? '', resolved: i.resolved, resolvedInVersion: i.resolvedInVersion ?? null })) })),
     marks: presentMarks(doc.marks ?? [], names, new Map(cfg.checklist.map((c) => [c.key, c.label]))),
     // Project Approval: photo / measurement decisions of every stage and version (both stages see each other's).
     itemReviews: itemReviews.map((i) => ({ id: String(i._id), versionNo: i.versionNo, stage: i.stage, stageLabel: STAGE_LABEL[i.stage as ReviewStage], kind: i.kind, ref: i.ref, decision: i.decision, reason: i.reason ?? '', reviewer: names.get(String(i.reviewer)) ?? null, decidedAt: i.decidedAt ?? null })),
@@ -500,7 +500,7 @@ async function notifyMarks(actor: Actor, sub: InstanceType<typeof RecceSubmissio
   // Each item with its OWN remark: "Shop front visible (blurred); GSB-01 quantity (wrong)".
   const entries = input.targets.map((t) => {
     const why = (t.reason || input.reason).slice(0, 80);
-    const name = t.kind === 'BOARD' ? `${boardName(t.mediaKey)} ${BOARD_FIELD_WORD[t.field]}` : t.kind === 'CHECK' ? (checkLabel.get(t.key) ?? t.key) : (() => {
+    const name = t.kind === 'BOARD' ? `${boardName(t.mediaKey)}${t.unitKey ? ` ${unitName(t.unitKey).toLowerCase()}` : ''} ${BOARD_FIELD_WORD[t.field]}` : t.kind === 'CHECK' ? (checkLabel.get(t.key) ?? t.key) : (() => {
       const p = sub.photos.find((x) => String(x._id) === String(t.photo).toLowerCase());
       return p ? `${CATEGORY_LABEL[p.category as keyof typeof CATEGORY_LABEL] ?? p.category}${p.mediaKey ? ` of ${boardName(p.mediaKey)}` : ''}` : 'Photo';
     })();
