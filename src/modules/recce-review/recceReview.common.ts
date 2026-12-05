@@ -10,7 +10,7 @@ import { Project } from '../projects/project.model';
 import { SalesOrder } from '../sales/sales.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
-import { INSTALLATION_REQUIRED, RecceConfig, type PhotoCategory, type RecceStatus, type ReviewStage } from './recceReview.model';
+import { INSTALLATION_REQUIRED, isRenderCategory, RecceConfig, type PhotoCategory, type RecceStatus, type ReviewStage } from './recceReview.model';
 
 export const FIELD_ROLES = ['VENDOR', 'RECCE_EXECUTIVE'];
 export const OPS_ROLES = ['OPERATIONS', 'RECCE_COORDINATOR'];
@@ -148,6 +148,42 @@ export function missingFor(cfg: Config, items: MediaItem[], photos: PhotoLite[],
   }
   return { missing, required, done, percent: required ? Math.round((done / required) * 100) : live.length ? 100 : 0 };
 }
+
+type EvidencePhoto = { _id: Types.ObjectId; mediaKey?: string | null; unitKey?: string | null; category: string; state: string; annotations?: unknown; edited?: unknown };
+const positive = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n > 0;
+
+/**
+ * Board-by-board evidence (2026-12-05): every physical board (unit) of a media line needs a live original photo of its OWN and a saved
+ * signage marking on one of those photos. A photo belongs to the unit it is tagged with (`unitKey`); a photo with no unit belongs to the
+ * line's FIRST unit (how older phones saved it); a photo with no line (`mediaKey`) belongs to no board. One photo belongs to one board, so
+ * the same capture can never serve two boards, and another board's photo or marking never counts. A marking is a Signage rectangle linked
+ * to the unit (`itemId`; an unlinked one only on a single-board line) with a real area, or a photo that has a marked copy but no vector marks
+ * (a perspective placement, which the phone keeps outside `annotations`). Arrows, text and freehand lines never count. Only lines that
+ * carry units are checked (older phones send none: their line-level rule above still applies).
+ */
+export function boardEvidence(items: MediaItem[], photos: EvidencePhoto[]) {
+  const live = photos.filter((p) => (p.state === 'DRAFT' || p.state === 'SUBMITTED') && !isRenderCategory(p.category));
+  const out: { mediaKey: string; unitKey: string; label: string; photos: number; marked: boolean; complete: boolean }[] = [];
+  for (const item of items) {
+    const units = item.units ?? [];
+    if (!units.length) continue;
+    const first = units[0]!.key;
+    for (const u of units) {
+      const own = live.filter((p) => !!p.mediaKey && p.mediaKey === item.key && (p.unitKey || first) === u.key);
+      const marked = own.some((p) => {
+        const marks = Array.isArray(p.annotations) ? (p.annotations as { type?: string; itemId?: string | null; w?: unknown; h?: unknown }[]) : [];
+        const rect = marks.some((a) => a?.type === 'rectangle' && positive(a.w) && positive(a.h) && (a.itemId === u.key || (units.length === 1 && !a.itemId)));
+        return rect || (marks.length === 0 && !!p.edited);
+      });
+      out.push({ mediaKey: item.key, unitKey: u.key, label: units.length > 1 ? `${item.name} ${String(u.unitNo).padStart(2, '0')}` : item.name, photos: own.length, marked, complete: own.length > 0 && marked });
+    }
+  }
+  return out;
+}
+
+/** The boards that still lack their own photo or marking, as the lines a person reads. */
+export const boardEvidenceProblems = (rows: ReturnType<typeof boardEvidence>) =>
+  rows.filter((r) => !r.complete).map((r) => ({ mediaKey: r.mediaKey, unitKey: r.unitKey, label: r.label, needsPhoto: r.photos === 0, needsMarking: !r.marked, message: r.photos === 0 ? `Capture at least one site photo for ${r.label}` : `Complete the signage marking for ${r.label}` }));
 
 /** The percentage a person sees: never 100 until the shop is APPROVED (a complete but unapproved shop shows 99). */
 export const shownPercent = (status: string, percent: number) => (status === 'APPROVED' ? 100 : Math.min(99, Math.max(0, percent)));
