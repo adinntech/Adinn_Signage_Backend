@@ -12,7 +12,7 @@ import { Site } from '../sites/site.model';
 import { checkGstForField } from '../vendors/gstPortal.service';
 import { User } from '../users/user.model';
 import {
-  assertProjectOpen, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, getConfig, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
+  assertProjectOpen, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { storedItemsOf, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
@@ -231,7 +231,8 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
     const ph = (sub?.photos ?? []).filter(isLivePhoto);
     // const items: MediaItem[] = sub?.mediaItems?.length ? flatItems(sub.mediaItems) : seedItems(s);
     // A started shop shows exactly what is stored (an empty list = every media type removed); only a shop not started yet shows the seed.
-    const items = sub ? ((sub.mediaItems ?? []) as unknown as MediaItem[]) : seedItems(s);
+    // Stored lines use `mediaKey` (unit record); the app reads `key`, so they always go through flatItems.
+    const items = sub ? flatItems(sub.mediaItems as never) : seedItems(s);
     const m = missingFor(cfg, items, ph.map((p) => ({ _id: p._id, category: p.category, mediaKey: p.mediaKey, state: p.state })), project?.requirementType);
     const draftCount = ph.filter((p) => p.state === 'DRAFT').length;
     const status = displayStatus(sub, draftCount, m.missing.length === 0);
@@ -255,7 +256,8 @@ export async function shopDetail(actor: Actor, siteId: string) {
   const site = await mySite(actor, siteId);
   const [project, cfg, sub] = await Promise.all([projectOf(site.project), getConfig(), RecceSubmission.findOne({ site: site._id }).select('+boardDetails').lean()]);
   // const items: MediaItem[] = sub?.mediaItems?.length ? flatItems(sub.mediaItems) : seedItems(site);
-  const items = (sub ? (sub.mediaItems ?? []) : seedItems(site)) as unknown as MediaItem[];
+  // Stored lines use `mediaKey` (unit record); the app reads `key`, so they always go through flatItems.
+  const items: MediaItem[] = sub ? flatItems(sub.mediaItems as never) : seedItems(site);
   const stored = (sub?.boardDetails ?? {}) as Record<string, { v: number; data: unknown; updatedAt: Date } | undefined>;
   const photos = (sub?.photos ?? []).filter(isLivePhoto).sort(byPhotoOrder);
   const [names, roles] = await Promise.all([nameMap(photos.map((p) => p.uploadedBy)), roleMap(photos.map((p) => p.uploadedBy))]);
@@ -343,7 +345,7 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     const numbers = input.mediaItems.filter((i) => i.mediaType && i.seq).map((i) => `${i.mediaType!.toLowerCase()}-${i.seq}`);
     if (new Set(numbers).size !== numbers.length) throw AppError.badRequest('Two boards have the same number');
     // The media type / installation of a board must be one the catalog offers (checked only when it changed: an older draft can be saved again as it is).
-    await assertBoardRefs(input.mediaItems, sub.mediaItems.map((i) => i.toObject()) as never);
+    await assertBoardRefs(input.mediaItems, before.mediaItems);
     // A removed media type takes its DRAFT photos with it (same save, so they cannot orphan or revive it). Submitted photos belong
     // to an earlier version: such a media type cannot be dropped.
     const lost = new Set(sub.photos.filter((p) => isLivePhoto(p) && p.mediaKey && !keys.includes(p.mediaKey)).map((p) => p.mediaKey as string));

@@ -12,7 +12,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import {
-  assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, getConfig, logEvent, MONITOR_ROLES, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, shopDisplayName, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
+  assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, flatItems, getConfig, link, logEvent, MONITOR_ROLES, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, shopDisplayName, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { overrideUnits, presentShopUnits, reopenUnits } from './recceReview.units';
 import { OPEN_STAGE } from './recceReview.field';
@@ -92,7 +92,7 @@ function assertStageRights(actor: Actor, stage: ReviewStage) {
 /** A decision in words, for a notification: "Client Servicing (CS) — rejected". */
 const DECISION_WORD: Record<string, string> = { APPROVE: 'approved', REJECT: 'rejected', REWORK: 'asked for rework', ADDITIONAL: 'asked for more photos' };
 
-async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmission>, info: { versionNo: number; stage: ReviewStage; decision: string; comment: string; title: string; tone: string; extra?: { label: string; value: string }[]; refs?: { type: string; id: string }[]; /** both stages approved: `notifyFinalApproval` tells the review teams, so they are not told twice */ finalApproved?: boolean }) {
+export async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmission>, info: { versionNo: number; stage: ReviewStage; decision: string; comment: string; title: string; tone: string; extra?: { label: string; value: string }[]; refs?: { type: string; id: string }[]; /** both stages approved: `notifyFinalApproval` tells the review teams, so they are not told twice */ finalApproved?: boolean }) {
   const site = await Site.findById(sub.site).select('shopName dealerName siteCode').lean();
   const p = await Project.findById(sub.project).select('code client clientDetails').lean();
   const who = (await User.findById(actor.id).select('name').lean())?.name ?? STAGE_LABEL[info.stage];
@@ -113,7 +113,7 @@ async function afterDecision(actor: Actor, sub: InstanceType<typeof RecceSubmiss
  * Every required stage has approved: besides the recce person (told by afterDecision), the people of every stage hear that the shop is
  * complete. The person who made the last decision is never notified (notify skips the actor).
  */
-async function notifyFinalApproval(actor: Actor, sub: InstanceType<typeof RecceSubmission>, versionNo: number, stages: ReviewStage[]) {
+export async function notifyFinalApproval(actor: Actor, sub: InstanceType<typeof RecceSubmission>, versionNo: number, stages: ReviewStage[]) {
   const [site, p] = await Promise.all([Site.findById(sub.site).select('shopName dealerName siteCode').lean(), Project.findById(sub.project).select('code client clientDetails').lean()]);
   const people = (await Promise.all(REVIEW_STAGES.map((s) => stageRecipients(s, sub.project, sub.reviewers?.[s] ?? null)))).flat().filter((id) => String(id) !== String(sub.assignee));
   const clientName = p ? await clientNameFor(p) : null;
