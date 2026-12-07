@@ -181,6 +181,15 @@ export async function mineFilter(actor: Actor): Promise<Record<string, unknown>>
   return { channel: 'IN_HOUSE', assignedTo: me, deletedAt: null };
 }
 
+/** What the phone and reviewers see of the shop's sales manager details: text fields and card metadata only (never a storage key or link). */
+export function presentSalesManager(sm: { name?: string | null; email?: string | null; phone?: string | null; card?: { name?: string | null; size?: number | null; mimeType?: string | null } | null; updatedAt?: Date | null } | null | undefined) {
+  return {
+    name: sm?.name ?? '', email: sm?.email ?? '', phone: sm?.phone ?? '',
+    card: sm?.card?.name ? { name: sm.card.name, size: sm.card.size ?? 0, mimeType: sm.card.mimeType ?? 'image/jpeg' } : null,
+    updatedAt: sm?.updatedAt ?? null,
+  };
+}
+
 export async function mySite(actor: Actor, siteId: string) {
   const site = await Site.findOne({ ...(await mineFilter(actor)), _id: siteId }).lean();
   if (!site) throw AppError.notFound('Shop not found'); // also what another vendor's shop looks like
@@ -194,7 +203,7 @@ async function projectOf(id: Types.ObjectId) {
 }
 
 /** The shop's recce record. Created on first use; if the shop was given to another person since, the change is recorded. */
-async function ensureSubmission(actor: Actor, site: Awaited<ReturnType<typeof mySite>>) {
+export async function ensureSubmission(actor: Actor, site: Awaited<ReturnType<typeof mySite>>) {
   const found = await RecceSubmission.findOne({ site: site._id });
   if (found) {
     if (String(found.assignee) !== actor.id) {
@@ -218,7 +227,7 @@ async function ensureSubmission(actor: Actor, site: Awaited<ReturnType<typeof my
   }
 }
 
-function assertEditable(status: string) {
+export function assertEditable(status: string) {
   if ((EDITABLE as string[]).includes(status)) return;
   const why: Record<string, string> = {
     SUBMITTED: 'This shop is submitted and waiting for review. It cannot be changed now.',
@@ -298,10 +307,11 @@ export async function shopDetail(actor: Actor, siteId: string) {
   const presented = await Promise.all(photos.map(async (p) => ({ ...(await presentPhoto(p as never, names, { withHistory: false, roles, angleNo: numbers.get(String(p._id)) })), review: reviewOf.get(String(p._id))! })));
   return {
     siteId: String(site._id), siteCode: site.siteCode, shopName: shopDisplayName(site), dealerName: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null,
-    address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null, gstNumber: sub?.gstNumber ?? '', gstCheck: sub?.gstCheck?.gstin && sub.gstCheck.gstin === sub.gstNumber ? sub.gstCheck : null,
+    address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null, salesManager: presentSalesManager(sub?.salesManager as never), gstNumber: sub?.gstNumber ?? '', gstCheck: sub?.gstCheck?.gstin && sub.gstCheck.gstin === sub.gstNumber ? sub.gstCheck : null,
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), expectedBy: project.targetDate ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
     submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || (EDITABLE as string[]).includes(sub.status), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
-    mediaItems: items.map((i) => ({ ...presentItem(i), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
+    // `units` (additive): each physical board's own size / installation / answers, so the phone keeps "Different installations" after a save.
+    mediaItems: items.map((i) => ({ ...presentItem(i), ...(i.units?.length ? { units: i.units.map((u) => ({ key: u.key, unitNo: u.unitNo, width: u.width ?? null, height: u.height ?? null, unit: u.unit ?? 'FT', installationType: u.installationType ?? null, answers: u.answers ?? [], notes: u.notes ?? '' })) } : {}), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
     installation: presentInstallation(sub?.installation as never), installationPending: installationPending(sub?.installation as never),
     categories: PHOTO_CATEGORIES.map((c) => ({ key: c, label: CATEGORY_LABEL[c] })),
     photos: presented,
@@ -354,6 +364,18 @@ async function saveBoardDetails(sub: { _id: Types.ObjectId }, items: z.infer<typ
   return `${Object.keys($set).length} board(s) saved, ${bytes} bytes; ${Object.keys($unset).length} removed`;
 }
 
+type UnitRefLine = { key: string; mediaCode?: string | null; units?: { key: string; installationType?: string | null }[] | null };
+/**
+ * One catalog reference per physical board (unit): the unit's own installation code must be a known, active catalog installation.
+ * The media pairing is not repeated per unit (no media code here): the phone offers subtype-only choices (eg Projecting Mount =
+ * flange_bracket on GSB / NLB Double Side) that the catalog's per-media list does not hold, and refusing them would break saves that work today.
+ */
+const unitRefs = (items: UnitRefLine[]) =>
+  items.flatMap((i) => (i.units ?? []).map((u) => ({ key: `${i.key}/${u.key}`, mediaCode: null, installationType: u.installationType ?? null })));
+
+/** True when a board line carries a per-board installation: the line's own code ("Same installation") or a unit's ("Different installations"). */
+export const hasBoardInstallation = (i: UnitRefLine & { installationType?: string | null }) => !!i.installationType || (i.units ?? []).some((u) => !!u.installationType);
+
 export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typeof draftBody>) {
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
@@ -371,6 +393,8 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     if (new Set(numbers).size !== numbers.length) throw AppError.badRequest('Two boards have the same number');
     // The media type / installation of a board must be one the catalog offers (checked only when it changed: an older draft can be saved again as it is).
     await assertBoardRefs(input.mediaItems, before.mediaItems);
+    // Each physical board's OWN installation ("Different installations": units[].installationType) must be a catalog installation too.
+    await assertBoardRefs(unitRefs(input.mediaItems), unitRefs(before.mediaItems));
     // A removed media type takes its DRAFT photos with it (same save, so they cannot orphan or revive it). Submitted photos belong
     // to an earlier version: such a media type cannot be dropped.
     const lost = new Set(sub.photos.filter((p) => isLivePhoto(p) && p.mediaKey && !keys.includes(p.mediaKey)).map((p) => p.mediaKey as string));
@@ -759,7 +783,8 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   // Installation feasibility: the five yes / no answers must be given. An unanswered field is never treated as NO.
   // A shop whose boards carry their own installation requirement (method + site questions, checked on the phone) does not also
   // need the old shop-level yes / no list.
-  const perBoard = items.some((i) => !!(i as { installationType?: string }).installationType);
+  // A unit's own installation ("Different installations": the line itself holds none) counts as well.
+  const perBoard = items.some((i) => hasBoardInstallation(i as never));
   const pending = perBoard ? [] : installationPending(sub.installation as never);
   if (pending.length) throw AppError.badRequest(`Installation feasibility is incomplete. Answer: ${pending.join(', ')}`, pending.map((f) => ({ path: `installation.${f}`, message: `${f} is not assessed` })));
 

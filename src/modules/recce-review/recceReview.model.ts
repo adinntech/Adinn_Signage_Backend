@@ -512,6 +512,44 @@ const submissionSchema = new Schema(
     rev: { type: Number, default: 0 },
     /** Last angle number handed out per `<mediaKey>__<category>` (only ever grows, so a deleted photo's number is never reused). */
     angleSeq: { type: Schema.Types.Mixed },
+    /**
+     * Optional contact of the sales manager for THIS shop of THIS project (the submission is 1:1 with the shop). Every field is optional and
+     * independent; none of it takes part in readiness, review or submit. Additive (absent on older shops). The card is a supporting
+     * document, never site evidence: it is not in `photos[]` and never copied into versions.
+     */
+    salesManager: {
+      type: new Schema(
+        {
+          name: { type: String, default: '', maxlength: 120 },
+          email: { type: String, default: '', maxlength: 254 },
+          phone: { type: String, default: '', maxlength: 10 },
+          card: { type: storedFileSchema, default: undefined },
+          updatedAt: Date,
+          updatedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    /**
+     * The final report PDF of a submitted version (built on the phone, stored by the configured storage provider). One per
+     * (versionNo, scope, lang): a retry finds the existing one. Earlier versions' PDFs are never replaced. Additive (absent on older shops).
+     */
+    reports: {
+      type: [
+        new Schema(
+          {
+            versionNo: { type: Number, required: true, min: 1 },
+            scope: { type: String, required: true, maxlength: 40 },
+            lang: { type: String, enum: ['en', 'ta'], default: 'en' },
+            file: { type: storedFileSchema, required: true },
+            uploadedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+            createdAt: { type: Date, default: Date.now },
+          },
+        ),
+      ],
+      default: undefined,
+    },
   },
   { timestamps: true },
 );

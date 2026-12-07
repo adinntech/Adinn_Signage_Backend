@@ -18,6 +18,9 @@ import * as pa from './recceReview.approval';
 import * as pt from './recceReview.tracking';
 import * as ex from './recceReview.export';
 import * as un from './recceReview.units';
+import * as rp from './recceReview.report';
+import * as sm from './recceReview.salesManager';
+import type { Response } from 'express';
 
 const upload = multer({ storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: env.MAX_IMAGE_SIZE, files: 10 } });
 const one = (req: Request) => (req.file ? { originalname: req.file.originalname, mimetype: req.file.mimetype, size: req.file.size, buffer: req.file.buffer } : undefined);
@@ -29,6 +32,25 @@ function parseMetas(raw: unknown) {
   try { json = JSON.parse(String(raw ?? '[]')); } catch { throw AppError.badRequest('meta must be a JSON array'); }
   return z.array(f.photoMeta).max(10).parse(json);
 }
+
+// Report PDFs are bigger than photos: their own upload limit (the document limit), one file.
+const uploadPdf = multer({ storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: env.MAX_FILE_SIZE, files: 1 } });
+const sendPdf = (res: Response, out: { stream: NodeJS.ReadableStream; header: string; size?: number | undefined }) => {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', out.header);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (out.size) res.setHeader('Content-Length', String(out.size));
+  out.stream.pipe(res);
+};
+
+const sendCard = (res: Response, out: { stream: NodeJS.ReadableStream; mimeType: string; size?: number | undefined }) => {
+  res.setHeader('Content-Type', out.mimeType);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (out.size) res.setHeader('Content-Length', String(out.size));
+  out.stream.pipe(res);
+};
 
 /**
  * Field app (vendor and in-house recce mobile logins): only the shops given to this login. A vendor never reaches another
@@ -63,6 +85,16 @@ recceFieldRouter.get('/shops/:siteId/versions/compare', asyncHandler(async (req,
 recceFieldRouter.get('/shops/:siteId/versions', asyncHandler(async (req, res) => ok(res, await f.myVersions(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.get('/shops/:siteId/photos/:photoId/history', asyncHandler(async (req, res) => { const p = f.photoParam.parse(req.params); ok(res, await f.myPhotoHistory(A(req), p.siteId, p.photoId)); }));
 recceFieldRouter.post('/shops/:siteId/submit', asyncHandler(async (req, res) => ok(res, await f.submit(A(req), f.siteParam.parse(req.params).siteId, f.submitBody.parse(req.body)))));
+// Final report PDF of a submitted version (multipart: file + versionNo, optional scope / lang). Stored where the SERVER's STORAGE_TYPE says.
+recceFieldRouter.put('/shops/:siteId/report', uploadPdf.single('file'), asyncHandler(async (req, res) => ok(res, await rp.saveReport(A(req), f.siteParam.parse(req.params).siteId, one(req), rp.reportBody.parse(req.body)))));
+recceFieldRouter.get('/shops/:siteId/reports', asyncHandler(async (req, res) => ok(res, await rp.myReports(A(req), f.siteParam.parse(req.params).siteId))));
+recceFieldRouter.get('/shops/:siteId/reports/:reportId/file', asyncHandler(async (req, res) => { const p = z.object({ siteId: objectId, reportId: objectId }).parse(req.params); sendPdf(res, await rp.myReportFile(A(req), p.siteId, p.reportId, rp.reportQuery.parse(req.query).disposition)); }));
+// Sales manager details of the shop (all optional): JSON for the text fields, multipart "file" for the visiting card.
+recceFieldRouter.get('/shops/:siteId/sales-manager', asyncHandler(async (req, res) => ok(res, await sm.mySalesManager(A(req), f.siteParam.parse(req.params).siteId))));
+recceFieldRouter.put('/shops/:siteId/sales-manager', asyncHandler(async (req, res) => ok(res, await sm.saveSalesManager(A(req), f.siteParam.parse(req.params).siteId, sm.salesManagerBody.parse(req.body)))));
+recceFieldRouter.put('/shops/:siteId/sales-manager/card', upload.single('file'), asyncHandler(async (req, res) => ok(res, await sm.saveCard(A(req), f.siteParam.parse(req.params).siteId, one(req)))));
+recceFieldRouter.delete('/shops/:siteId/sales-manager/card', asyncHandler(async (req, res) => ok(res, await sm.removeCard(A(req), f.siteParam.parse(req.params).siteId))));
+recceFieldRouter.get('/shops/:siteId/sales-manager/card', asyncHandler(async (req, res) => sendCard(res, await sm.myCardFile(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.get('/dashboard', asyncHandler(async (req, res) => ok(res, await fieldDashboard(A(req)))));
 // Thread: no query = last 100 oldest first (original reply); ?limit= and / or ?before= = newest-first page with meta.nextBefore.
 recceFieldRouter.get('/shops/:siteId/messages/unread', asyncHandler(async (req, res) => ok(res, await f.shopUnread(A(req), f.siteParam.parse(req.params).siteId))));
@@ -115,7 +147,12 @@ recceReviewRouter.post('/submissions/:id/voice-note', upload.single('file'), asy
 recceReviewRouter.post('/submissions/:id/items', asyncHandler(async (req, res) => ok(res, await pa.decideItem(A(req), r.idParam.parse(req.params).id, pa.itemBody.parse(req.body)))));
 recceReviewRouter.get('/submissions/:id', asyncHandler(async (req, res) => ok(res, await r.workspace(A(req), r.idParam.parse(req.params).id))));
 recceReviewRouter.get('/submissions/:id/versions/compare', asyncHandler(async (req, res) => ok(res, await r.reviewCompare(A(req), r.idParam.parse(req.params).id, compareQuery.parse(req.query)))));
-recceReviewRouter.get('/submissions/:id/versions', asyncHandler(async (req, res) => ok(res, await r.reviewVersions(A(req), r.idParam.parse(req.params).id))));
+// Final report PDFs of a submission (Recce Operations, Client Servicing, Admin, Management): list, and the bytes through this API.
+recceReviewRouter.get('/submissions/:id/sales-manager', asyncHandler(async (req, res) => ok(res, await sm.reviewSalesManager(A(req), z.object({ id: objectId }).parse(req.params).id))));
+recceReviewRouter.get('/submissions/:id/sales-manager/card', asyncHandler(async (req, res) => sendCard(res, await sm.reviewCardFile(A(req), z.object({ id: objectId }).parse(req.params).id))));
+recceReviewRouter.get('/submissions/:id/reports', asyncHandler(async (req, res) => ok(res, await rp.reviewReports(A(req), r.idParam.parse(req.params).id))));
+recceReviewRouter.get('/submissions/:id/reports/:reportId/file', asyncHandler(async (req, res) => { const p = rp.reportParam.parse(req.params); sendPdf(res, await rp.reviewReportFile(A(req), p.id, p.reportId, rp.reportQuery.parse(req.query).disposition)); }));
+recceReviewRouter.get('/submissions/:id/versions',asyncHandler(async (req, res) => ok(res, await r.reviewVersions(A(req), r.idParam.parse(req.params).id))));
 recceReviewRouter.post('/submissions/:id/start', asyncHandler(async (req, res) => ok(res, await r.markReviewStarted(A(req), r.idParam.parse(req.params).id))));
 recceReviewRouter.post('/submissions/:id/decision', asyncHandler(async (req, res) => ok(res, await r.decide(A(req), r.idParam.parse(req.params).id, r.decideBody.parse(req.body)))));
 recceReviewRouter.post('/submissions/:id/marks', asyncHandler(async (req, res) => ok(res, await r.applyMarks(A(req), r.idParam.parse(req.params).id, marksBody.parse(req.body)))));

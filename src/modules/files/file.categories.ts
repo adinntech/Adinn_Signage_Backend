@@ -33,6 +33,8 @@ export const FILE_CATEGORIES = [
   'VENDOR_SHOP_IMAGE',
   'RECCE_SHOP_PHOTO',
   'RECCE_REVIEW_VOICE_NOTE',
+  'RECCE_REPORT_PDF',
+  'RECCE_SALES_CARD',
 ] as const;
 export type FileCategory = (typeof FILE_CATEGORIES)[number];
 
@@ -100,6 +102,10 @@ export const CATEGORY_RULES: Record<FileCategory, CategoryRule> = {
   RECCE_REVIEW_VOICE_NOTE: { folder: (c, p) => `Recce_Review/${c}/${p}/Voice_Notes`, write: 'recce:review-cs', read: ['sites:read', 'recce:review-cs'], kinds: ['audio'], evidence: true, standalone: true },
   RECCE_SHOP_PHOTO: { folder: (c, p) => `Recce_Review/${c}/${p}/Photos`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: IMAGES, evidence: true, standalone: true },
   // Shop-wise recce evidence (original photo and its marked copy), kept on the photo record. Draft photos can be erased; submitted ones never are.
+  // The final recce report PDF the field app builds for one submitted version of a shop. Kept on the submission (`reports[]`); never erased.
+  RECCE_REPORT_PDF: { folder: (c, p) => `Recce_Review/${c}/${p}/Reports`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: ['document'], evidence: true, standalone: true },
+  // The sales manager's visiting card of one shop (supporting contact document, NOT site evidence). Kept on the submission (`salesManager.card`).
+  RECCE_SALES_CARD: { folder: (c, p) => `Recce_Review/${c}/${p}/Sales_Card`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: IMAGES, evidence: false, standalone: true },
   TEMPLATE_COMPANY_PROFILE: { folder: () => 'BD/Templates/Company_Profile', write: 'templates:manage', read: ['sales:read', 'templates:manage'], kinds: ['document'], evidence: false, standalone: true },
 };
 
@@ -128,6 +134,8 @@ export const SECTION_LABEL: Record<FileCategory, string> = {
   VENDOR_SHOP_IMAGE: 'Vendor - Shop Images',
   RECCE_SHOP_PHOTO: 'Recce - Shop Photos',
   RECCE_REVIEW_VOICE_NOTE: 'Recce - Review Voice Notes',
+  RECCE_REPORT_PDF: 'Recce - Report PDFs',
+  RECCE_SALES_CARD: 'Recce - Sales Manager Visiting Cards',
 };
 
 const EXT_KIND: Record<string, FileKind> = {

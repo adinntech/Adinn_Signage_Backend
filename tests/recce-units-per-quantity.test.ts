@@ -34,7 +34,7 @@ const GSB = {
   key: 'b1', name: 'GSB Board (Glow Sign Board)', mediaType: 'GSB', seq: 1, quantity: 2, sided: 'SINGLE', unit: 'FT',
   units: [
     { key: 'b1-u1', unitNo: 1, width: 6, height: 4, unit: 'FT', installationType: 'wall_mount', answers: [{ key: 'power_available', question: 'Power within 5 ft?', answer: 'Yes' }] },
-    { key: 'b1-u2', unitNo: 2, width: 8, height: 3, unit: 'FT', installationType: 'roof_top', answers: [{ key: 'power_available', question: 'Power within 5 ft?', answer: 'No' }] },
+    { key: 'b1-u2', unitNo: 2, width: 8, height: 3, unit: 'FT', installationType: 'rooftop', answers: [{ key: 'power_available', question: 'Power within 5 ft?', answer: 'No' }] },
   ],
 };
 const ACR = { key: 'b2', name: 'Clear Acrylic', mediaType: 'Acrylic', seq: 1, quantity: 1, width: 3, height: 2, unit: 'FT' }; // an older phone: no units
@@ -79,7 +79,7 @@ describe('one unit per quantity', () => {
     const b = await boardOf('b1');
     expect(b.units).toHaveLength(2);
     expect(b.units[0]).toMatchObject({ key: 'b1-u1', unitNo: 1, width: 6, height: 4, installationType: 'wall_mount' });
-    expect(b.units[1]).toMatchObject({ key: 'b1-u2', unitNo: 2, width: 8, height: 3, installationType: 'roof_top' });
+    expect(b.units[1]).toMatchObject({ key: 'b1-u2', unitNo: 2, width: 8, height: 3, installationType: 'rooftop' });
     expect(b.units[0].answers[0]).toMatchObject({ key: 'power_available', answer: 'Yes' });
     expect(b.units[1].answers[0]).toMatchObject({ key: 'power_available', answer: 'No' });
   });
