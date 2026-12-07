@@ -31,6 +31,8 @@ const suspenseSchema = new Schema(
     currency: { type: String, default: 'INR' },
     status: { type: String, enum: SUSPENSE_STATUSES, default: 'PENDING_ISSUE' },
     remarks: String,
+    /** Made from the estimated cost and kept in step with the shops the person holds. A typed amount (auto false) is never touched. */
+    auto: { type: Boolean, default: false },
     allocatedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     allocatedAt: { type: Date, default: Date.now },
     issuedBy: { type: Schema.Types.ObjectId, ref: 'User' },

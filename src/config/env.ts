@@ -155,6 +155,8 @@ const schema = z
      * our database. true: Zoho is called (screens, estimates, and the background sync that keeps the database copy up to date).
      */
     ZOHO_API_ENABLED: z.enum(['true', 'false']).default('false'),
+    /** When true, a plan the client accepted can no longer be edited (the original rule). Off for now so shops can be moved to another login. */
+    PLAN_LOCK_AFTER_CLIENT_ACCEPT: z.enum(['true', 'false']).default('false'),
     /** How often the background sync re-reads Zoho while the switch is on (minutes). Each run is only list pages: details are re-read weekly. */
     ZOHO_SYNC_INTERVAL_MINUTES: z.coerce.number().int().min(5).max(1440).default(60),
     DO_SPACES_BUCKET: optional,

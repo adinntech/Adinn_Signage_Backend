@@ -1,3 +1,4 @@
+import { syncAllInhouseSuspense } from '../costing/costing.service'; // used only inside saveRates, so the two files may import each other
 import { type Types } from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
@@ -49,6 +50,8 @@ export async function rateHistory() {
 export async function saveRates(body: z.infer<typeof rateBody>, actor: Actor) {
   const v = await RecceRateConfig.create({ ...body, createdBy: actor.id });
   await recordAudit({ actor, action: 'RECCE_RATE_CHANGE', entity: 'RecceRateConfig', entityId: v._id, reason: `Km ₹${body.kmRate}, effective ${body.effectiveFrom.toISOString().slice(0, 10)}` });
+  // The plan screens use this km rate, so every in-house person's suspense is re-worked with it (never fails the save).
+  try { await syncAllInhouseSuspense(actor); } catch (e) { console.error('suspense re-sync after rate change failed', e); }
   return v.toObject();
 }
 

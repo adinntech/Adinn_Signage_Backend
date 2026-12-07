@@ -56,19 +56,24 @@ export async function summaryFor(userId: string) {
   ]);
   const projects = await Project.find({ _id: { $in: [...new Set(rows.map((r) => String(r.project)))] } }).select('name code').lean();
   const info = new Map(projects.map((p) => [String(p._id), p]));
-  const byProject = new Map<string, { projectId: string; code: string | null; name: string | null; shops: number; issued: number; outstanding: number; pendingIssue: number; allocations: ReturnType<typeof view>[] }>();
+  // Sums are kept in integer paise and turned into rupees once, so 100.10 + 200.20 is exactly 300.30 (no float drift).
+  const byProject = new Map<string, { projectId: string; code: string | null; name: string | null; shops: number; paise: { issued: number; outstanding: number; pending: number }; allocations: ReturnType<typeof view>[] }>();
   for (const r of rows) {
     const k = String(r.project);
     const p = info.get(k);
-    const e = byProject.get(k) ?? { projectId: k, code: p?.code ?? null, name: p?.name ?? null, shops: 0, issued: 0, outstanding: 0, pendingIssue: 0, allocations: [] };
+    const e = byProject.get(k) ?? { projectId: k, code: p?.code ?? null, name: p?.name ?? null, shops: 0, paise: { issued: 0, outstanding: 0, pending: 0 }, allocations: [] };
     e.shops += r.shopCount;
-    e.issued += toRupees(r.issuedPaise);
-    e.outstanding += toRupees(outstandingOf(r));
-    e.pendingIssue += toRupees(pendingOf(r));
+    e.paise.issued += r.issuedPaise;
+    e.paise.outstanding += outstandingOf(r);
+    e.paise.pending += pendingOf(r);
     e.allocations.push(view(r));
     byProject.set(k, e);
   }
-  const projectsOut = [...byProject.values()];
+  const projectsOut = [...byProject.values()].map(({ paise, ...e }) => ({
+    ...e, issued: toRupees(paise.issued), outstanding: toRupees(paise.outstanding), pendingIssue: toRupees(paise.pending),
+    /** What this project holds for the person in total (outstanding + not yet issued): the figure to show against the project. */
+    amount: toRupees(paise.outstanding + paise.pending),
+  }));
   const outstanding = rows.reduce((n, r) => n + outstandingOf(r), 0);
   const pending = rows.reduce((n, r) => n + pendingOf(r), 0);
   return {
@@ -95,6 +100,45 @@ export async function summaryForAssignee(assigneeId: string) {
 /** The signed-in in-house person's own suspense. The id always comes from the token, never from the request. */
 export async function mySummary(actor: Actor) {
   if (actor.role !== 'RECCE_EXECUTIVE') throw AppError.forbidden('Suspense is only for in-house recce logins');
+  return publicSummary(await summaryFor(actor.id));
+}
+/**
+ * Operations / Finance view: every in-house person with what they hold, overall and project by project (biggest holder first).
+ * Money is added in paise and turned into rupees once.
+ */
+export async function overview() {
+  const rows = (await Suspense.find({ status: { $in: ['PENDING_ISSUE', 'ISSUED'] } }).lean()) as unknown as (Row & { user: Types.ObjectId })[];
+  const [users, projects] = await Promise.all([
+    User.find({ _id: { $in: [...new Set(rows.map((r) => String(r.user)))] } }).select('name employeeId').lean(),
+    Project.find({ _id: { $in: [...new Set(rows.map((r) => String(r.project)))] } }).select('name code').lean(),
+  ]);
+  const uName = new Map(users.map((u) => [String(u._id), u]));
+  const pInfo = new Map(projects.map((p) => [String(p._id), p]));
+  const people = new Map<string, { userId: string; name: string | null; employeeId: string | null; paise: number; shops: number; byProject: Map<string, { projectId: string; code: string | null; name: string | null; shops: number; paise: number }> }>();
+  for (const r of rows) {
+    const uid = String(r.user);
+    const pid = String(r.project);
+    const u = uName.get(uid);
+    const person = people.get(uid) ?? { userId: uid, name: u?.name ?? null, employeeId: u?.employeeId ?? null, paise: 0, shops: 0, byProject: new Map() };
+    const amount = outstandingOf(r) + pendingOf(r);
+    person.paise += amount;
+    person.shops += r.shopCount;
+    const pr = person.byProject.get(pid) ?? { projectId: pid, code: pInfo.get(pid)?.code ?? null, name: pInfo.get(pid)?.name ?? null, shops: 0, paise: 0 };
+    pr.shops += r.shopCount;
+    pr.paise += amount;
+    person.byProject.set(pid, pr);
+    people.set(uid, person);
+  }
+  const out = [...people.values()].map((p) => ({
+    userId: p.userId, name: p.name, employeeId: p.employeeId, overall: toRupees(p.paise), projectCount: p.byProject.size, shopCount: p.shops,
+    projects: [...p.byProject.values()].map((x) => ({ projectId: x.projectId, code: x.code, name: x.name, shops: x.shops, amount: toRupees(x.paise) })).sort((a, b) => b.amount - a.amount),
+  })).sort((a, b) => b.overall - a.overall || String(a.name).localeCompare(String(b.name)));
+  return { total: toRupees([...people.values()].reduce((n, p) => n + p.paise, 0)), people: out };
+}
+
+/** For the mobile calls that already exist (dashboard, shop list): the same summary, or null for anyone who is not in-house. */
+export async function fieldSuspense(actor: Actor) {
+  if (actor.role !== 'RECCE_EXECUTIVE') return null;
   return publicSummary(await summaryFor(actor.id));
 }
 export async function myProject(actor: Actor, projectId: string) {
@@ -146,6 +190,8 @@ export async function createAllocation(i: { projectId: string; userId: string; l
     const doc = await Suspense.create({
       project: i.projectId, user: i.userId, legKey: i.legKey, legName: i.legName, shopCount: i.shops, estimatedPaise: toPaise(i.estimatedRupees),
       amountPaise: toPaise(i.input.amount), remarks: i.input.remarks, allocatedBy: i.actor.id, idempotencyKey: i.key,
+      // No finance approval step for now: the amount shows in the login as soon as the shops are given.
+      status: 'ISSUED', issuedPaise: toPaise(i.input.amount), issuedBy: i.actor.id, issuedAt: new Date(),
       ackOutstandingPaise: i.input.acknowledgedOutstanding ? 1 : 0, ackBalanceRevision: i.input.expectedBalanceRevision,
       history: [{ by: i.actor.id, action: 'ALLOCATED', note: i.input.remarks }],
     });
@@ -156,6 +202,46 @@ export async function createAllocation(i: { projectId: string; userId: string; l
     if (i.key && (e as { code?: number }).code === 11000) { const won = await Suspense.findOne({ idempotencyKey: i.key }); if (won) return won; }
     throw e;
   }
+}
+
+/**
+ * Keeps the estimated-cost suspense of ONE in-house area in step with who holds its shops (no approval step).
+ * Run AFTER the shops moved, so a failed assignment leaves nothing behind.
+ */
+/** Made from the estimated cost: marked auto, or (older records, made before the mark existed) first history note says so. */
+const isAuto = (r: { auto?: boolean | null; history?: { note?: string | null }[] }) => !!r.auto || r.history?.[0]?.note === 'Estimated recce cost';
+
+export async function syncLegSuspense(i: { projectId: string; legKey: string; legName: string; legShops: number; estimatedRupees: number; holders: { userId: string; shops: number }[]; actor: Actor }) {
+  const records = await Suspense.find({ project: i.projectId, legKey: i.legKey, status: { $in: ['PENDING_ISSUE', 'ISSUED'] } });
+  const want = new Map(i.holders.filter((h) => h.shops > 0).map((h) => [h.userId, h.shops]));
+  const touched = new Set<string>();
+  // A person who no longer holds any shop of this area loses the amount (unless typed, or already settled/returned).
+  for (const r of records) {
+    if (!isAuto(r) || r.settledPaise > 0 || r.returnedPaise > 0 || want.has(String(r.user))) continue;
+    await Suspense.updateOne({ _id: r._id }, { $set: { status: 'CANCELLED' }, $push: { history: { by: i.actor.id, action: 'CANCELLED', note: 'No shop of this area is with this person now' } } });
+    touched.add(String(r.user));
+  }
+  for (const [userId, shops] of want) {
+    if (records.some((r) => String(r.user) === userId && !isAuto(r))) continue; // a typed amount stays as typed
+    // Each holder shows their share: estimated cost x their shops / the area's shops.
+    const paise = toPaise(i.legShops > 0 ? (i.estimatedRupees * shops) / i.legShops : i.estimatedRupees);
+    const mine = records.find((r) => String(r.user) === userId && isAuto(r) && r.settledPaise === 0 && r.returnedPaise === 0);
+    if (mine) {
+      if (mine.shopCount !== shops || mine.amountPaise !== paise) {
+        await Suspense.updateOne({ _id: mine._id }, { $set: { shopCount: shops, estimatedPaise: paise, amountPaise: paise, issuedPaise: paise }, $push: { history: { by: i.actor.id, action: 'ADJUSTED', note: `${shops} shop(s), ₹${toRupees(paise)}` } } });
+        touched.add(userId);
+      }
+      continue;
+    }
+    const doc = await Suspense.create({
+      project: i.projectId, user: userId, legKey: i.legKey, legName: i.legName, shopCount: shops, estimatedPaise: paise, amountPaise: paise, auto: true,
+      status: 'ISSUED', issuedPaise: paise, issuedBy: i.actor.id, issuedAt: new Date(), allocatedBy: i.actor.id,
+      history: [{ by: i.actor.id, action: 'ALLOCATED', note: 'Estimated recce cost' }],
+    });
+    touched.add(userId);
+    await recordAudit({ actor: i.actor, action: 'SUSPENSE_ALLOCATE', entity: 'Suspense', entityId: doc._id, project: i.projectId, reason: `₹${toRupees(paise)} (estimated cost) for ${i.legName}` });
+  }
+  for (const u of touched) await touch(new Types.ObjectId(u));
 }
 
 /** Compensation when the shop assignment fails after the record was written: no orphan suspense. */
@@ -201,8 +287,9 @@ export async function settle(id: string, body: z.infer<typeof settleBody>, actor
 export async function cancel(id: string, actor: Actor) {
   const doc = await loadFor(id);
   await assertProjectAccess({ id: actor.id, role: actor.role }, String(doc.project));
-  const r = await Suspense.updateOne({ _id: id, status: 'PENDING_ISSUE' }, { $set: { status: 'CANCELLED' }, $push: { history: { by: actor.id, action: 'CANCELLED' } } });
-  if (!r.modifiedCount) throw AppError.conflict('Only a pending suspense can be cancelled. Issued money must be settled');
+  // Until real cash handover is tracked, an amount can be cancelled while nothing is settled or returned against it.
+  const r = await Suspense.updateOne({ _id: id, status: { $in: ['PENDING_ISSUE', 'ISSUED'] }, settledPaise: 0, returnedPaise: 0 }, { $set: { status: 'CANCELLED' }, $push: { history: { by: actor.id, action: 'CANCELLED' } } });
+  if (!r.modifiedCount) throw AppError.conflict('This suspense is already settled or closed and cannot be cancelled');
   await touch(doc.user);
   await recordAudit({ actor, action: 'SUSPENSE_CANCEL', entity: 'Suspense', entityId: doc._id, project: String(doc.project), reason: `₹${toRupees(doc.amountPaise)} cancelled before issue` });
   return view((await Suspense.findById(id).lean()) as unknown as Row);

@@ -11,6 +11,7 @@ import { checkGstForField } from '../vendors/gstPortal.service';
 import * as f from './recceReview.field';
 import * as r from './recceReview.review';
 import { fieldDashboard, performance, performanceQuery } from './recceReview.dashboard';
+import { fieldSuspense } from '../suspense/suspense.service';
 import { marksBody } from './recceReview.marks';
 import { threadQuery } from './recceReview.thread';
 import { compareQuery } from './recceReview.versions';
@@ -42,7 +43,13 @@ recceFieldRouter.get('/gst/:gstin', asyncHandler(async (req, res) => {
   if (!GST_RE.test(gstin)) throw AppError.badRequest('Enter a valid 15-character GST number');
   ok(res, await checkGstForField(gstin));
 }));
-recceFieldRouter.get('/shops', asyncHandler(async (req, res) => { const out = await f.myShops(A(req), f.myShopsQuery.parse(req.query)); ok(res, out.items, out.meta); }));
+recceFieldRouter.get('/shops', asyncHandler(async (req, res) => {
+  const out = await f.myShops(A(req), f.myShopsQuery.parse(req.query));
+  // In-house logins also get their suspense on each shop (the project's amount); vendors get nothing extra.
+  const s = await fieldSuspense(A(req));
+  const by = new Map((s?.projects ?? []).map((p) => [p.projectId, p.amount]));
+  ok(res, s ? out.items.map((i: { projectId: string }) => ({ ...i, projectSuspense: by.get(i.projectId) ?? 0 })) : out.items, out.meta);
+}));
 recceFieldRouter.get('/shops/:siteId', asyncHandler(async (req, res) => ok(res, await f.shopDetail(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.post('/shops/:siteId/start', asyncHandler(async (req, res) => ok(res, await f.startVisit(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.put('/shops/:siteId/gst', asyncHandler(async (req, res) => ok(res, await f.saveGst(A(req), f.siteParam.parse(req.params).siteId, f.gstBody.parse(req.body)))));
@@ -63,7 +70,11 @@ recceFieldRouter.get('/shops/:siteId/versions/compare', asyncHandler(async (req,
 recceFieldRouter.get('/shops/:siteId/versions', asyncHandler(async (req, res) => ok(res, await f.myVersions(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.get('/shops/:siteId/photos/:photoId/history', asyncHandler(async (req, res) => { const p = f.photoParam.parse(req.params); ok(res, await f.myPhotoHistory(A(req), p.siteId, p.photoId)); }));
 recceFieldRouter.post('/shops/:siteId/submit', asyncHandler(async (req, res) => ok(res, await f.submit(A(req), f.siteParam.parse(req.params).siteId, f.submitBody.parse(req.body)))));
-recceFieldRouter.get('/dashboard', asyncHandler(async (req, res) => ok(res, await fieldDashboard(A(req)))));
+recceFieldRouter.get('/dashboard', asyncHandler(async (req, res) => {
+  const dash = await fieldDashboard(A(req));
+  const suspense = await fieldSuspense(A(req)); // null for vendors, so their dashboard is unchanged
+  ok(res, suspense ? { ...dash, suspense } : dash);
+}));
 // Thread: no query = last 100 oldest first (original reply); ?limit= and / or ?before= = newest-first page with meta.nextBefore.
 recceFieldRouter.get('/shops/:siteId/messages/unread', asyncHandler(async (req, res) => ok(res, await f.shopUnread(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.post('/shops/:siteId/messages/read', asyncHandler(async (req, res) => ok(res, await f.shopMarkRead(A(req), f.siteParam.parse(req.params).siteId))));

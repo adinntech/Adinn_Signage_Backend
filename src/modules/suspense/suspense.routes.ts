@@ -1,5 +1,6 @@
 import { Router } from 'express';
-import { authenticate, requirePermission } from '../../common/auth.middleware';
+import { authenticate, requireAnyPermission, requirePermission } from '../../common/auth.middleware';
+import { syncAllInhouseSuspense } from '../costing/costing.service';
 import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
 import * as svc from './suspense.service';
@@ -10,6 +11,9 @@ const I = (r: { params: Record<string, unknown> }) => svc.idParam.parse(r.params
 
 // Operations: what a chosen in-house person already holds (shown in the allocation warning).
 suspenseRouter.get('/cost/inhouse/:assigneeId/suspense-summary', authenticate, requirePermission('sites:write'), asyncHandler(async (req, res) => ok(res, await svc.summaryForAssignee(A(req)))));
+// Everyone who holds suspense, overall and project-wise; and a re-work of all projects after a rate change.
+suspenseRouter.get('/cost/inhouse-suspense', authenticate, requireAnyPermission('sites:write', 'finance:manage'), asyncHandler(async (_req, res) => ok(res, await svc.overview())));
+suspenseRouter.post('/cost/suspense-sync-all', authenticate, requireAnyPermission('sites:write', 'finance:manage'), asyncHandler(async (req, res) => ok(res, await syncAllInhouseSuspense(actorOf(req)))));
 // Finance: hand over / settle. Operations: cancel before issue.
 suspenseRouter.post('/cost/suspense/:id/issue', authenticate, requirePermission('finance:manage'), asyncHandler(async (req, res) => ok(res, await svc.issue(I(req), actorOf(req)))));
 suspenseRouter.post('/cost/suspense/:id/settle', authenticate, requirePermission('finance:manage'), asyncHandler(async (req, res) => ok(res, await svc.settle(I(req), svc.settleBody.parse(req.body), actorOf(req)))));

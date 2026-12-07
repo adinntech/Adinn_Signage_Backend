@@ -84,14 +84,12 @@ describe('in-house suspense', () => {
     expect((await summary('EXEC')).outstanding).toBe(0);
     const r = await give(A.cost, 'EXEC', { amount: 1000 }, 'key-project-a-1');
     expect(r.status).toBe(200);
-    expect(r.body.data.suspense).toMatchObject({ amount: 1000, status: 'PENDING_ISSUE' });
+    expect(r.body.data.suspense).toMatchObject({ amount: 1000, status: 'ISSUED' }); // no approval step: shows in the login at once
     expect(r.body.data.suspense.estimated).toBeGreaterThan(0); // worked out by the server
     aId = r.body.data.suspense.id;
-    let s = await summary('EXEC');
-    expect(s).toMatchObject({ outstanding: 0, pendingIssue: 1000 });
-    expect((await issue(aId)).status).toBe(200);
-    s = await summary('EXEC');
+    const s = await summary('EXEC');
     expect(s).toMatchObject({ outstanding: 1000, pendingIssue: 0, projectCount: 1, shopCount: 5 });
+    expect((await issue(aId)).status).toBe(409); // nothing left to issue
   });
 
   it('same idempotency key twice makes one record', async () => {
@@ -115,7 +113,6 @@ describe('in-house suspense', () => {
     expect(stale.body.error.code).toBe('STALE_BALANCE');
     const ok = await give(B.cost, 'EXEC', { amount: 500, acknowledgedOutstanding: true, expectedBalanceRevision: before.balanceRevision });
     expect(ok.status).toBe(200);
-    expect((await issue(ok.body.data.suspense.id)).status).toBe(200);
     const s = await summary('EXEC');
     expect(s).toMatchObject({ outstanding: 1500, projectCount: 2, shopCount: 8 });
   });
@@ -129,7 +126,6 @@ describe('in-house suspense', () => {
     const rev = (await summary('EXEC')).balanceRevision;
     const ok = await give(C.cost, 'EXEC', { amount: 519, acknowledgedOutstanding: true, expectedBalanceRevision: rev });
     expect(ok.status).toBe(200);
-    await issue(ok.body.data.suspense.id);
     expect((await summary('EXEC')).outstanding).toBe(2019);
   });
 
@@ -140,16 +136,51 @@ describe('in-house suspense', () => {
     const s = await summary('EXEC');
     const pa = s.projects.find((p: { projectId: string }) => p.projectId === A.projectId);
     expect(pa.allocations).toHaveLength(2);
-    expect(pa.pendingIssue).toBe(100);
-    expect(pa.outstanding).toBe(1000);
+    expect(pa.outstanding).toBe(1100);
   });
 
-  it('cancelling a pending allocation leaves issued money alone; issued money cannot be cancelled', async () => {
+  it('cancelling the extra ₹100 allocation leaves the other money alone', async () => {
     const s = await summary('EXEC');
     const pa = s.projects.find((p: { projectId: string }) => p.projectId === A.projectId);
-    const pending = pa.allocations.find((a: { status: string }) => a.status === 'PENDING_ISSUE');
-    expect((await api().post(`/api/v1/cost/suspense/${pending.id}/cancel`).set(as('OPS'))).status).toBe(200);
-    expect((await api().post(`/api/v1/cost/suspense/${aId}/cancel`).set(as('OPS'))).status).toBe(409);
+    const extra = pa.allocations.find((a: { allocated: number }) => a.allocated === 100);
+    expect((await api().post(`/api/v1/cost/suspense/${extra.id}/cancel`).set(as('OPS'))).status).toBe(200);
+    expect((await api().post(`/api/v1/cost/suspense/${extra.id}/cancel`).set(as('OPS'))).status).toBe(409); // already closed
+    expect((await summary('EXEC')).outstanding).toBe(2019);
+  });
+
+  it('with no typed amount the estimated cost shows in the chosen login, and moves when the shops are given to another in-house person', async () => {
+    const E = await makeProject(4, 'IN_HOUSE');
+    expect((await give(E.cost, 'EXEC2')).status).toBe(200);
+    const s = await summary('EXEC2');
+    expect(s).toMatchObject({ projectCount: 1, shopCount: 4 });
+    const estimated = s.outstanding;
+    expect(estimated).toBeGreaterThan(0);
+    // reassign to the other in-house login: the amount follows the shops, the first person no longer shows it
+    const before = (await summary('EXEC')).outstanding;
+    expect((await give(E.cost, 'EXEC')).status).toBe(200);
+    expect(await summary('EXEC2')).toMatchObject({ outstanding: 0, projectCount: 0 });
+    expect((await summary('EXEC')).outstanding).toBe(before + estimated);
+    // giving the same login again does not double it
+    expect((await give(E.cost, 'EXEC')).status).toBe(200);
+    expect((await summary('EXEC')).outstanding).toBe(before + estimated);
+    // some of the shops to another in-house login (allocation screen): each person shows their share, the total stays the same
+    const { Site } = await import('../src/modules/sites/site.model');
+    const two = (await Site.find({ project: E.projectId }).sort({ seq: 1 }).limit(2).select('_id').lean()).map((x) => String(x._id));
+    const part = await api().post(`/api/v1/projects/${E.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: two, channel: 'IN_HOUSE', assigneeId: uid.EXEC2 });
+    expect(part.status).toBe(200);
+    const a = await summary('EXEC2');
+    const b = await summary('EXEC');
+    expect(a).toMatchObject({ projectCount: 1, shopCount: 2 });
+    expect(a.outstanding + (b.outstanding - before)).toBeGreaterThanOrEqual(estimated - 1);
+    expect(a.outstanding + (b.outstanding - before)).toBeLessThanOrEqual(estimated + 1);
+    expect((await api().post(`/api/v1/projects/${E.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: two, channel: 'VENDOR', vendorId: vendor.A, assigneeId: uid.EXEC2 })).status).toBe(422); // login is for in-house only
+    // the rest to a vendor: the in-house person keeps only what they still hold
+    const rest = (await Site.find({ project: E.projectId, assignedTo: uid.EXEC }).select('_id').lean()).map((x) => String(x._id));
+    expect((await api().post(`/api/v1/projects/${E.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: rest, channel: 'VENDOR', vendorId: vendor.A })).status).toBe(200);
+    expect((await summary('EXEC')).outstanding).toBe(before);
+    // clean up so the later checks keep their numbers
+    await api().post(`/api/v1/projects/${E.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: two, channel: 'NONE' });
+    expect((await summary('EXEC2')).outstanding).toBe(0);
     expect((await summary('EXEC')).outstanding).toBe(2019);
   });
 
@@ -199,7 +230,99 @@ describe('in-house suspense', () => {
     expect((await api().get(`/api/v1/recce/inhouse/projects/${B.projectId}/suspense`).set(as('EXEC2'))).body.data).toMatchObject({ shops: 0, allocated: 0 });
   });
 
+  it('an older estimated-cost record (made before the auto mark existed) still follows the shops', async () => {
+    const F = await makeProject(3, 'IN_HOUSE');
+    expect((await give(F.cost, 'EXEC2')).status).toBe(200);
+    const { Suspense: S } = await import('../src/modules/suspense/suspense.model');
+    await S.updateMany({ project: F.projectId }, { $unset: { auto: 1 } }); // like a record created by the first version
+    const { Site } = await import('../src/modules/sites/site.model');
+    const one = String((await Site.findOne({ project: F.projectId }).sort({ seq: 1 }).select('_id').lean())!._id);
+    expect((await api().post(`/api/v1/projects/${F.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: [one], channel: 'IN_HOUSE', assigneeId: uid.EXEC })).status).toBe(200);
+    const mine = (await summary('EXEC2')).projects.find((p: { projectId: string }) => p.projectId === F.projectId);
+    expect(mine.shops).toBe(2);
+    const other = (await summary('EXEC')).projects.find((p: { projectId: string }) => p.projectId === F.projectId);
+    expect(other.shops).toBe(1);
+    await api().post(`/api/v1/projects/${F.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: [one], channel: 'NONE' });
+    const all = await Site.find({ project: F.projectId }).select('_id').lean();
+    await api().post(`/api/v1/projects/${F.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: all.map((x) => String(x._id)), channel: 'NONE' });
+    expect((await summary('EXEC2')).outstanding).toBe(0);
+  });
+
+  it('shops taken out of a vendor area and given to an in-house login are costed at the in-house estimate', async () => {
+    const W = await makeProject(4, 'VENDOR');
+    const { Site } = await import('../src/modules/sites/site.model');
+    const two = (await Site.find({ project: W.projectId }).sort({ seq: 1 }).limit(2).select('_id').lean()).map((x) => String(x._id));
+    expect((await api().post(`/api/v1/projects/${W.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: two, channel: 'IN_HOUSE', assigneeId: uid.EXEC2 })).status).toBe(200);
+    const mine = (await summary('EXEC2')).projects.find((p: { projectId: string }) => p.projectId === W.projectId);
+    expect(mine.shops).toBe(2);
+    expect(mine.amount).toBeGreaterThan(0);
+    await api().post(`/api/v1/projects/${W.projectId}/allocation/assign`).set(as('OPS')).send({ siteIds: two, channel: 'NONE' });
+    expect((await summary('EXEC2')).projectCount).toBe(0);
+  });
+
+  it('Operations can list the in-house logins for the allocation dropdown (without projects:write)', async () => {
+    const r = await api().get(`/api/v1/projects/${A.projectId}/allocation/inhouse-logins`).set(as('OPS'));
+    expect(r.status).toBe(200);
+    expect(r.body.data.map((u: { id: string }) => u.id).sort()).toEqual([uid.EXEC, uid.EXEC2].sort());
+    expect((await api().get(`/api/v1/projects/${A.projectId}/allocation/inhouse-logins`).set(as('EXEC'))).status).toBe(403);
+  });
+
+  it('paisa amounts add up exactly across projects, and the existing mobile calls carry them (dashboard + shop list)', async () => {
+    const G = await makeProject(3, 'IN_HOUSE');
+    const H = await makeProject(2, 'IN_HOUSE');
+    const one = await give(G.cost, 'EXEC2', { amount: 100.1 });
+    expect(one.status).toBe(200);
+    expect(one.body.data.suspense.amount).toBe(100.1);
+    const rev = (await summary('EXEC2')).balanceRevision;
+    expect((await give(H.cost, 'EXEC2', { amount: 200.2, acknowledgedOutstanding: true, expectedBalanceRevision: rev })).status).toBe(200);
+    const s = await summary('EXEC2');
+    expect(s.outstanding).toBe(300.3); // exact, not 300.30000000000001
+    expect(s.projects.map((p: { amount: number }) => p.amount).sort()).toEqual([100.1, 200.2]);
+    // the mobile dashboard call already used by the app
+    const dash = await api().get('/api/v1/recce/dashboard').set(as('EXEC2'));
+    expect(dash.status).toBe(200);
+    expect(dash.body.data.suspense).toMatchObject({ outstanding: 300.3, projectCount: 2 });
+    // the mobile shop list: each shop carries its project's amount
+    const shops = await api().get('/api/v1/recce/shops?page=1&limit=20').set(as('EXEC2'));
+    expect(shops.status).toBe(200);
+    const mine = shops.body.data.filter((x: { projectId: string }) => x.projectId === G.projectId);
+    if (mine.length) expect(mine[0].projectSuspense).toBe(100.1);
+    expect(shops.body.data.every((x: { projectSuspense?: number }) => typeof x.projectSuspense === 'number')).toBe(true);
+    // a person with no suspense still sees zeros; settle with paisa
+    const id = s.projects[0].allocations[0].id;
+    expect((await api().post(`/api/v1/cost/suspense/${id}/settle`).set(as('FIN')).send({ verifiedExpense: 0.1, returned: 0 })).status).toBe(200);
+  });
+
   it('finishing the recce does not settle money', async () => {
     expect((await summary('EXEC')).outstanding).toBe(1019);
+  });
+
+  it('the travel rate follows Recce cost > km rate once Admin saved one there (before that, Admin cost rates)', async () => {
+    const T = await makeProject(3, 'IN_HOUSE');
+    const fuelOf = async () => { const r = await api().get(T.cost).set(as('OPS')); const l = r.body.data.plan.legs[0]; return { rate: r.body.data.rates.fuelRatePerKm, fuel: l.calc.inHouse.fuel, km: l.calc.inHouse.routeKm }; };
+    const before = await fuelOf();
+    expect(before.fuel).toBeCloseTo(before.km * before.rate, 2);
+    expect((await give(T.cost, 'EXEC2')).status).toBe(200);
+    const amountOf = async () => (await summary('EXEC2')).projects.find((p: { projectId: string }) => p.projectId === T.projectId).amount as number;
+    const a1 = await amountOf();
+    const { RecceRateConfig } = await import('../src/modules/recce-cost/recceCost.model');
+    const meal = { from: '08:00', to: '10:00', amount: 50 };
+    await RecceRateConfig.create({ effectiveFrom: new Date('2020-01-01'), kmRate: 7.5, breakfast: meal, lunch: meal, dinner: meal, dailyFoodMax: 300, mealMinOverlapMinutes: 30, stayDistanceKm: 100, stayDurationHours: 12, stayPerNight: 800, stayMaxAmount: 1500, receiptRequiredAbove: 100, adminApprovalAbove: 5000, maxTripKm: 500 });
+    const after = await fuelOf();
+    expect(after.rate).toBe(7.5);
+    expect(after.fuel).toBeCloseTo(after.km * 7.5, 2); // the label rate and the amount agree, with exact km
+    // the suspense follows the new cost once everything is re-worked, and the overview shows overall + project-wise
+    const all = await api().post('/api/v1/cost/suspense-sync-all').set(as('OPS'));
+    expect(all.status).toBe(200);
+    const a2 = await amountOf();
+    expect(a2).toBeGreaterThan(a1);
+    const ov = await api().get('/api/v1/cost/inhouse-suspense').set(as('OPS'));
+    expect(ov.status).toBe(200);
+    const me = ov.body.data.people.find((p: { userId: string }) => p.userId === uid.EXEC2);
+    expect(me.projects.find((p: { projectId: string }) => p.projectId === T.projectId).amount).toBe(a2);
+    expect(me.overall).toBeCloseTo(me.projects.reduce((n: number, p: { amount: number }) => n + p.amount, 0), 2);
+    expect(ov.body.data.total).toBeCloseTo(ov.body.data.people.reduce((n: number, p: { overall: number }) => n + p.overall, 0), 2);
+    expect((await api().get('/api/v1/cost/inhouse-suspense').set(as('EXEC'))).status).toBe(403);
+    await RecceRateConfig.deleteMany({});
   });
 });

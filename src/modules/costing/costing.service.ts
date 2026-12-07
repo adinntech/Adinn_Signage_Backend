@@ -26,7 +26,8 @@ import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
 import { calculateLeg, DEFAULT_RATES, estimateTrip, PLANNING, totalsOf, type Channel, type CostRates, type LegInput } from './costing.calc';
 import { BaseLocation } from './baseLocation.model';
 import { CHANNELS, CostPlan, CostPolicy } from './costing.model';
-import { createAllocation, discardAllocation, idempotencyKey, prepareAllocation, suspenseInput } from '../suspense/suspense.service';
+import { ratesAt } from '../recce-cost/recceCost.service';
+import { syncLegSuspense, createAllocation, discardAllocation, idempotencyKey, prepareAllocation, suspenseInput } from '../suspense/suspense.service';
 
 const money = z.coerce.number().min(0).max(100_000_000);
 const dateTime = z.string().trim().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}$/, 'Pick the date and time').optional().or(z.literal('').transform(() => undefined));
@@ -75,9 +76,18 @@ export const policyBody = z.object(Object.fromEntries(Object.keys(DEFAULT_RATES)
 const RATE_KEYS = Object.keys(DEFAULT_RATES) as (keyof CostRates)[];
 const ratesOf = (d: Record<string, unknown> | null | undefined): CostRates => Object.fromEntries(RATE_KEYS.map((k) => [k, Number(d?.[k] ?? DEFAULT_RATES[k])])) as unknown as CostRates;
 
+/**
+ * Travel (fuel) rate per km comes from Recce cost > rates (the km rate Admin set there) once a version was saved; before that, the
+ * Admin cost rates value is used. Applied to every plan, old or new, so the label and the amount always follow the live rate.
+ */
+async function withLiveTravel(r: CostRates): Promise<CostRates> {
+  const live = await ratesAt();
+  return live.version ? { ...r, fuelRatePerKm: live.rates.kmRate } : r;
+}
+
 export async function getPolicy() {
   const d = await CostPolicy.findOneAndUpdate({ key: 'default' }, { $setOnInsert: { key: 'default' } }, { upsert: true, returnDocument: 'after', setDefaultsOnInsert: true }).lean();
-  return ratesOf(d);
+  return withLiveTravel(ratesOf(d));
 }
 export async function updatePolicy(body: z.infer<typeof policyBody>, actor: Actor) {
   await getPolicy();
@@ -147,7 +157,7 @@ export async function getPlan(projectId: string) {
     districtSummary(projectId),
   ]);
   const plan = saved ?? { _id: null, project: projectId, legs: [] as LegDoc[], status: 'DRAFT' as const, clientDecision: 'PENDING' as const };
-  const rates = saved?.rates ? ratesOf(saved.rates as Record<string, unknown>) : policy;
+  const rates = saved?.rates ? await withLiveTravel(ratesOf(saved.rates as Record<string, unknown>)) : policy;
   const origin = originOf(project);
   const legs = (plan.legs as unknown as LegDoc[]).map((l) => ({ ...l, vendor: l.vendor ? String(l.vendor) : null, calc: calculateLeg(legInput(l), rates) }));
   const totals = totalsOf(legs);
@@ -186,7 +196,7 @@ async function loadEditable(projectId: string, actor: Actor, create = true) {
     if (!create) throw AppError.conflict('Create the plan from the shops first');
     plan = new CostPlan({ project: projectId, rates: await getPolicy(), createdBy: actor.id, updatedBy: actor.id });
   }
-  if (plan.clientDecision === 'ACCEPTED') throw AppError.conflict('The client already accepted this cost, so it can no longer be edited');
+  if (env.PLAN_LOCK_AFTER_CLIENT_ACCEPT === 'true' && plan.clientDecision === 'ACCEPTED') throw AppError.conflict('The client already accepted this cost, so it can no longer be edited');
   return plan;
 }
 
@@ -418,6 +428,38 @@ export async function legLogins(projectId: string) {
   return out;
 }
 
+/**
+ * Shows each in-house recce person the estimated cost of the shops they hold (no approval step), area by area.
+ * Called after shops are given to logins or moved on the allocation screen. Never fails the caller.
+ */
+export async function syncInhouseSuspense(projectId: string, actor: Actor) {
+  try {
+    const plan = await CostPlan.findOne({ project: projectId });
+    if (!plan || plan.status !== 'ASSIGNED') return;
+    const rates = plan.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
+    // Every area is checked, whatever the plan says for it: shops moved to an in-house login on the allocation screen
+    // (e.g. out of a vendor's area) are costed at the area's in-house estimate, shared by the shops that moved.
+    for (const leg of plan.legs) {
+      const holders = await Site.aggregate<{ _id: Types.ObjectId; n: number }>([
+        { $match: { ...legShopFilter(projectId, leg), project: new Types.ObjectId(projectId), channel: 'IN_HOUSE', assignedTo: { $ne: null } } },
+        { $group: { _id: '$assignedTo', n: { $sum: 1 } } },
+      ]);
+      await syncLegSuspense({
+        projectId, legKey: leg.key, legName: leg.name, legShops: leg.shops, actor,
+        estimatedRupees: calculateLeg(legInput(leg as unknown as LegDoc), rates).inHouse.total,
+        holders: holders.map((h) => ({ userId: String(h._id), shops: h.n })),
+      });
+    }
+  } catch (e) { console.error('suspense sync failed', e); }
+}
+
+/** After a rate change: re-works the suspense of every project whose plan is assigned, so each person shows the new cost. */
+export async function syncAllInhouseSuspense(actor: Actor) {
+  const plans = await CostPlan.find({ status: 'ASSIGNED' }).select('project').lean();
+  for (const p of plans) await syncInhouseSuspense(String(p.project), actor);
+  return { projects: plans.length };
+}
+
 /** Gives each area's shops to the chosen recce mobile login: status IN_PROGRESS, with the date and time and who assigned. */
 export async function assignLogins(projectId: string, body: z.infer<typeof loginsBody>, actor: Actor) {
   const project = await requireProject(projectId);
@@ -434,7 +476,7 @@ export async function assignLogins(projectId: string, body: z.infer<typeof login
     const view = legs.find((l) => l.key === s.legKey);
     const leg = plan?.legs.find((l) => l.key === s.legKey);
     if (!pick || !view || !leg) throw AppError.badRequest('Suspense must name an area that is being assigned');
-    const rates = plan?.rates ? ratesOf(plan.rates as unknown as Record<string, unknown>) : await getPolicy();
+    const rates = plan?.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
     const estimated = calculateLeg(legInput(leg as unknown as LegDoc), rates).inHouse.total; // worked out here, never taken from the client
     const check = await prepareAllocation({ projectId, userId: pick.userId, legChannel: leg.channel, legKey: s.legKey, input: s, key: body.idempotencyKey });
     suspenseIsNew = !check.existing;
@@ -461,6 +503,8 @@ export async function assignLogins(projectId: string, body: z.infer<typeof login
     if (suspense && suspenseIsNew) await discardAllocation(suspense._id);
     throw e;
   }
+  // In-house areas show their estimated cost in the chosen login (no approval step). A failure here must not undo the assignment.
+  await syncInhouseSuspense(projectId, actor);
   await recordAudit({ actor, action: 'COST_ASSIGN_LOGIN', entity: 'CostPlan', entityId: plan!._id, project: projectId, reason: `${given} shop(s) given to recce logins` });
   return {
     given, legs: await legLogins(projectId),
@@ -564,7 +608,7 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
   // The smart plan works on verified shops; the others wait and are reported.
   const sites = await Site.find({ project: projectId, deletedAt: null, ...verifiedFilter(project.requirementType) }).select('district location address1 address2 address3 pincode lat lng').lean();
   const saved = await CostPlan.findOne({ project: projectId }).select('rates').lean();
-  const rates = saved?.rates ? ratesOf(saved.rates as Record<string, unknown>) : await getPolicy();
+  const rates = saved?.rates ? await withLiveTravel(ratesOf(saved.rates as Record<string, unknown>)) : await getPolicy();
   // The project's own start point, else the company's default base, so the plan is priced with travel straight away.
   const own = originOf(project);
   // No start point chosen: the in-house team starts only from a saved Adinn place (Head Office, Factory), the one nearer to the shops.
