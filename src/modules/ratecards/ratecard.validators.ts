@@ -15,7 +15,14 @@ export const rateItemBody = z.object({
   rate: money('rate amount').refine((n) => n > 0, 'Rate amount must be greater than 0'),
 });
 export const rateItemPatch = rateItemBody.partial();
-export const rateItemListQuery = listQuery.extend({ limit: z.coerce.number().int().min(1).max(500).default(25), unit: z.enum(RATE_UNITS).optional() });
+export const rateItemListQuery = listQuery.extend({
+  limit: z.coerce.number().int().min(1).max(500).default(25),
+  unit: z.enum(RATE_UNITS).optional(),
+  /** media = media rate rows only, notset = media rows without a rate. */
+  kind: z.enum(['media', 'notset']).optional(),
+  /** Quotation pickers: only items that have a rate. */
+  priced: z.enum(['true', 'false']).optional().transform((v) => v === 'true'),
+});
 
 const line = z
   .object({

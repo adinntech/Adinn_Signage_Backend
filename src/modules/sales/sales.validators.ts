@@ -21,7 +21,8 @@ export const recceCodesBody = z.object({
     .toUpperCase()
     .regex(/^EST-\d{6}$/, 'Estimation code must be EST- and 6 digits, e.g. EST-323343'),
   /** The Zoho Books estimate the codes were chosen from (reference_number = project code, estimate_number = estimation code). */
-  zohoEstimateId: z.string({ message: 'Choose the project code from Zoho' }).trim().regex(/^\d{10,25}$/, 'Choose the project code from Zoho'),
+  /** Required while Zoho is switched on (checked in saveCodes); absent when the codes are typed by hand (Zoho off). */
+  zohoEstimateId: z.string().trim().regex(/^\d{10,25}$/, 'Choose the project code from Zoho').optional().or(z.literal('').transform(() => undefined)),
   /** New client: the Client ID created in Zoho. Existing clients take theirs from Zoho. */
   clientId: z
     .string()

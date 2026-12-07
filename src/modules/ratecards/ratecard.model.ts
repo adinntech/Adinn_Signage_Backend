@@ -10,7 +10,14 @@ const rateItemSchema = new Schema(
     particulars: { type: String, required: true, trim: true },
     specifications: { type: String, trim: true },
     unit: { type: String, enum: RATE_UNITS, required: true },
-    rate: { type: Number, required: true, min: 0 },
+    /** Manual items always carry a rate; a media rate row stays empty ("Not set") until someone types its rate. */
+    rate: { type: Number, min: 0, default: null, required: function (this: { mediaCode?: string | null }) { return !this.mediaCode; } },
+    /**
+     * Media rate row (2026-12-04): made by "Sync from Media Catalog", one per media type and side (GSB single side, GSB double side).
+     * Recce Tracking's Excel prices each approved board by its media code + side. Empty on items typed by hand.
+     */
+    mediaCode: { type: String, maxlength: 30, default: null },
+    side: { type: String, enum: ['SINGLE', 'DOUBLE'], default: null },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
     updatedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     /** Soft delete: quotations keep their own snapshot, so removing a master item never breaks them. */
@@ -20,6 +27,7 @@ const rateItemSchema = new Schema(
   { timestamps: true },
 );
 rateItemSchema.index({ deletedAt: 1, particulars: 1 });
+rateItemSchema.index({ mediaCode: 1, side: 1 });
 export const RateItem = model('RateItem', rateItemSchema);
 
 /** First-run master rates, taken from the ADINN signage rate card reference. Seeded once; editable afterwards. */

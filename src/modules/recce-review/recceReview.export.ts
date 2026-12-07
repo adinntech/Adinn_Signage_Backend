@@ -460,4 +460,3 @@ async function fillTemplate(src: Buffer, specs: SlideSpec[]) {
   zip.file('ppt/_rels/presentation.xml.rels', presRels);
   return zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
 }
-
