@@ -12,7 +12,7 @@ import { Site } from '../sites/site.model';
 import { checkGstForField } from '../vendors/gstPortal.service';
 import { User } from '../users/user.model';
 import {
-  assertProjectOpen, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
+  angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { storedItemsOf, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
@@ -258,7 +258,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
     const items = sub ? flatItems(sub.mediaItems as never) : seedItems(s);
     const m = missingFor(cfg, items, ph.map((p) => ({ _id: p._id, category: p.category, mediaKey: p.mediaKey, state: p.state })), project?.requirementType);
     const draftCount = ph.filter((p) => p.state === 'DRAFT').length;
-    const status = displayStatus(sub, draftCount, m.missing.length === 0);
+    const status = displayStatus(sub, draftCount, m.missing.length === 0 && boardEvidenceProblems(boardEvidence(items, ph as never)).length === 0);
     return {
       siteId: String(s._id), projectId: String(s.project), projectCode: project?.code ?? '', projectName: project?.name ?? '', client: clientNames.get(String(s.project)) ?? null,
       siteCode: s.siteCode, shopName: shopDisplayName(s), dealerName: s.dealerName ?? null, district: s.district ?? null, location: s.location ?? null,
@@ -286,14 +286,16 @@ export async function shopDetail(actor: Actor, siteId: string) {
   const [names, roles] = await Promise.all([nameMap(photos.map((p) => p.uploadedBy)), roleMap(photos.map((p) => p.uploadedBy))]);
   const m = missingFor(cfg, items, photos.map((p) => ({ _id: p._id, category: p.category, mediaKey: p.mediaKey, state: p.state })), project.requirementType);
   const draftCount = photos.filter((p) => p.state === 'DRAFT').length;
+  const boardRows = boardEvidence(items, photos as never);
   const versions = [...(sub?.versions ?? [])].sort((a, b) => b.version - a.version);
   const reviews = [...(sub?.reviews ?? [])].sort((a, b) => b.versionNo - a.versionNo || a.stage.localeCompare(b.stage));
   const reviewers = await nameMap(reviews.map((r) => r.reviewer));
   const reworks = [...(sub?.reworks ?? [])].sort((a, b) => timeOf(b.createdAt) - timeOf(a.createdAt));
   const requestedBy = await nameMap(reworks.map((r) => r.requestedBy));
   const reviewOf = photoReviews(photos, reworks as never, sub?.status, requestedBy);
-  const status = displayStatus(sub, draftCount, m.missing.length === 0);
-  const presented = await Promise.all(photos.map(async (p) => ({ ...(await presentPhoto(p as never, names, { withHistory: false, roles })), review: reviewOf.get(String(p._id))! })));
+  const status = displayStatus(sub, draftCount, m.missing.length === 0 && boardEvidenceProblems(boardRows).length === 0);
+  const numbers = angleNumbers((sub?.photos ?? []) as never);
+  const presented = await Promise.all(photos.map(async (p) => ({ ...(await presentPhoto(p as never, names, { withHistory: false, roles, angleNo: numbers.get(String(p._id)) })), review: reviewOf.get(String(p._id))! })));
   return {
     siteId: String(site._id), siteCode: site.siteCode, shopName: shopDisplayName(site), dealerName: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null,
     address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null, gstNumber: sub?.gstNumber ?? '', gstCheck: sub?.gstCheck?.gstin && sub.gstCheck.gstin === sub.gstNumber ? sub.gstCheck : null,
@@ -305,7 +307,7 @@ export async function shopDetail(actor: Actor, siteId: string) {
     photos: presented,
     // The same photos, grouped under the board they belong to (size, quantity, installation, questions, photos, 2D, 3D together).
     ...nestBoards(items, presented),
-    progress: { percent: shownPercent(status, m.percent), required: m.required, done: m.done, missing: m.missing.map((x) => ({ ...x, label: x.category === 'DIMENSIONS' ? 'Width, height and quantity' : CATEGORY_LABEL[x.category as keyof typeof CATEGORY_LABEL] })) },
+    progress: { percent: shownPercent(status, m.percent), required: m.required, done: m.done, missing: m.missing.map((x) => ({ ...x, label: x.category === 'DIMENSIONS' ? 'Width, height and quantity' : CATEGORY_LABEL[x.category as keyof typeof CATEGORY_LABEL] })), boards: boardRows, boardMissing: boardEvidenceProblems(boardRows) },
     versions: versions.map((v) => ({ version: v.version, submittedAt: v.submittedAt, photoCount: v.photos.length })),
     reviews: reviews.map((r) => ({ versionNo: r.versionNo, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], decision: r.decision, comment: r.comment, reviewer: r.reviewer ? (reviewers.get(String(r.reviewer)) ?? null) : null, decidedAt: r.decidedAt ?? null })),
     reworks: reworks.map((r) => ({ id: String(r._id), versionNo: r.versionNo, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], kind: r.kind, status: r.status, instructions: r.instructions, requestedBy: requestedBy.get(String(r.requestedBy)) ?? null, requestedAt: r.createdAt, items: r.items.map((i) => ({ id: String(i._id), type: i.type, category: i.category ?? null, categoryLabel: i.category ? CATEGORY_LABEL[i.category as keyof typeof CATEGORY_LABEL] : null, mediaKey: i.mediaKey ?? '', photo: i.photo ? String(i.photo) : null, note: i.note ?? '', rejected: !!i.rejected, section: (i as { section?: string | null }).section ?? null, label: (i as { label?: string | null }).label ?? '', resolved: i.resolved })) })),
@@ -452,6 +454,20 @@ const metres = (a: { lat: number; lng: number }, b: { lat: number; lng: number }
 };
 
 /** Device data is never trusted: it is checked here and suspicious values are flagged for the reviewer (the photo is still kept). */
+/**
+ * Hands out `count` new angle numbers for one (board, angle) scope. The counter only grows (a deleted photo's number is never reused) and is
+ * raised to what the shop already holds (older photos have no stored number) before it is advanced, both as atomic updates, so two
+ * requests at once can never receive the same number. A request that later fails leaves a gap, never a duplicate.
+ */
+async function reserveAngleNos(subId: Types.ObjectId, photos: Parameters<typeof angleNumbers>[0], scope: string, count: number): Promise<number[]> {
+  const nums = angleNumbers(photos);
+  const held = Math.max(0, ...photos.filter((p) => angleScope(p) === scope).map((p) => nums.get(String(p._id)) ?? 0));
+  await RecceSubmission.updateOne({ _id: subId }, { $max: { [`angleSeq.${scope}`]: held } });
+  const after = await RecceSubmission.findOneAndUpdate({ _id: subId }, { $inc: { [`angleSeq.${scope}`]: count } }, { new: true, projection: { angleSeq: 1 } }).lean();
+  const end = Number((after?.angleSeq as Record<string, number> | undefined)?.[scope] ?? count);
+  return Array.from({ length: count }, (_, i) => end - count + 1 + i);
+}
+
 function flagsFor(m: z.infer<typeof photoMeta>, site: { lat?: number | null; lng?: number | null }, cfg: Config, now: Date) {
   const flags: { code: string; message: string }[] = [];
   if (m.capturedAt) {
@@ -484,13 +500,17 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
   validateFiles('RECCE_SHOP_PHOTO', files);
   // The photos are part of the shop's one document, so everything below is read from `sub` and written with one atomic update.
   const live = sub.photos.filter((p) => isLivePhoto(p) && !isRenderCategory(p.category)); // the 2D / 3D pictures are not site photos
-  const keys = new Set(flatItems((await RecceSubmission.findById(sub._id).select('mediaItems.mediaKey mediaItems.key').lean())?.mediaItems).map((i) => i.key));
+  const lines = flatItems((await RecceSubmission.findById(sub._id).select('mediaItems').lean())?.mediaItems);
+  const keys = new Set(lines.map((i) => i.key));
+  /** The board (unit) keys of each line that carries units: a photo may only be tagged with a board of ITS OWN line. */
+  const unitsOf = new Map(lines.filter((i) => i.units?.length).map((i) => [i.key, new Set(i.units!.map((u) => u.key))]));
   const known = new Set(sub.photos.map((p) => p.clientId).filter((c): c is string => !!c));
   const fresh = files.map((f, i) => ({ f, m: metas[i]! })).filter((x) => !(x.m.clientId && known.has(x.m.clientId)));
   if (fresh.some((x) => isRenderCategory(x.m.category))) throw AppError.badRequest('Send the 2D drawing and 3D preview through the board render endpoint');
   if (live.length + fresh.length > cfg.maxPhotos) throw AppError.badRequest(`A shop can hold ${cfg.maxPhotos} photos`);
   for (const x of fresh) {
     if (x.m.mediaKey && !keys.has(x.m.mediaKey)) throw AppError.badRequest('Unknown media type for a photo');
+    if (x.m.unitKey && (!x.m.mediaKey || (unitsOf.has(x.m.mediaKey) && !unitsOf.get(x.m.mediaKey)!.has(x.m.unitKey)))) throw AppError.badRequest('Unknown board for a photo');
     // The same picture may be stored for several angles (and boards) of one shop: one good view often serves more than one angle.
     // Only a RETRY of the same upload (same clientId) is stored once; that is handled above, not by comparing content.
     if (x.m.replaces && !sub.photos.some((p) => String(p._id) === String(x.m.replaces) && p.state === 'SUBMITTED')) throw AppError.badRequest('The photo to replace was not found');
@@ -500,6 +520,20 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
   const clientName = (await clientNameFor(project)) ?? 'Client';
   const now = new Date();
   const base = sub.photos.length;
+  // The number of each new photo ("Front view #2"): a replacement keeps the number of the photo it replaces (same slot), a new photo gets the next one.
+  const allNums = angleNumbers(sub.photos as never);
+  const given = new Map<number, number>();
+  const wanted = new Map<string, number[]>();
+  fresh.forEach((x, i) => {
+    const old = x.m.replaces ? sub.photos.find((p) => String(p._id) === String(x.m.replaces)) : undefined;
+    if (old && old.category === x.m.category && (old.mediaKey ?? '') === (x.m.mediaKey ?? '')) { given.set(i, allNums.get(String(old._id)) ?? 1); return; }
+    const s = angleScope({ mediaKey: x.m.mediaKey, category: x.m.category });
+    wanted.set(s, [...(wanted.get(s) ?? []), i]);
+  });
+  for (const [scope, idx] of wanted) {
+    const nos = await reserveAngleNos(sub._id, sub.photos as never, scope, idx.length);
+    idx.forEach((i, k) => given.set(i, nos[k]!));
+  }
   const stored: StoredFile[] = [];
   const entries: Record<string, unknown>[] = [];
   try {
@@ -507,7 +541,7 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
       const file = await storeEmbeddedFile({ category: 'RECCE_SHOP_PHOTO', clientName, folderKey: `${project.code}_${site.siteCode}`, file: x.f, actor, owner: { entity: 'RecceSubmission', id: sub._id } });
       stored.push(file);
       entries.push({
-        _id: new Types.ObjectId(), mediaKey: x.m.mediaKey, ...(x.m.unitKey ? { unitKey: x.m.unitKey } : {}), category: x.m.category, caption: x.m.caption, order: base + i, state: 'DRAFT', original: file,
+        _id: new Types.ObjectId(), mediaKey: x.m.mediaKey, ...(x.m.unitKey ? { unitKey: x.m.unitKey } : {}), category: x.m.category, caption: x.m.caption, angleNo: given.get(i), order: base + i, state: 'DRAFT', original: file,
         capturedAt: x.m.capturedAt, lat: x.m.lat, lng: x.m.lng, gpsAccuracy: x.m.gpsAccuracy, source: x.m.source, device: x.m.device, width: x.m.width, height: x.m.height, flags: flagsFor(x.m, site, cfg, now),
         uploadedBy: actor.id, clientId: x.m.clientId, replaces: x.m.replaces, createdAt: now,
       });
@@ -590,8 +624,15 @@ export async function patchPhoto(actor: Actor, siteId: string, photoId: string, 
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
   assertEditable(sub.status);
   if (photo.state !== 'DRAFT') throw AppError.conflict('A submitted photo cannot be edited. Replace it with a new photo.');
-  if (input.mediaKey && !flatItems((await RecceSubmission.findById(sub._id).select('mediaItems.mediaKey mediaItems.key').lean())?.mediaItems).some((i) => i.key === input.mediaKey)) throw AppError.badRequest('Unknown media type');
+  const lines = flatItems((await RecceSubmission.findById(sub._id).select('mediaItems').lean())?.mediaItems);
+  if (input.mediaKey && !lines.some((i) => i.key === input.mediaKey)) throw AppError.badRequest('Unknown media type');
+  // A board (unit) key must belong to the line the photo ends up on.
+  const line = lines.find((i) => i.key === (input.mediaKey ?? photo.mediaKey));
+  if (input.unitKey && line?.units?.length && !line.units.some((u) => u.key === input.unitKey)) throw AppError.badRequest('Unknown board for this photo');
   const set = Object.fromEntries(Object.entries(input).filter(([, v]) => v !== undefined).map(([k, v]) => [`photos.$.${k}`, v]));
+  // A photo moved to another angle or board takes the next free number there (its old number is not reused); a client-sent number is never read.
+  const toScope = angleScope({ mediaKey: input.mediaKey ?? photo.mediaKey, category: input.category ?? photo.category });
+  if (toScope !== angleScope(photo)) set['photos.$.angleNo'] = (await reserveAngleNos(sub._id, sub.photos as never, toScope, 1))[0]!;
   if (Object.keys(set).length) {
     const r = await RecceSubmission.updateOne(draftPhotoOf(sub._id, photo._id), { $set: set }, { runValidators: true });
     if (!r.matchedCount) throw AppError.conflict('This photo can no longer be edited. Reload and try again.');
@@ -694,6 +735,10 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   if (!items.length) throw AppError.badRequest('Add at least one media type before submitting');
   if (!photos.length) throw AppError.badRequest('Add at least one photo before submitting');
   if (m.missing.length) throw new AppError(422, 'MISSING_EVIDENCE', 'Required photos or measurements are missing', m.missing.map((x) => ({ path: `${x.mediaName}.${x.category}`, message: x.category === 'DIMENSIONS' ? `${x.mediaName}: add width, height and quantity` : `${x.mediaName}: ${CATEGORY_LABEL[x.category as keyof typeof CATEGORY_LABEL]} is required` })));
+
+  // Every physical board needs a photo of its own and a signage marking on it (the line-level check above is not enough for quantity > 1).
+  const boardLacks = boardEvidenceProblems(boardEvidence(items, photos as never));
+  if (boardLacks.length) throw new AppError(422, 'BOARD_EVIDENCE_MISSING', 'Every board needs its own photo and signage marking', boardLacks.map((b) => ({ path: `${b.mediaKey}.${b.unitKey}`, message: b.message })));
 
   // Every live photo (every angle of every board) must carry a usable GPS location (latitude and longitude) before the recce can be submitted.
   const noGps = photos.filter((p) => !hasUsableGps(p));

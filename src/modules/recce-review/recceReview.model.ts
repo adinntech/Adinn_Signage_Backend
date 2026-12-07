@@ -180,6 +180,8 @@ const photoSchema = new Schema({
   unitKey: { type: String, maxlength: 40 },
   category: { type: String, enum: PHOTO_CATEGORIES, required: true },
   caption: { type: String, default: '', maxlength: 300 },
+  /** Stable "Front view #2" number: server-allocated per (shop, board, angle), never reused. Absent on older photos (see angleNumbers). */
+  angleNo: { type: Number, min: 1 },
   order: { type: Number, default: 0 },
   state: { type: String, enum: PHOTO_STATES, default: 'DRAFT' },
   /** The original file as captured. Never replaced. */
@@ -508,6 +510,8 @@ const submissionSchema = new Schema(
     dueAt: { type: Date, index: true },
     /** Bumped on every state change: the compare-and-set guard that makes the workflow transitions atomic. */
     rev: { type: Number, default: 0 },
+    /** Last angle number handed out per `<mediaKey>__<category>` (only ever grows, so a deleted photo's number is never reused). */
+    angleSeq: { type: Schema.Types.Mixed },
   },
   { timestamps: true },
 );

@@ -73,6 +73,16 @@ beforeAll(async () => {
   let r = api().post(`${shop(ids.S1!)}/photos`).set(as('VA'));
   m.forEach((_, i) => { r = r.attach('photos', png(), `p${i}.png`); });
   await r.field('meta', JSON.stringify(m)).expect(201);
+  // Board-by-board evidence (2026-12-05): each of the two boards needs its own photo and a signage marking on it.
+  const at = new Date().toISOString();
+  for (const unit of ['b1_u1', 'b1_u2']) {
+    await api().post(`${shop(ids.S1!)}/photos`).set(as('VA')).attach('photos', png(), `${unit}.png`).field('meta', JSON.stringify([{ category: 'SHOP_FRONT', mediaKey: 'b1', unitKey: unit, capturedAt: at, lat: 13.04, lng: 80.23, width: 1600, height: 1200, clientId: `cid-${unit}-photo` }])).expect(201);
+  }
+  const have = (await api().get(shop(ids.S1!)).set(as('VA'))).body.data.photos as { id: string; unitKey: string | null }[];
+  for (const unit of ['b1_u1', 'b1_u2']) {
+    const photo = have.find((x) => x.unitKey === unit)!;
+    await api().put(`${shop(ids.S1!)}/photos/${photo.id}/annotation`).set(as('VA')).attach('edited', png(), 'm.png').field('annotations', JSON.stringify([{ id: `r-${unit}`, type: 'rectangle', x: 1, y: 2, w: 50, h: 30, color: 4294901760, itemId: unit }])).expect(200);
+  }
   expect((await api().post(`${shop(ids.S1!)}/submit`).set(as('VA')).send({ idempotencyKey: 'submit-units-1', notes: 'done' })).status).toBe(200);
   sub = (await api().get(shop(ids.S1!)).set(as('VA'))).body.data.submissionId as string;
 });

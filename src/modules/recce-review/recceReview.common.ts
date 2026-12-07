@@ -10,7 +10,7 @@ import { Project } from '../projects/project.model';
 import { SalesOrder } from '../sales/sales.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
-import { INSTALLATION_REQUIRED, RecceConfig, type PhotoCategory, type RecceStatus, type ReviewStage } from './recceReview.model';
+import { INSTALLATION_REQUIRED, isRenderCategory, RecceConfig, type PhotoCategory, type RecceStatus, type ReviewStage } from './recceReview.model';
 
 export const FIELD_ROLES = ['VENDOR', 'RECCE_EXECUTIVE'];
 export const OPS_ROLES = ['OPERATIONS', 'RECCE_COORDINATOR'];
@@ -121,7 +121,7 @@ export function requiredCategories(cfg: Config, item: MediaItem, requirementType
 
 /** The seven angle photos of one board and how many of them a submit needs (any of them; the phone checks the same rule). */
 export const ANGLE_CATEGORIES: string[] = ['SHOP_FRONT', 'LEFT_SIDE', 'RIGHT_SIDE', 'BACK_VIEW', 'CLOSE_UP', 'LONG_SHOT', 'SURROUNDINGS'];
-export const MIN_ANGLES = 2;
+export const MIN_ANGLES = 1;
 
 type PhotoLite ={ _id: Types.ObjectId; category: string; mediaKey?: string | null | undefined; state: string; supersededBy?: unknown };
 /** What is still missing for submit: required categories without a live photo, and missing dimensions where a measurement is required. */
@@ -148,6 +148,42 @@ export function missingFor(cfg: Config, items: MediaItem[], photos: PhotoLite[],
   }
   return { missing, required, done, percent: required ? Math.round((done / required) * 100) : live.length ? 100 : 0 };
 }
+
+type EvidencePhoto = { _id: Types.ObjectId; mediaKey?: string | null; unitKey?: string | null; category: string; state: string; annotations?: unknown; edited?: unknown };
+const positive = (n: unknown) => typeof n === 'number' && Number.isFinite(n) && n > 0;
+
+/**
+ * Board-by-board evidence (2026-12-05): every physical board (unit) of a media line needs a live original photo of its OWN and a saved
+ * signage marking on one of those photos. A photo belongs to the unit it is tagged with (`unitKey`); a photo with no unit belongs to the
+ * line's FIRST unit (how older phones saved it); a photo with no line (`mediaKey`) belongs to no board. One photo belongs to one board, so
+ * the same capture can never serve two boards, and another board's photo or marking never counts. A marking is a Signage rectangle linked
+ * to the unit (`itemId`; an unlinked one only on a single-board line) with a real area, or a photo that has a marked copy but no vector marks
+ * (a perspective placement, which the phone keeps outside `annotations`). Arrows, text and freehand lines never count. Only lines that
+ * carry units are checked (older phones send none: their line-level rule above still applies).
+ */
+export function boardEvidence(items: MediaItem[], photos: EvidencePhoto[]) {
+  const live = photos.filter((p) => (p.state === 'DRAFT' || p.state === 'SUBMITTED') && !isRenderCategory(p.category));
+  const out: { mediaKey: string; unitKey: string; label: string; photos: number; marked: boolean; complete: boolean }[] = [];
+  for (const item of items) {
+    const units = item.units ?? [];
+    if (!units.length) continue;
+    const first = units[0]!.key;
+    for (const u of units) {
+      const own = live.filter((p) => !!p.mediaKey && p.mediaKey === item.key && (p.unitKey || first) === u.key);
+      const marked = own.some((p) => {
+        const marks = Array.isArray(p.annotations) ? (p.annotations as { type?: string; itemId?: string | null; w?: unknown; h?: unknown }[]) : [];
+        const rect = marks.some((a) => a?.type === 'rectangle' && positive(a.w) && positive(a.h) && (a.itemId === u.key || (units.length === 1 && !a.itemId)));
+        return rect || (marks.length === 0 && !!p.edited);
+      });
+      out.push({ mediaKey: item.key, unitKey: u.key, label: units.length > 1 ? `${item.name} ${String(u.unitNo).padStart(2, '0')}` : item.name, photos: own.length, marked, complete: own.length > 0 && marked });
+    }
+  }
+  return out;
+}
+
+/** The boards that still lack their own photo or marking, as the lines a person reads. */
+export const boardEvidenceProblems = (rows: ReturnType<typeof boardEvidence>) =>
+  rows.filter((r) => !r.complete).map((r) => ({ mediaKey: r.mediaKey, unitKey: r.unitKey, label: r.label, needsPhoto: r.photos === 0, needsMarking: !r.marked, message: r.photos === 0 ? `Capture at least one site photo for ${r.label}` : `Complete the signage marking for ${r.label}` }));
 
 /** The percentage a person sees: never 100 until the shop is APPROVED (a complete but unapproved shop shows 99). */
 export const shownPercent = (status: string, percent: number) => (status === 'APPROVED' ? 100 : Math.min(99, Math.max(0, percent)));
@@ -280,14 +316,35 @@ export const link = async (f: StoredFile | null | undefined) => {
   return l ? { url: l.url, expiresAt: l.expiresAt } : null;
 };
 
-type PhotoRow = { _id: Types.ObjectId; clientId?: string | null; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
+type PhotoRow = { _id: Types.ObjectId; angleNo?: number | null; clientId?: string | null; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
 // type PhotoRow = { _id: Types.ObjectId; category: string; mediaKey?: string | null; unitKey?: string | null; caption?: string | null; order?: number | null; state: string; original: StoredFile; edited?: StoredFile | null; annotations?: unknown; capturedAt?: Date | null; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null; width?: number | null; height?: number | null; flags?: { code?: string | null; message?: string | null }[]; uploadedBy?: Types.ObjectId; createdAt?: Date; version?: number | null; replaces?: Types.ObjectId | null; supersededBy?: Types.ObjectId | null; removedAt?: Date | null; removedBy?: Types.ObjectId | null; removeReason?: string | null; source?: string | null; device?: string | null };
 
+/** The counter / number scope of a photo: its board (media group) and its angle. */
+export const angleScope = (p: { mediaKey?: string | null; category: string }) => `${p.mediaKey || '_'}__${p.category}`;
+
+/**
+ * The "#n" of every photo of the shop: the stored `angleNo`, and for older photos (no stored number) a deterministic one, counted in
+ * capture order inside the same (board, angle) scope. Pass ALL photos of the shop (removed and superseded too) so a number never shifts.
+ */
+export function angleNumbers(photos: { _id: Types.ObjectId; mediaKey?: string | null; category: string; angleNo?: number | null; createdAt?: Date | null }[]) {
+  const out = new Map<string, number>();
+  const legacy = new Map<string, number>();
+  const order = photos.map((p, i) => ({ p, i })).sort((a, b) => (a.p.createdAt ? +new Date(a.p.createdAt) : 0) - (b.p.createdAt ? +new Date(b.p.createdAt) : 0) || a.i - b.i);
+  for (const { p } of order) {
+    if (p.angleNo) { out.set(String(p._id), p.angleNo); continue; }
+    const s = angleScope(p);
+    const n = (legacy.get(s) ?? 0) + 1;
+    legacy.set(s, n);
+    out.set(String(p._id), n);
+  }
+  return out;
+}
+
 /** `withHistory` is for reviewers and admin: removal reason and flags. Field users get only the live photo data. */
-export async function presentPhoto(p: PhotoRow, names: Map<string, string>, opts: { withHistory: boolean; roles?: Map<string, string> }) {
+export async function presentPhoto(p: PhotoRow, names: Map<string, string>, opts: { withHistory: boolean; roles?: Map<string, string>; angleNo?: number | null }) {
   const [o, e] = await Promise.all([link(p.original), link(p.edited)]);
   return {
-    id: String(p._id), clientId: p.clientId ?? null, category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
+    id: String(p._id), clientId: p.clientId ?? null, angleNo: opts.angleNo ?? p.angleNo ?? null, category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
     // id: String(p._id), category: p.category, mediaKey: p.mediaKey ?? '', unitKey: p.unitKey ?? null, caption: p.caption ?? '', order: p.order ?? 0, state: p.state, version: p.version ?? null,
     url: o?.url ?? null, editedUrl: e?.url ?? null, hasEdited: !!p.edited, annotations: p.annotations ?? null,
     capturedAt: p.capturedAt ?? null, uploadedAt: p.createdAt ?? null, uploadedBy: p.uploadedBy ? (names.get(String(p.uploadedBy)) ?? null) : null,
