@@ -82,8 +82,11 @@ recceFieldRouter.put('/shops/:siteId/photos/:photoId/annotation', upload.single(
 }));
 recceFieldRouter.delete('/shops/:siteId/photos/:photoId', asyncHandler(async (req, res) => { const p = f.photoParam.parse(req.params); ok(res, await f.deletePhoto(A(req), p.siteId, p.photoId, typeof req.query.reason === 'string' ? req.query.reason : undefined)); }));
 recceFieldRouter.get('/shops/:siteId/versions/compare', asyncHandler(async (req, res) => ok(res, await f.myCompare(A(req), f.siteParam.parse(req.params).siteId, compareQuery.parse(req.query)))));
+recceFieldRouter.get('/shops/:siteId/unit-versions', asyncHandler(async (req, res) => ok(res, await f.myUnitVersions(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.get('/shops/:siteId/versions', asyncHandler(async (req, res) => ok(res, await f.myVersions(A(req), f.siteParam.parse(req.params).siteId))));
 recceFieldRouter.get('/shops/:siteId/photos/:photoId/history', asyncHandler(async (req, res) => { const p = f.photoParam.parse(req.params); ok(res, await f.myPhotoHistory(A(req), p.siteId, p.photoId)); }));
+recceFieldRouter.post('/shops/:siteId/correction/submit', asyncHandler(async (req, res) => ok(res, await f.submitCorrection(A(req), f.siteParam.parse(req.params).siteId, z.object({ unitKey: z.string().min(1).max(40).optional() }).parse(req.body ?? {}).unitKey))));
+recceFieldRouter.put('/shops/:siteId/correction/measurement', asyncHandler(async (req, res) => ok(res, await f.saveMeasurementCorrection(A(req), f.siteParam.parse(req.params).siteId, req.body))));
 recceFieldRouter.post('/shops/:siteId/submit', asyncHandler(async (req, res) => ok(res, await f.submit(A(req), f.siteParam.parse(req.params).siteId, f.submitBody.parse(req.body)))));
 // Final report PDF of a submitted version (multipart: file + versionNo, optional scope / lang). Stored where the SERVER's STORAGE_TYPE says.
 recceFieldRouter.put('/shops/:siteId/report', uploadPdf.single('file'), asyncHandler(async (req, res) => ok(res, await rp.saveReport(A(req), f.siteParam.parse(req.params).siteId, one(req), rp.reportBody.parse(req.body)))));

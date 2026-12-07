@@ -427,6 +427,8 @@ const mediaUnitSchema = new Schema(
     measurement: { type: measurementSchema },
     answers: { type: [answerSchema], default: [] },
     notes: { type: String, maxlength: 500 },
+    /** Corrected measurement saved by the field person for an OPEN measurement rework, not sent yet (becomes the next unit version on Send). */
+    correctionDraft: { type: new Schema({ measurement: { type: measurementSchema }, savedAt: Date, savedBy: { type: Schema.Types.ObjectId, ref: 'User' } }, { _id: false }), default: undefined },
     /** Every photo of this unit, old and new (same id and stored file as the field app's photo; never overwritten). */
     photos: { type: [photoSchema], default: [] },
     versions: { type: [unitVersionSchema], default: [] },

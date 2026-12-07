@@ -1,3 +1,4 @@
+import { createHash } from 'node:crypto';
 import { Types } from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
@@ -5,8 +6,11 @@ import { objectId, type Actor } from '../../common/query';
 import { discardStoredFiles, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
 import { Project } from '../projects/project.model';
 import { Site } from '../sites/site.model';
+import { User } from '../users/user.model';
+import { notify } from '../notifications/notification.service';
+import { postShopMessage } from '../connect/connect.service';
 import {
-  assertCanSeeProject, assertProjectOpen, clientNameFor, EDITABLE_UNIT, flatItems, getConfig, link, logEvent, mediaTypeOf, mergeFieldItems, nameMap, presentPhoto, REVIEWABLE, roleMap, stageOf, unitIdOf, type MediaItem,
+  assertCanSeeProject, assertProjectOpen, clientNameFor, EDITABLE_UNIT, siteLabel, flatItems, getConfig, hasUsableGps, isLivePhoto, link, logEvent, mediaTypeOf, mergeFieldItems, nameMap, presentPhoto, REVIEWABLE, roleMap, stageOf, unitIdOf, type MediaItem,
 } from './recceReview.common';
 import { CATEGORY_LABEL, MEASURE_FIELDS, RecceSubmission, REVIEW_STAGES, STAGE_LABEL, type ReviewStage } from './recceReview.model';
 import { afterDecision, notifyFinalApproval, workspace } from './recceReview.review';
@@ -122,6 +126,209 @@ export function summaryOf(items: Row[]) {
   };
 }
 
+/** The rework entry of the units given (the units sent back): every rejected photo / measurement with the reviewer's reason. */
+function buildRework(sub: Row, sentBack: { m: Row; u: Row }[]): Row {
+    const list: Row[] = [];
+    const lines: string[] = [];
+    let by: Row = null;
+    for (const { m, u } of sentBack) {
+      for (const r of currentReviews(u).filter((x: Row) => SENT_BACK.includes(x.decision))) {
+        by ??= r;
+        const rw = (u.reworks ?? []).find((x: Row) => x.reworkId === r.reworkId);
+        const its = rw?.items ?? [];
+        lines.push(`${unitLabel(m, u)}: ${r.comment || its.map((i: Row) => i.reason).join(', ')}`);
+        for (const it of its) {
+          if (it.kind === 'PHOTO') list.push({ _id: new Types.ObjectId(), type: 'REPLACE_PHOTO', photo: it.photoId, category: it.category, mediaKey: m.mediaKey, note: `${u.unitId}: ${it.reason}`.slice(0, 500), resolved: false });
+          else list.push({ _id: new Types.ObjectId(), type: 'FIX_MEASUREMENT', mediaKey: m.mediaKey, note: `${u.unitId} ${it.field ?? ''}: ${it.reason}`.slice(0, 500), resolved: false });
+        }
+        if (!its.length) list.push({ _id: new Types.ObjectId(), type: 'OTHER', mediaKey: m.mediaKey, note: `${u.unitId}: ${r.comment}`.slice(0, 500), resolved: false });
+      }
+    }
+    return { _id: new Types.ObjectId(), versionNo: sub.currentVersion, stage: by?.stage ?? 'CS', kind: 'REWORK', instructions: lines.join('\n').slice(0, 2000) || 'Correct the rejected units', items: list.slice(0, 60), status: 'OPEN', requestedBy: by?.reviewer, createdAt: new Date() };
+}
+
+/** Tells the shop's recce person (the login that holds the shop) that these boards were sent back. One notification per reviewer decision (idempotent). */
+async function notifyUnitRework(actor: Actor, sub: Row, stage: ReviewStage, boards: { label: string; reworkId: string; notes?: string[]; photoIds?: string[] }[]) {
+  if (!boards.length || !sub.assignee) return;
+  const [site, p, who] = await Promise.all([
+    Site.findById(sub.site).select('shopName dealerName siteCode').lean(),
+    Project.findById(sub.project).select('code client clientDetails').lean(),
+    User.findById(actor.id).select('name').lean(),
+  ]);
+  const clientName = p ? await clientNameFor(p) : null;
+  const name = site ? siteLabel(site) : 'Shop';
+  await notify({
+    recipients: [sub.assignee], kind: 'RECCE_REVIEWED', path: undefined, site: sub.site, actorId: actor.id, project: p ? { _id: sub.project, code: p.code, clientName: clientName ?? undefined } : undefined as never,
+    title: 'Rework required', body: `${name}: ${who?.name ?? STAGE_LABEL[stage]} (${STAGE_LABEL[stage]}) asked for rework on ${boards.map((b) => b.label).join(', ')}`.slice(0, 400),
+    dedupe: (r) => `recce-unit-rework:${String(sub._id)}:${boards.map((b) => b.reworkId).sort().join(',')}:${r}`,
+  });
+  for (const b of boards) await postReworkCard(sub, { actorId: actor.id, stage, board: b }, { code: p?.code, shop: name, who: who?.name });
+}
+
+/** One "Photo Rework Requested" card per reworkId in the shop thread (same channel as "Shop Recce Submitted"). The eventKey makes it idempotent. */
+async function postReworkCard(sub: Row, by: { actorId: string; stage: ReviewStage; board: { label: string; reworkId: string; notes?: string[]; photoIds?: string[] }; at?: Date }, ctx: { code?: string; shop: string; who?: string }) {
+  const b = by.board;
+  const photoIds = [...new Set(b.photoIds ?? [])];
+  await postShopMessage(sub.project, sub.site, { id: by.actorId } as Actor, {
+    eventKey: `unit-rework:${String(sub._id)}:${b.reworkId}`.slice(0, 160), ...(by.at ? { at: by.at } : {}),
+    // Photo refs are the stable ids of the rejected ORIGINAL captures (a Drawing Photo is the same record, never a second ref).
+    refs: [{ type: 'VERSION', id: String(sub.currentVersion ?? 1) }, ...photoIds.slice(0, 8).map((id) => ({ type: 'PHOTO', id }))],
+    card: { title: 'Photo Rework Requested', tone: 'warn', lines: [
+      { label: 'Project', value: ctx.code ?? '-' }, { label: 'Shop', value: ctx.shop }, { label: 'Requested By', value: `${ctx.who ?? 'Reviewer'} (${STAGE_LABEL[by.stage]})` },
+      { label: 'Physical Board', value: b.label }, { label: 'Rejected Photos', value: String(photoIds.length) }, { label: 'Submission Version', value: `v${sub.currentVersion ?? 1}` },
+      ...(by.at ? [{ label: 'Requested On', value: by.at.toISOString() }] : []),
+      { label: 'Reviewer Feedback', value: (b.notes ?? []).join('; ').slice(0, 600) || '-' },
+    ] },
+  });
+}
+
+/**
+ * Recovery for rework that was asked before the chat card existed: posts the missing card for every OPEN rework of a unit in REWORK.
+ * Idempotent (same eventKey as the decision path), resolved reworks are never replayed, nothing else is written. Best effort.
+ */
+export async function ensureReworkCards(sub0: Row) {
+  try {
+    const sub = typeof sub0?.toObject === 'function' ? sub0.toObject() : sub0;
+    if (!sub || !hasUnits(sub)) return;
+    const open = unitsOf(itemsOf(sub)).filter(({ u }) => u.currentVersion > 0 && u.status === 'REWORK' && (u.reworks ?? []).some((r: Row) => r.status === 'OPEN'));
+    if (!open.length) return;
+    const [site, p] = await Promise.all([Site.findById(sub.site).select('shopName dealerName siteCode').lean(), Project.findById(sub.project).select('code').lean()]);
+    for (const { m, u } of open) for (const rw of u.reworks) {
+      if (rw.status !== 'OPEN' || !rw.requestedBy) continue;
+      const who = await User.findById(rw.requestedBy).select('name').lean();
+      const items = (rw.items ?? []) as Row[];
+      await postReworkCard(sub, { actorId: String(rw.requestedBy), stage: rw.stage, at: rw.requestedAt ? new Date(rw.requestedAt) : undefined, board: { label: unitLabel(m, u), reworkId: String(rw.reworkId), notes: items.map((i) => String(i.reason ?? i.note ?? '')).filter(Boolean), photoIds: items.filter((i) => i.photoId).map((i) => String(i.photoId)) } }, { code: p?.code, shop: site ? siteLabel(site) : 'Shop', who: who?.name });
+    }
+  } catch (e) { console.error('rework card recovery failed', e instanceof Error ? e.message : e); }
+}
+
+/**
+ * Rework a reviewer already asked for on some units while the shop round is still open (other units not decided yet, so the shop is
+ * still SUBMITTED / UNDER_REVIEW and has no rework entry of its own). Read only and derived from the units: nothing is stored, the shop
+ * status and every lock stay as they are; the field app only gets to SEE what was asked. The id is stable per submission + version so
+ * the phone never sees a "new" request on each refresh. Null when there is nothing to show.
+ */
+export function pendingUnitRework(sub: Row): Row | null {
+  if (!sub || !OPEN.includes(sub.status) || !hasUnits(sub)) return null;
+  const sentBack = unitsOf(itemsOf(sub)).filter((x) => x.u.currentVersion > 0 && x.u.status === 'REWORK');
+  if (!sentBack.length) return null;
+  const rw = buildRework(sub, sentBack);
+  rw._id = new Types.ObjectId(createHash('sha1').update(`${String(sub._id)}:${sub.currentVersion}:pending`).digest('hex').slice(0, 24));
+  rw.advisory = true;
+  rw.units = sentBack.length;
+  return rw;
+}
+
+export type CorrectionTarget = { mediaKey: string; unitId: string; unitKey: string; reworkId: string; version: number; stage: string; items: { photoId: string; category: string; reason: string }[]; fields: { field: string; reason: string }[]; draftMeasurement: Row | null; measurement: Row | null };
+
+/**
+ * The exact rework the field person may correct while the shop round is still open (SUBMITTED / UNDER_REVIEW): the rejected PHOTO items
+ * of units that are in REWORK with an OPEN rework. Derived on every call, never stored and never taken from the client. Measurement-only
+ * rework is not part of the scope (it stays locked until the round ends). Null when there is nothing to correct.
+ */
+export function correctionScope(sub0: Row): { targets: CorrectionTarget[]; photoIds: Set<string> } | null {
+  const sub = typeof sub0?.toObject === 'function' ? sub0.toObject() : sub0;
+  if (!sub || !OPEN.includes(sub.status) || !hasUnits(sub)) return null;
+  const targets: CorrectionTarget[] = [];
+  const photoIds = new Set<string>();
+  for (const { m, u } of unitsOf(itemsOf(sub))) {
+    if (!(u.currentVersion > 0) || u.status !== 'REWORK') continue;
+    for (const rw of u.reworks ?? []) {
+      if (rw.status !== 'OPEN') continue;
+      const items = (rw.items ?? []).filter((i: Row) => i.kind === 'PHOTO' && i.photoId).map((i: Row) => ({ photoId: String(i.photoId), category: String(i.category ?? ''), reason: String(i.reason ?? '') }));
+      const fields = (rw.items ?? []).filter((i: Row) => i.kind === 'MEASUREMENT').map((i: Row) => ({ field: String(i.field ?? 'both'), reason: String(i.reason ?? '') }));
+      if (!items.length && !fields.length) continue;
+      targets.push({ mediaKey: m.mediaKey, unitId: u.unitId, unitKey: u.fieldKey ?? `${m.mediaKey}-${u.unitId}`, reworkId: rw.reworkId, version: rw.sourceVersion ?? u.currentVersion, stage: rw.stage, items, fields, draftMeasurement: u.correctionDraft?.measurement ?? null, measurement: u.measurement ?? null });
+      for (const i of items) photoIds.add(i.photoId);
+    }
+  }
+  return targets.length ? { targets, photoIds } : null;
+}
+
+/** Counts kept apart: affected boards (units), correction items (rejected photos). One shop is one shop however many boards it has. */
+export function correctionCounts(sub: Row): { boards: number; items: number } {
+  const sc = correctionScope(sub);
+  if (!sc) return { boards: 0, items: 0 };
+  return { boards: new Set(sc.targets.map((t) => t.unitKey)).size, items: sc.photoIds.size + sc.targets.reduce((n, t) => n + (t.fields.length ? 1 : 0), 0) };
+}
+
+/**
+ * Sends ONLY the corrected units back to review (the field person fixed the rejected photos while other units are still being reviewed).
+ * A rejected photo is answered by a DRAFT photo that replaces it. Each answered unit gets a new unit version with a pending review per
+ * stage (the existing rule: one approval from either stage completes it), the replaced photo becomes SUPERSEDED and its replacement
+ * SUBMITTED. Units that are approved, still waiting, or not answered are not touched, the shop version does not change, and no shop
+ * level submission is created. One compare-and-set on `rev`; a repeated call finds nothing to correct and is refused.
+ */
+export async function resubmitCorrection(actor: Actor, submissionId: Types.ObjectId | string, unitKey?: string) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const sub = await RecceSubmission.findById(submissionId).lean<Row>().exec();
+    if (!sub) throw AppError.notFound('Shop not found');
+    const scope = correctionScope(sub);
+    if (!scope) throw AppError.conflict('There is no open correction to submit. Reload the shop.');
+    const cfg = await getConfig();
+    const photos: Row[] = sub.photos ?? [];
+    const draftFor = (photoId: string) => [...photos].reverse().find((p) => p.state === 'DRAFT' && String(p.replaces ?? '') === photoId);
+    // Board-wise send: only the targets of that unit, and every one of them must be answered.
+    const pool = unitKey ? scope.targets.filter((t) => t.unitKey === unitKey) : scope.targets;
+    if (unitKey && !pool.length) throw AppError.conflict('This board has no open correction. Reload the shop.');
+    const done = (t: CorrectionTarget) => t.items.every((i) => draftFor(i.photoId)) && (!t.fields.length || !!t.draftMeasurement);
+    if (unitKey && !pool.every(done)) throw AppError.badRequest(pool.some((t) => t.fields.length && !t.draftMeasurement) ? 'Save the corrected measurement before sending this board' : 'Replace every rejected photo of this board before sending');
+    const answered = pool.filter(done);
+    if (!answered.length) throw AppError.badRequest('Replace the rejected photo before sending the correction');
+    // A rejected photo that carried the signage marking must come back marked again (the marking is part of the evidence).
+    const unmarked = answered.flatMap((t) => t.items).filter((i) => { const o = photos.find((p) => String(p._id) === i.photoId); const d = draftFor(i.photoId)!; return (o?.annotations?.length ?? 0) > 0 && !((d.annotations?.length ?? 0) > 0 && d.edited); });
+    if (unmarked.length) throw AppError.badRequest('Mark the signage again on the replacement photo before sending the correction');
+    const bad = answered.flatMap((t) => t.items.map((i) => draftFor(i.photoId)!)).filter((d) => cfg.requireGps && isLivePhoto(d) && !hasUsableGps(d));
+    if (bad.length) throw AppError.badRequest('A replacement photo has no usable GPS location. Retake it with location on.');
+
+    const items = itemsOf(sub);
+    const now = new Date();
+    const stages = ((sub.versions ?? []).find((v: Row) => v.version === sub.currentVersion)?.stages ?? REVIEW_STAGES) as ReviewStage[];
+    const swap: { oldId: Types.ObjectId; newId: Types.ObjectId }[] = [];
+    const doneIds = new Set<string>();
+    for (const t of answered) for (const i of t.items) { const d = draftFor(i.photoId)!; swap.push({ oldId: new Types.ObjectId(i.photoId), newId: d._id }); doneIds.add(i.photoId); }
+    // The unit photos after the swap (replaced -> SUPERSEDED, replacement -> SUBMITTED), used for each unit's new version.
+    const after = photos.map((p) => (doneIds.has(String(p._id)) ? { ...p, state: 'SUPERSEDED' } : swap.some((s) => String(s.newId) === String(p._id)) ? { ...p, state: 'SUBMITTED' } : p));
+    const nonDraft = after.filter((p) => p.state !== 'DRAFT');
+    const byId = new Map(nonDraft.map((p) => [String(p._id), p]));
+    const sentBack: { m: Row; u: Row }[] = [];
+    for (const t of answered) {
+      const found = unitsOf(items).find(({ m, u }) => m.mediaKey === t.mediaKey && u.unitId === t.unitId);
+      if (!found || found.u.status !== 'REWORK') continue;
+      const { m, u } = found;
+      const mine = (p: Row) => targetOf(p, items)?.u === u;
+      u.photos = nonDraft.filter(mine).map((p) => clone(p));
+      const prev = (u.versions ?? []).at(-1);
+      const version = (u.currentVersion ?? 0) + 1;
+      if (t.fields.length && u.correctionDraft?.measurement) { u.measurement = { ...u.correctionDraft.measurement }; delete u.correctionDraft; }
+      const next = {
+        version, shopVersion: sub.currentVersion, submittedBy: actor.id, submittedAt: now, installationType: u.installationType ?? null, measurement: u.measurement, answers: u.answers ?? [],
+        photoIds: nonDraft.filter((p) => mine(p) && p.state === 'SUBMITTED').map((p) => p._id),
+      };
+      for (const rw of u.reworks ?? []) if (rw.status === 'OPEN' && rw.reworkId === t.reworkId) Object.assign(rw, { status: 'RESUBMITTED', resolvedInVersion: version, resolvedAt: now });
+      (u.versions ??= []).push({ ...next, changedFields: changedFieldsOf(prev, next, byId) });
+      (u.reviews ??= []).push(...stages.map((stage) => ({ version, stage, decision: 'PENDING', comment: '', checklist: [] })));
+      Object.assign(u, { currentVersion: version, status: 'SUBMITTED', approvedAt: null });
+      sentBack.push({ m, u });
+    }
+    if (!sentBack.length) throw AppError.conflict('There is no open correction to submit. Reload the shop.');
+    const roll = rollUp(sub, items, stages);
+    if (!roll) throw AppError.conflict('The shop could not be updated. Reload and try again.');
+    const arrayFilters: Row[] = [];
+    const set: Record<string, unknown> = { mediaItems: items, summary: summaryOf(items), status: roll.status, pendingStage: roll.pendingStage, reviews: roll.reviews };
+    swap.forEach((s, k) => {
+      arrayFilters.push({ [`o${k}._id`]: s.oldId, [`o${k}.state`]: 'SUBMITTED' }, { [`n${k}._id`]: s.newId, [`n${k}.state`]: 'DRAFT' });
+      set[`photos.$[o${k}].state`] = 'SUPERSEDED';
+      set[`photos.$[o${k}].supersededBy`] = s.newId;
+      set[`photos.$[n${k}].state`] = 'SUBMITTED';
+    });
+    const r = await RecceSubmission.updateOne({ _id: sub._id, rev: sub.rev, status: { $in: OPEN as never } }, { $set: set, $unset: { boards: 1 }, $inc: { rev: 1 } }, { runValidators: false, strict: false, arrayFilters });
+    if (!r.modifiedCount) continue; // another write landed first: read again
+    return { sub, sentBack, version: sentBack.map(({ u }) => u.currentVersion) };
+  }
+  throw AppError.conflict('The shop was changed at the same time. Reload and try again.');
+}
+
 /**
  * Shop-level state from the units: status, pending stage, each stage's decision on the current shop version (kept for the inbox,
  * dashboards and lists) and, when the round ends with units sent back, the rework list the field app answers.
@@ -158,23 +365,7 @@ function rollUp(sub: Row, items: Row[], stages: ReviewStage[], only?: Set<Row>) 
   let rework: Row = null;
   // `only`: boards reverted while the shop is already in rework (a separate entry with just those boards).
   if (status === 'REWORK_REQUIRED' && (sub.status !== 'REWORK_REQUIRED' || only)) {
-    const list: Row[] = [];
-    const lines: string[] = [];
-    let by: Row = null;
-    for (const { m, u } of units.filter((x) => x.u.status === 'REWORK' && (!only || only.has(x.u)))) {
-      for (const r of currentReviews(u).filter((x: Row) => SENT_BACK.includes(x.decision))) {
-        by ??= r;
-        const rw = (u.reworks ?? []).find((x: Row) => x.reworkId === r.reworkId);
-        const its = rw?.items ?? [];
-        lines.push(`${unitLabel(m, u)}: ${r.comment || its.map((i: Row) => i.reason).join(', ')}`);
-        for (const it of its) {
-          if (it.kind === 'PHOTO') list.push({ _id: new Types.ObjectId(), type: 'REPLACE_PHOTO', photo: it.photoId, category: it.category, mediaKey: m.mediaKey, note: `${u.unitId}: ${it.reason}`.slice(0, 500), resolved: false });
-          else list.push({ _id: new Types.ObjectId(), type: 'FIX_MEASUREMENT', mediaKey: m.mediaKey, note: `${u.unitId} ${it.field ?? ''}: ${it.reason}`.slice(0, 500), resolved: false });
-        }
-        if (!its.length) list.push({ _id: new Types.ObjectId(), type: 'OTHER', mediaKey: m.mediaKey, note: `${u.unitId}: ${r.comment}`.slice(0, 500), resolved: false });
-      }
-    }
-    rework = { _id: new Types.ObjectId(), versionNo: sub.currentVersion, stage: by?.stage ?? 'CS', kind: 'REWORK', instructions: lines.join('\n').slice(0, 2000) || 'Correct the rejected units', items: list.slice(0, 60), status: 'OPEN', requestedBy: by?.reviewer, createdAt: new Date() };
+    rework = buildRework(sub, units.filter((x) => x.u.status === 'REWORK' && (!only || only.has(x.u))));
   }
   return { status, pendingStage, reviews, rework, summary: summaryOf(items), final: status === 'APPROVED' && sub.status !== 'APPROVED' };
 }
@@ -340,6 +531,10 @@ export async function applyUnitDecisions(id: string | Types.ObjectId, actor: Act
       });
     }
     if (roll.final) await logEvent(actor, { submission: sub._id, project: sub.project, site: sub.site, type: 'FINAL_APPROVAL', version: sub.currentVersion });
+    // Some boards were sent back but others are still being reviewed: the shop stays open (no lock changes), yet the recce person is told now.
+    if (opts.notify && input.decision === 'REJECT' && roll.status !== 'REWORK_REQUIRED' && roll.status !== 'APPROVED') {
+      await notifyUnitRework(actor, sub, stage, decided.filter((d) => d.rw).map((d) => ({ label: unitLabel(d.m, d.u), reworkId: String(d.rw.reworkId), notes: (d.rw.items ?? []).map((i: Row) => String(i.reason ?? i.note ?? '')).filter(Boolean), photoIds: (d.rw.items ?? []).filter((i: Row) => i.photoId).map((i: Row) => String(i.photoId)) }))).catch((e) => console.error('unit rework notification failed', String(sub._id), e instanceof Error ? e.message : e));
+    }
     if (opts.notify && (roll.status === 'REWORK_REQUIRED' || roll.status === 'APPROVED') && roll.status !== sub.status) {
       const fresh = await RecceSubmission.findById(sub._id);
       if (fresh) {
@@ -616,4 +811,59 @@ export async function addReviewVoiceNote(actor: Actor, id: string, body: z.infer
   }
   await logEvent(actor, { submission: sub._id, project: sub.project, site: sub.site, type: 'VOICE_NOTE_ADDED', version: body.versionNo });
   return { attached: true };
+}
+
+/**
+ * The vendor's read-only history of every physical unit (`GET /recce/shops/:siteId/unit-versions`). Nothing is created or derived from
+ * the draft: each version is the immutable unit version already stored (photo ids of THAT version, measurement snapshot, reviews of THAT
+ * version). The shop version is shown only as `shopVersion` and is independent of the unit version.
+ */
+export async function unitVersionHistory(submissionId: Types.ObjectId | string) {
+  const sub = await RecceSubmission.findById(submissionId).select('mediaItems currentVersion').lean<Row>();
+  if (!sub) return { shopVersion: 0, units: [] };
+  const boards = await presentBoards(sub.mediaItems ?? []);
+  const units = boards.flatMap((b: Row) => b.units.map((u: Row) => {
+    const byId = new Map<string, Row>((u.photos ?? []).map((p: Row) => [String(p.id), p]));
+    const slim = (id: string) => { const p = byId.get(id); return p ? { id: p.id, category: p.category, angleNo: p.angleNo, state: p.state, url: p.url, editedUrl: p.editedUrl, hasEdited: p.hasEdited, replaces: p.replaces, supersededBy: p.supersededBy, capturedAt: p.capturedAt } : null; };
+    return {
+      mediaKey: b.key, boardName: b.name, mediaType: b.mediaType, unitId: u.unitId, unitNo: u.unitNo ?? null, status: u.status, currentVersion: u.currentVersion ?? 0,
+      versions: (u.versions ?? []).map((v: Row) => ({
+        version: v.version, current: v.version === u.currentVersion, shopVersion: v.shopVersion ?? null, submittedAt: v.submittedAt, submittedBy: v.submittedBy, installationType: v.installationType, measurement: v.measurement,
+        photos: (v.photos ?? []).map(slim).filter(Boolean),
+        reviews: (v.reviews ?? []).map((r: Row) => ({ stage: r.stage, stageLabel: r.stageLabel, decision: r.decision, reviewer: r.reviewer, decidedAt: r.decidedAt, comment: r.comment, reworkId: r.reworkId, items: r.items })),
+      })),
+      reworks: u.reworks,
+    };
+  }));
+  return { shopVersion: sub.currentVersion ?? 0, units };
+}
+
+
+export const correctionMeasurementBody = z.object({ unitKey: z.string().min(1).max(40), width: z.number().positive().max(10000).optional(), height: z.number().positive().max(10000).optional(), unit: z.enum(['FT', 'IN', 'M', 'CM', 'MM']).optional() }).strict();
+
+/**
+ * Saves the corrected measurement of ONE unit whose OPEN rework asked for it (width / height / both) while the shop is under review.
+ * Only the fields the reviewer named may change; nothing else of the unit or shop is written. Stored as the unit's correctionDraft and
+ * becomes the next unit version on Send. One compare-and-set on `rev`.
+ */
+export async function saveCorrectionMeasurement(actor: Actor, submissionId: Types.ObjectId | string, body: z.infer<typeof correctionMeasurementBody>) {
+  for (let attempt = 0; attempt < 3; attempt++) {
+    const sub = await RecceSubmission.findById(submissionId).lean<Row>().exec();
+    if (!sub) throw AppError.notFound('Shop not found');
+    const target = correctionScope(sub)?.targets.find((t) => t.unitKey === body.unitKey && t.fields.length);
+    if (!target) throw AppError.conflict('This board has no open measurement correction. Reload the shop.');
+    const allowed = new Set(target.fields.flatMap((f) => (f.field === 'both' ? ['width', 'height', 'unit'] : [f.field])));
+    const asked = (['width', 'height', 'unit'] as const).filter((k) => body[k] !== undefined);
+    if (!asked.length) throw AppError.badRequest('Give the corrected measurement');
+    const extra = asked.filter((k) => !allowed.has(k));
+    if (extra.length) throw AppError.forbidden(`Only ${[...allowed].join(', ')} may be corrected for this board`);
+    const items = itemsOf(sub);
+    const found = unitsOf(items).find(({ m, u }) => m.mediaKey === target.mediaKey && u.unitId === target.unitId);
+    if (!found) throw AppError.conflict('Board not found. Reload the shop.');
+    const base = found.u.correctionDraft?.measurement ?? found.u.measurement ?? {};
+    found.u.correctionDraft = { measurement: { width: base.width, height: base.height, unit: base.unit ?? 'FT', ...Object.fromEntries(asked.map((k) => [k, body[k]])) }, savedAt: new Date(), savedBy: new Types.ObjectId(actor.id) };
+    const r = await RecceSubmission.updateOne({ _id: sub._id, rev: sub.rev, status: { $in: OPEN as never } }, { $set: { mediaItems: items }, $inc: { rev: 1 } }, { runValidators: false, strict: false });
+    if (r.modifiedCount) return found.u.correctionDraft;
+  }
+  throw AppError.conflict('The shop was changed at the same time. Reload and try again.');
 }

@@ -10,6 +10,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { oid, reviewProjectIds } from './recceReview.common';
 import { mineFilter } from './recceReview.field';
 import { RecceSubmission } from './recceReview.model';
+import { correctionCounts } from './recceReview.units';
 
 /**
  * Dashboards, computed from the real submission documents (each carries its versions, reviews and reworks) with one indexed query
@@ -85,6 +86,15 @@ export async function fieldDashboard(actor: Actor) {
   const mine = sites.filter((s) => projects.has(String(s.project)));
   const subs = (await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) } }).select(SUB_FIELDS).lean()) as unknown as SubRow[];
   const ev = evidence(subs);
+  // Rework a reviewer asked for that this login may correct now (derived per shop from the units): shops / boards / photos, counted apart.
+  const open = await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) }, status: { $in: ['SUBMITTED', 'UNDER_REVIEW'] } }).select('project status currentVersion mediaItems boards').lean();
+  const fix = new Map<string, { shops: number; boards: number; items: number }>();
+  for (const sub of open) {
+    const c = correctionCounts(sub as never);
+    if (!c.items) continue;
+    const f = fix.get(String(sub.project)) ?? { shops: 0, boards: 0, items: 0 };
+    fix.set(String(sub.project), { shops: f.shops + 1, boards: f.boards + c.boards, items: f.items + c.items });
+  }
   const total = tally();
   const per = new Map<string, { assigned: number; t: Tally }>();
   for (const s of mine) { const c = per.get(String(s.project)) ?? { assigned: 0, t: tally() }; c.assigned++; per.set(String(s.project), c); }
@@ -93,7 +103,8 @@ export async function fieldDashboard(actor: Actor) {
   return {
     assignedProjects: per.size, assignedShops: mine.length, started: all.started, submitted: all.submitted, underReview: all.underReview, approved: all.approved, rework: all.rework, completed: all.completed, pending: all.pending,
     avgCompletionHours: all.avgCompletionHours, reworkCount: all.reworkCount, reworkPercent: all.reworkPercent,
-    projects: [...per.entries()].map(([id, c]) => { const x = summary(c.t, c.assigned); return { projectId: id, projectCode: projects.get(id)!.code, projectName: projects.get(id)!.name, assigned: c.assigned, started: x.started, submitted: x.submitted, approved: x.approved, rework: x.rework, pending: x.pending }; }).sort((a, b) => a.projectCode.localeCompare(b.projectCode)),
+    projects: [...per.entries()].map(([id, c]) => { const x = summary(c.t, c.assigned); return { projectId: id, projectCode: projects.get(id)!.code, projectName: projects.get(id)!.name, assigned: c.assigned, started: x.started, submitted: x.submitted, approved: x.approved, rework: x.rework, pending: x.pending, correctionShops: fix.get(id)?.shops ?? 0, correctionBoards: fix.get(id)?.boards ?? 0, correctionItems: fix.get(id)?.items ?? 0 }; }).sort((a, b) => a.projectCode.localeCompare(b.projectCode)),
+    correctionShops: [...fix.values()].reduce((a, f) => a + f.shops, 0),
   };
 }
 

@@ -583,7 +583,7 @@ export async function postShopMessage(
   projectId: string | Types.ObjectId,
   shopId: string | Types.ObjectId,
   author: Actor,
-  input: { body?: string; card?: { title: string; lines: { label: string; value: string }[]; path?: string; tone?: string }; refs?: { type: string; id: string }[]; file?: UploadedFile; eventKey?: string },
+  input: { body?: string; card?: { title: string; lines: { label: string; value: string }[]; path?: string; tone?: string }; refs?: { type: string; id: string }[]; file?: UploadedFile; eventKey?: string; /** Original time of the event (recovered cards keep the real request time). */ at?: Date },
 ) {
   let stored: StoredFile[] = [];
   try {
@@ -595,7 +595,7 @@ export async function postShopMessage(
     // Access to the thread was already checked by the caller, hence workflowAuthorized.
     if (input.file) stored = [await storeEmbeddedFile({ category: 'CONNECT_ATTACHMENT', ...(await folderOf(ch)), file: input.file, actor: author, owner: { entity: 'ConnectChannel', id: ch._id }, workflowAuthorized: true })];
     const msg = await ConnectMessage.create({
-      channel: ch._id, author: author.id, body, shop: shopId, ...(input.card ? { card: input.card } : {}), ...(input.refs?.length ? { refs: input.refs } : {}), ...(stored.length ? { attachments: stored } : {}), ...(input.eventKey ? { eventKey: input.eventKey } : {}),
+      channel: ch._id, author: author.id, body, shop: shopId, ...(input.card ? { card: input.card } : {}), ...(input.refs?.length ? { refs: input.refs } : {}), ...(stored.length ? { attachments: stored } : {}), ...(input.eventKey ? { eventKey: input.eventKey } : {}), ...(input.at ? { createdAt: input.at } : {}),
     });
     const preview = input.card ? input.card.title : previewOf(body, stored as { voice?: boolean }[]);
     await ConnectChannel.updateOne({ _id: ch._id }, { $set: { lastMessageAt: now, lastMessagePreview: preview } });

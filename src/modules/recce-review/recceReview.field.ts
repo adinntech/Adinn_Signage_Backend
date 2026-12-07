@@ -14,7 +14,7 @@ import { User } from '../users/user.model';
 import {
   angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
-import { storedItemsOf, syncAfterSubmit } from './recceReview.units';
+import { correctionCounts, correctionScope, ensureReworkCards, pendingUnitRework, resubmitCorrection, saveCorrectionMeasurement, correctionMeasurementBody, storedItemsOf, unitVersionHistory, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
 import { byPhotoOrder, photoHistory, photoReviews, presentItem, versionHistory, compareVersions, compareQuery } from './recceReview.versions';
 import { CATEGORY_LABEL, ELECTRICAL_ACCESS, PHOTO_CATEGORIES, PHOTO_SOURCES, REVIEW_STAGES, TRI_STATES, RecceSubmission, STAGE_LABEL, isRenderCategory, type ReviewStage } from './recceReview.model';
@@ -238,6 +238,21 @@ export function assertEditable(status: string) {
   throw AppError.conflict(why[status] ?? 'This shop cannot be changed now');
 }
 
+
+/** Statuses a write to a draft photo may match: the normal edit statuses, plus the open review statuses ONLY for a photo that answers a rejected photo. */
+const OPEN_REVIEW = ['SUBMITTED', 'UNDER_REVIEW'];
+type Scoped = { statuses: string[]; scoped: boolean };
+/**
+ * Backend gate for the scoped correction. A shop in IN_PROGRESS / REWORK_REQUIRED behaves exactly as before. A shop that is SUBMITTED /
+ * UNDER_REVIEW stays locked, except for a photo that replaces a photo a reviewer rejected (derived `correctionScope`, never client input).
+ */
+export function editGate(sub: { status: string }, replaces?: unknown): Scoped {
+  if ((EDITABLE as string[]).includes(sub.status)) return { statuses: EDITABLE as string[], scoped: false };
+  if (OPEN_REVIEW.includes(sub.status) && replaces && correctionScope(sub as never)?.photoIds.has(String(replaces))) return { statuses: [...(EDITABLE as string[]), ...OPEN_REVIEW], scoped: true };
+  assertEditable(sub.status);
+  return { statuses: EDITABLE as string[], scoped: false };
+}
+
 /* ------------------------------------------------ lists ------------------------------------------------ */
 
 /** Every shop given to this login, with its recce status and progress. Screens A (projects) and B (shops) are built from this. */
@@ -250,7 +265,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
   const sites = await Site.find(filter).select('project siteCode seq shopName dealerName location district address1 address2 address3 pincode mobile contactPerson boardType width height unit quantity remarks assignedTo assignedToAt').sort({ project: 1, seq: 1 }).lean();
   const cfg = await getConfig();
   // The photos and rework requests of a shop are inside its own document: one read, only the few fields the list needs.
-  const subs = await RecceSubmission.find({ site: { $in: sites.map((s) => s._id) } }).select('site status currentVersion mediaItems.mediaKey mediaItems.key mediaItems.name mediaItems.quantity mediaItems.width mediaItems.height mediaItems.units.unitNo mediaItems.units.unitId mediaItems.units.fieldKey mediaItems.units.key mediaItems.units.measurement mediaItems.units.width mediaItems.units.height photos.category photos.mediaKey photos.state reworks.status').lean();
+  const subs = await RecceSubmission.find({ site: { $in: sites.map((s) => s._id) } }).select('site status currentVersion mediaItems.units.currentVersion mediaItems.units.status mediaItems.units.reworks mediaItems.mediaKey mediaItems.key mediaItems.name mediaItems.quantity mediaItems.width mediaItems.height mediaItems.units.unitNo mediaItems.units.unitId mediaItems.units.fieldKey mediaItems.units.key mediaItems.units.measurement mediaItems.units.width mediaItems.units.height photos.category photos.mediaKey photos.state reworks.status').lean();
   const subBy = new Map(subs.map((s) => [String(s.site), s]));
   const reworkBy = new Set(subs.filter((s) => (s.reworks ?? []).some((r) => r.status === 'OPEN')).map((s) => String(s._id)));
   const projects = new Map((await Project.find({ _id: { $in: [...new Set(sites.map((s) => String(s.project)))] } }).select('code name client clientDetails requirementType targetDate status').lean()).map((p) => [String(p._id), p]));
@@ -273,7 +288,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
       siteCode: s.siteCode, shopName: shopDisplayName(s), dealerName: s.dealerName ?? null, district: s.district ?? null, location: s.location ?? null,
       address: [s.address1, s.address2, s.address3, s.pincode].filter(Boolean).join(', '), contactPerson: s.contactPerson ?? null, mobile: s.mobile ?? null,
       mediaTypes: items.map((i) => ({ name: i.name, quantity: i.quantity ?? 1 })), assignedAt: s.assignedToAt ?? null, expectedBy: project?.targetDate ?? null,
-      status, progress: shownPercent(status, m.percent), photoCount: ph.length, missing: m.missing.length, reworkOpen: reworkBy.has(String(sub?._id)), version: sub?.currentVersion ?? 0, submissionId: sub ? String(sub._id) : null,
+      status, progress: shownPercent(status, m.percent), photoCount: ph.length, missing: m.missing.length, reworkOpen: reworkBy.has(String(sub?._id)), correction: sub ? correctionCounts(sub as never) : { boards: 0, items: 0 }, version: sub?.currentVersion ?? 0, submissionId: sub ? String(sub._id) : null,
     };
   });
   if (q.status) rows = rows.filter((r) => r.status === q.status);
@@ -283,6 +298,12 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
 }
 
 /* ------------------------------------------------ one shop ------------------------------------------------ */
+
+function correctionBlock(sub: unknown) {
+  const sc = correctionScope(sub as never);
+  if (!sc) return null;
+  return { targets: sc.targets.map((t) => ({ reworkId: t.reworkId, mediaKey: t.mediaKey, unitKey: t.unitKey, unitId: t.unitId, stage: t.stage, version: t.version, photos: t.items.map((i) => ({ photoId: i.photoId, category: i.category, reason: i.reason })), fields: t.fields, measurement: t.measurement, draftMeasurement: t.draftMeasurement })) };
+}
 
 export async function shopDetail(actor: Actor, siteId: string) {
   const site = await mySite(actor, siteId);
@@ -299,7 +320,10 @@ export async function shopDetail(actor: Actor, siteId: string) {
   const versions = [...(sub?.versions ?? [])].sort((a, b) => b.version - a.version);
   const reviews = [...(sub?.reviews ?? [])].sort((a, b) => b.versionNo - a.versionNo || a.stage.localeCompare(b.stage));
   const reviewers = await nameMap(reviews.map((r) => r.reviewer));
-  const reworks = [...(sub?.reworks ?? [])].sort((a, b) => timeOf(b.createdAt) - timeOf(a.createdAt));
+  // Units a reviewer already sent back while the shop round is still open: shown (read only) so the phone is not stuck on "waiting for approval".
+  if (sub) await ensureReworkCards(sub);
+  const advisory = sub ? pendingUnitRework(sub as never) : null;
+  const reworks = [...(sub?.reworks ?? []), ...(advisory ? [advisory as never] : [])].sort((a, b) => timeOf(b.createdAt) - timeOf(a.createdAt));
   const requestedBy = await nameMap(reworks.map((r) => r.requestedBy));
   const reviewOf = photoReviews(photos, reworks as never, sub?.status, requestedBy);
   const status = displayStatus(sub, draftCount, m.missing.length === 0 && boardEvidenceProblems(boardRows).length === 0);
@@ -309,6 +333,8 @@ export async function shopDetail(actor: Actor, siteId: string) {
     siteId: String(site._id), siteCode: site.siteCode, shopName: shopDisplayName(site), dealerName: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null,
     address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null, salesManager: presentSalesManager(sub?.salesManager as never), gstNumber: sub?.gstNumber ?? '', gstCheck: sub?.gstCheck?.gstin && sub.gstCheck.gstin === sub.gstNumber ? sub.gstCheck : null,
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), expectedBy: project.targetDate ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
+    // Derived scope of the rework the phone may correct while the shop is still under review (never client input); `editable` stays as is.
+    correction: correctionBlock(sub),
     submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || (EDITABLE as string[]).includes(sub.status), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
     // `units` (additive): each physical board's own size / installation / answers, so the phone keeps "Different installations" after a save.
     mediaItems: items.map((i) => ({ ...presentItem(i), ...(i.units?.length ? { units: i.units.map((u) => ({ key: u.key, unitNo: u.unitNo, width: u.width ?? null, height: u.height ?? null, unit: u.unit ?? 'FT', installationType: u.installationType ?? null, answers: u.answers ?? [], notes: u.notes ?? '' })) } : {}), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
@@ -519,7 +545,13 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
-  assertEditable(sub.status);
+  // A locked shop accepts only photos that replace a photo a reviewer rejected (every photo of the request must).
+  let statuses = EDITABLE as string[];
+  let scoped = false;
+  if (!(EDITABLE as string[]).includes(sub.status)) {
+    if (metas.some((m) => !m.replaces)) assertEditable(sub.status);
+    for (const m of metas) ({ statuses, scoped } = editGate(sub, m.replaces));
+  }
   const cfg = await getConfig();
   validateFiles('RECCE_SHOP_PHOTO', files);
   // The photos are part of the shop's one document, so everything below is read from `sub` and written with one atomic update.
@@ -538,6 +570,13 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
     // The same picture may be stored for several angles (and boards) of one shop: one good view often serves more than one angle.
     // Only a RETRY of the same upload (same clientId) is stored once; that is handled above, not by comparing content.
     if (x.m.replaces && !sub.photos.some((p) => String(p._id) === String(x.m.replaces) && p.state === 'SUBMITTED')) throw AppError.badRequest('The photo to replace was not found');
+    // Any replacement stays on the rejected photo's own board (never moves evidence to another board or unit).
+    if (x.m.replaces) { const old = sub.photos.find((p) => String(p._id) === String(x.m.replaces))!; if ((old.mediaKey ?? '') !== (x.m.mediaKey ?? '') || (old.unitKey && x.m.unitKey && old.unitKey !== x.m.unitKey)) throw AppError.conflict('A replacement must stay on the same board as the rejected photo'); }
+    if (scoped) {
+      // A correction keeps the rejected photo's own place: same board, same angle. Nothing else can be added through this path.
+      const old = sub.photos.find((p) => String(p._id) === String(x.m.replaces))!;
+      if (old.category !== x.m.category || (old.mediaKey ?? '') !== (x.m.mediaKey ?? '') || (old.unitKey ?? '') !== (x.m.unitKey ?? '')) throw AppError.conflict('A correction must replace the rejected photo on the same board and angle');
+    }
   }
   if (!fresh.length) return shopDetail(actor, siteId); // every photo was already stored (a retry): nothing to add
   const project = await projectOf(site.project);
@@ -573,13 +612,13 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
     // One atomic push. It only lands while the shop is still open for edits and none of these clientIds was stored in the meantime
     // (the same photo sent twice at once): the second request finds nothing to match and is refused, so a photo is never stored twice.
     const sent = fresh.map((x) => x.m.clientId).filter((c): c is string => !!c);
-    const pushed = await RecceSubmission.updateOne({ _id: sub._id, status: { $in: EDITABLE }, 'photos.clientId': { $nin: sent } }, { $push: { photos: { $each: entries } } }, { runValidators: true });
+    const pushed = await RecceSubmission.updateOne({ _id: sub._id, status: { $in: statuses as never }, 'photos.clientId': { $nin: sent } }, { $push: { photos: { $each: entries } } }, { runValidators: true });
     if (!pushed.modifiedCount) throw AppError.conflict('These photos could not be saved: the shop was just submitted, or the same photo arrived twice at once. Reload and try again.');
   } catch (e) {
     await discardStoredFiles(stored);
     throw e;
   }
-  for (const d of entries) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: d.replaces ? 'PHOTO_REPLACED' : 'PHOTO_CAPTURED', mediaKey: (d.mediaKey as string) || undefined, photo: d._id as Types.ObjectId, changes: [{ field: 'category', oldValue: null, newValue: d.category }] });
+  for (const d of entries) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: d.replaces ? 'PHOTO_REPLACED' : 'PHOTO_CAPTURED', mediaKey: (d.mediaKey as string) || undefined, photo: d._id as Types.ObjectId, changes: [{ field: 'category', oldValue: null, newValue: d.category }, ...(d.replaces ? [{ field: 'replaces', oldValue: String(d.replaces), newValue: String(d._id) }, { field: 'angleNo', oldValue: null, newValue: d.angleNo ?? null }] : [])] });
   return shopDetail(actor, siteId);
 }
 
@@ -642,12 +681,13 @@ async function myPhoto(actor: Actor, siteId: string, photoId: string) {
 }
 
 /** Matches the shop while it is still open for edits and the photo is still a draft. */
-const draftPhotoOf = (subId: Types.ObjectId, photoId: Types.ObjectId) => ({ _id: subId, status: { $in: EDITABLE }, photos: { $elemMatch: { _id: photoId, state: 'DRAFT' } } });
+const draftPhotoOf = (subId: Types.ObjectId, photoId: Types.ObjectId, statuses: string[] = EDITABLE as string[]) => ({ _id: subId, status: { $in: statuses as never }, photos: { $elemMatch: { _id: photoId, state: 'DRAFT' } } });
 
 export async function patchPhoto(actor: Actor, siteId: string, photoId: string, input: z.infer<typeof photoPatch>) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
-  assertEditable(sub.status);
+  const gate = editGate(sub, photo.replaces);
   if (photo.state !== 'DRAFT') throw AppError.conflict('A submitted photo cannot be edited. Replace it with a new photo.');
+  if (gate.scoped && (input.mediaKey !== undefined || input.unitKey !== undefined || input.category !== undefined)) throw AppError.conflict('A correction photo keeps its board and angle');
   const lines = flatItems((await RecceSubmission.findById(sub._id).select('mediaItems').lean())?.mediaItems);
   if (input.mediaKey && !lines.some((i) => i.key === input.mediaKey)) throw AppError.badRequest('Unknown media type');
   // A board (unit) key must belong to the line the photo ends up on.
@@ -658,7 +698,7 @@ export async function patchPhoto(actor: Actor, siteId: string, photoId: string, 
   const toScope = angleScope({ mediaKey: input.mediaKey ?? photo.mediaKey, category: input.category ?? photo.category });
   if (toScope !== angleScope(photo)) set['photos.$.angleNo'] = (await reserveAngleNos(sub._id, sub.photos as never, toScope, 1))[0]!;
   if (Object.keys(set).length) {
-    const r = await RecceSubmission.updateOne(draftPhotoOf(sub._id, photo._id), { $set: set }, { runValidators: true });
+    const r = await RecceSubmission.updateOne(draftPhotoOf(sub._id, photo._id, gate.statuses), { $set: set }, { runValidators: true });
     if (!r.matchedCount) throw AppError.conflict('This photo can no longer be edited. Reload and try again.');
   }
   await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: 'DRAFT_SAVED', photo: photo._id, mediaKey: (input.mediaKey ?? photo.mediaKey) || undefined });
@@ -679,7 +719,7 @@ export async function reorderPhotos(actor: Actor, siteId: string, ids: string[])
 /** The marked copy (annotations burnt in by the phone) and the shapes. The original file is never touched. */
 export async function annotatePhoto(actor: Actor, siteId: string, photoId: string, input: z.infer<typeof annotationBody>, edited?: UploadedFile) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
-  assertEditable(sub.status);
+  const gate = editGate(sub, photo.replaces);
   if (photo.state !== 'DRAFT') throw AppError.conflict('A submitted photo cannot be edited. Replace it with a new photo.');
   let file: StoredFile | undefined;
   if (edited) {
@@ -691,7 +731,7 @@ export async function annotatePhoto(actor: Actor, siteId: string, photoId: strin
   let old: StoredFile | undefined;
   try {
     // The document as it was BEFORE this write tells which marked file this write replaced (two quick re-marks never leave an orphan).
-    const before = await RecceSubmission.findOneAndUpdate(draftPhotoOf(sub._id, photo._id), {
+    const before = await RecceSubmission.findOneAndUpdate(draftPhotoOf(sub._id, photo._id, gate.statuses), {
       $set: { 'photos.$.annotations': input.annotations, ...(file ? { 'photos.$.edited': file } : {}) },
       ...(clear ? { $unset: { 'photos.$.edited': '' } } : {}),
     }, { projection: { photos: { $elemMatch: { _id: photo._id } } } }).lean();
@@ -712,10 +752,10 @@ export async function annotatePhoto(actor: Actor, siteId: string, photoId: strin
  */
 export async function deletePhoto(actor: Actor, siteId: string, photoId: string, reason?: string) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
-  assertEditable(sub.status);
+  const gate = editGate(sub, photo.state === 'DRAFT' ? photo.replaces : undefined); // a locked shop: only a draft that answers a rejected photo
   if (photo.state === 'DRAFT') {
     if (String(photo.uploadedBy) !== actor.id) throw AppError.forbidden('Only the person who uploaded a draft photo can delete it');
-    const gone = await RecceSubmission.updateOne(draftPhotoOf(sub._id, photo._id), { $pull: { photos: { _id: photo._id, state: 'DRAFT' } } });
+    const gone = await RecceSubmission.updateOne(draftPhotoOf(sub._id, photo._id, gate.statuses), { $pull: { photos: { _id: photo._id, state: 'DRAFT' } } });
     if (!gone.modifiedCount) throw AppError.conflict('This photo was already changed. Reload and try again.');
     for (const f of [photo.original, photo.edited] as unknown as (StoredFile | undefined)[]) if (f?.key) await eraseStoredFile(f, actor, { entity: 'RecceSubmission', id: sub._id });
     await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: 'PHOTO_DELETED', photo: photo._id, mediaKey: photo.mediaKey ?? undefined, reason, changes: [{ field: 'category', oldValue: photo.category, newValue: null }] });
@@ -843,10 +883,35 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
 
 /* ------------------------------------------------ version history (field user's own shops) ------------------------------------------------ */
 
+/** Resubmits only the corrected (replaced) photos of units a reviewer sent back, while the rest of the shop stays under review. */
+export async function submitCorrection(actor: Actor, siteId: string, unitKey?: string) {
+  const site = await mySite(actor, siteId);
+  await assertProjectOpen(site.project);
+  const sub = await ensureSubmission(actor, site);
+  if (!correctionScope(sub)) assertEditable(sub.status);
+  const out = await resubmitCorrection(actor, sub._id, unitKey);
+  for (const { m, u } of out.sentBack) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: 'REWORK_SUBMITTED', mediaKey: m.mediaKey, version: u.currentVersion, changes: [{ field: 'unit', oldValue: null, newValue: u.unitId }] });
+  return shopDetail(actor, siteId);
+}
+
+/** Saves the corrected measurement of a board whose rework asked for it (shop stays locked; only the named fields). */
+export async function saveMeasurementCorrection(actor: Actor, siteId: string, body: unknown) {
+  const site = await mySite(actor, siteId);
+  await assertProjectOpen(site.project);
+  const sub = await ensureSubmission(actor, site);
+  await saveCorrectionMeasurement(actor, sub._id, correctionMeasurementBody.parse(body));
+  return shopDetail(actor, siteId);
+}
+
 export async function myVersions(actor: Actor, siteId: string) {
   const site = await mySite(actor, siteId);
   const sub = await RecceSubmission.findOne({ site: site._id }).select('_id').lean();
   return sub ? versionHistory(sub._id) : [];
+}
+export async function myUnitVersions(actor: Actor, siteId: string) {
+  const site = await mySite(actor, siteId);
+  const sub = await RecceSubmission.findOne({ site: site._id }).select('_id').lean();
+  return sub ? unitVersionHistory(sub._id) : { shopVersion: 0, units: [] };
 }
 export async function myCompare(actor: Actor, siteId: string, q: z.infer<typeof compareQuery>) {
   const site = await mySite(actor, siteId);
