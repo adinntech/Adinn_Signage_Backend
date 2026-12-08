@@ -7,6 +7,7 @@ import { recordAudit } from '../audit/audit.service';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { Suspense, SuspenseBalance } from './suspense.model';
+import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
 
 /* ---------- money: integer paise inside, rupees (2 decimals max) outside ---------- */
 export const toPaise = (rupees: number) => Math.round(rupees * 100);
@@ -48,11 +49,22 @@ export async function balanceRevision(userId: string): Promise<number> {
   return b!.revision;
 }
 
+/** Open bills (waiting for review or settlement) of one person, per project, in paise. Rejected and settled bills are not counted. */
+async function openBillsByProject(userId: string, projectId?: string) {
+  const match: Record<string, unknown> = { user: new Types.ObjectId(userId), status: { $in: OPEN_BILL_STATUSES } };
+  if (projectId) match.project = new Types.ObjectId(projectId);
+  const agg = (await RecceBill.aggregate([{ $match: match }, { $group: { _id: '$project', paise: { $sum: '$amountPaise' }, count: { $sum: 1 } } }])) as { _id: Types.ObjectId; paise: number; count: number }[];
+  return new Map(agg.map((a) => [String(a._id), { paise: a.paise, count: a.count }]));
+}
+/** "Submitted Bills & Amount": additive keys, never part of settled or outstanding until a bill is settled. */
+const billKeys = (b: { paise: number; count: number } | undefined) => ({ submittedBillsAmount: toRupees(b?.paise ?? 0), submittedBillsCount: b?.count ?? 0 });
+
 /** One person's suspense: totals, and project-wise (open allocations only; a closed one carries no money). */
 export async function summaryFor(userId: string) {
-  const [rows, revision] = await Promise.all([
+  const [rows, revision, bills] = await Promise.all([
     Suspense.find({ user: userId, status: { $in: ['PENDING_ISSUE', 'ISSUED'] } }).sort({ allocatedAt: -1, _id: -1 }).lean() as unknown as Promise<Row[]>,
     balanceRevision(userId),
+    openBillsByProject(userId),
   ]);
   const projects = await Project.find({ _id: { $in: [...new Set(rows.map((r) => String(r.project)))] } }).select('name code').lean();
   const info = new Map(projects.map((p) => [String(p._id), p]));
@@ -73,12 +85,15 @@ export async function summaryFor(userId: string) {
     ...e, issued: toRupees(paise.issued), outstanding: toRupees(paise.outstanding), pendingIssue: toRupees(paise.pending),
     /** What this project holds for the person in total (outstanding + not yet issued): the figure to show against the project. */
     amount: toRupees(paise.outstanding + paise.pending),
+    ...billKeys(bills.get(e.projectId)),
   }));
   const outstanding = rows.reduce((n, r) => n + outstandingOf(r), 0);
   const pending = rows.reduce((n, r) => n + pendingOf(r), 0);
   return {
     outstanding: toRupees(outstanding), pendingIssue: toRupees(pending), projectCount: projectsOut.length,
     shopCount: projectsOut.reduce((n, p) => n + p.shops, 0), balanceRevision: revision, projects: projectsOut,
+    // Bills waiting for review / settlement, every project of the person (also one whose suspense is already closed).
+    ...billKeys([...bills.values()].reduce((a, b) => ({ paise: a.paise + b.paise, count: a.count + b.count }), { paise: 0, count: 0 })),
     _paise: { outstanding, pending },
   };
 }
@@ -149,6 +164,7 @@ export async function myProject(actor: Actor, projectId: string) {
   return {
     projectId, shops: open.reduce((n, r) => n + r.shopCount, 0), estimated: sum((r) => r.estimatedPaise), allocated: sum((r) => r.amountPaise),
     issued: sum((r) => r.issuedPaise), settled: sum((r) => r.settledPaise), returned: sum((r) => r.returnedPaise), outstanding: sum(outstandingOf), pendingIssue: sum(pendingOf),
+    ...billKeys((await openBillsByProject(actor.id, projectId)).get(projectId)),
     allocations: rows.map(view),
   };
 }
@@ -242,6 +258,48 @@ export async function syncLegSuspense(i: { projectId: string; legKey: string; le
     await recordAudit({ actor: i.actor, action: 'SUSPENSE_ALLOCATE', entity: 'Suspense', entityId: doc._id, project: i.projectId, reason: `₹${toRupees(paise)} (estimated cost) for ${i.legName}` });
   }
   for (const u of touched) await touch(new Types.ObjectId(u));
+}
+
+/**
+ * Settles an approved expense bill of an in-house person against the suspense of that project: the oldest ISSUED allocation
+ * first, split over the next ones when needed. Uses the same outstanding rule as `settle` (issued - settled - returned) and
+ * refuses (409) an amount larger than what is still outstanding, so outstanding never goes below zero.
+ * Every allocation is changed with compare-and-set; if one of them changed meanwhile, the parts already applied are put back
+ * and the call fails (409), so a bill is either settled in full or not at all.
+ */
+export async function settleFromBill(i: { userId: string; projectId: string; paise: number; ref: string; actor: Actor }) {
+  if (!Number.isInteger(i.paise) || i.paise <= 0) throw AppError.badRequest('Invalid bill amount');
+  const rows = (await Suspense.find({ user: i.userId, project: i.projectId, status: 'ISSUED' }).sort({ allocatedAt: 1, _id: 1 }).lean()) as unknown as Row[];
+  const available = rows.reduce((n, r) => n + outstandingOf(r), 0);
+  if (i.paise > available) {
+    throw new AppError(409, 'BILL_EXCEEDS_OUTSTANDING', `The bill (₹${toRupees(i.paise)}) is more than the outstanding suspense of this project (₹${toRupees(available)})`, { outstanding: toRupees(available), bill: toRupees(i.paise) });
+  }
+  const applied: { suspense: Types.ObjectId; paise: number; wasSettledPaise: number }[] = [];
+  let left = i.paise;
+  const now = new Date();
+  try {
+    for (const r of rows) {
+      if (left <= 0) break;
+      const take = Math.min(left, outstandingOf(r));
+      if (take <= 0) continue;
+      const done = take === outstandingOf(r);
+      const res = await Suspense.updateOne(
+        { _id: r._id, status: 'ISSUED', settledPaise: r.settledPaise, returnedPaise: r.returnedPaise },
+        { $inc: { settledPaise: take }, $set: { settledBy: i.actor.id, settledAt: now, ...(done ? { status: 'SETTLED' } : {}) }, $push: { history: { by: i.actor.id, action: done ? 'SETTLED' : 'PART_SETTLED', note: `bill ${i.ref}: expense ₹${toRupees(take)}` } } },
+      );
+      if (!res.modifiedCount) throw AppError.conflict('The suspense changed while settling. Reload and try again');
+      applied.push({ suspense: r._id, paise: take, wasSettledPaise: r.settledPaise });
+      left -= take;
+    }
+  } catch (e) {
+    for (const a of applied) {
+      await Suspense.updateOne({ _id: a.suspense }, { $inc: { settledPaise: -a.paise }, $set: { status: 'ISSUED' }, $push: { history: { by: i.actor.id, action: 'SETTLE_REVERTED', note: `bill ${i.ref}` } } }).catch((err) => console.error('suspense revert failed', { suspense: String(a.suspense) }, err));
+    }
+    throw e;
+  }
+  await touch(new Types.ObjectId(i.userId));
+  await recordAudit({ actor: i.actor, action: 'SUSPENSE_SETTLE', entity: 'Suspense', entityId: applied[0]!.suspense, project: i.projectId, reason: `bill ${i.ref}: expense ₹${toRupees(i.paise)}` });
+  return applied.map((a) => ({ suspense: a.suspense, paise: a.paise }));
 }
 
 /** Compensation when the shop assignment fails after the record was written: no orphan suspense. */

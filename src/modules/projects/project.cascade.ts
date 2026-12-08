@@ -9,6 +9,7 @@ import { BoardOption } from '../boards/boardOption.model';
 import { CostPlan } from '../costing/costing.model';
 import { Expense } from '../expenses/expense.model';
 import { Suspense } from '../suspense/suspense.model';
+import { RecceBill } from '../recce-bills/recceBill.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
 import { ConnectChannel, ConnectMessage } from '../connect/connect.model';
@@ -32,6 +33,7 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'Cost plans', model: CostPlan, field: 'project' },
   { name: 'Expense claims', model: Expense, field: 'project' },
   { name: 'In-house suspense', model: Suspense, field: 'project' },
+  { name: 'In-house recce bills', model: RecceBill, field: 'project' },
   { name: 'Recce trip claims', model: RecceTrip, field: 'project' },
   { name: 'Vendor recce costs', model: VendorRecceCost, field: 'project' },
   { name: 'Requirements', model: Requirement, field: 'project' },

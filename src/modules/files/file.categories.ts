@@ -35,6 +35,8 @@ export const FILE_CATEGORIES = [
   'RECCE_REVIEW_VOICE_NOTE',
   'RECCE_REPORT_PDF',
   'RECCE_SALES_CARD',
+  'RECCE_BILL',
+  'RECCE_BILL_VOICE_NOTE',
 ] as const;
 export type FileCategory = (typeof FILE_CATEGORIES)[number];
 
@@ -106,6 +108,9 @@ export const CATEGORY_RULES: Record<FileCategory, CategoryRule> = {
   RECCE_REPORT_PDF: { folder: (c, p) => `Recce_Review/${c}/${p}/Reports`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: ['document'], evidence: true, standalone: true },
   // The sales manager's visiting card of one shop (supporting contact document, NOT site evidence). Kept on the submission (`salesManager.card`).
   RECCE_SALES_CARD: { folder: (c, p) => `Recce_Review/${c}/${p}/Sales_Card`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: IMAGES, evidence: false, standalone: true },
+  // In-house recce daily expense bills (picture or PDF) and their optional voice notes. Kept on the RecceBill versions; never erased.
+  RECCE_BILL: { folder: (c, p) => `Recce/${c}/${p}/Bills`, write: 'field:execute', read: ['sites:read'], kinds: ['image', 'document'], evidence: true, standalone: true },
+  RECCE_BILL_VOICE_NOTE: { folder: (c, p) => `Recce/${c}/${p}/Bills/Voice_Notes`, write: 'field:execute', read: ['sites:read'], kinds: ['audio'], evidence: true, standalone: true },
   TEMPLATE_COMPANY_PROFILE: { folder: () => 'BD/Templates/Company_Profile', write: 'templates:manage', read: ['sales:read', 'templates:manage'], kinds: ['document'], evidence: false, standalone: true },
 };
 
@@ -136,6 +141,8 @@ export const SECTION_LABEL: Record<FileCategory, string> = {
   RECCE_REVIEW_VOICE_NOTE: 'Recce - Review Voice Notes',
   RECCE_REPORT_PDF: 'Recce - Report PDFs',
   RECCE_SALES_CARD: 'Recce - Sales Manager Visiting Cards',
+  RECCE_BILL: 'Recce - Expense Bills',
+  RECCE_BILL_VOICE_NOTE: 'Recce - Expense Bill Voice Notes',
 };
 
 const EXT_KIND: Record<string, FileKind> = {
