@@ -1,6 +1,7 @@
 import mongoose from 'mongoose';
 import { env } from '../../config/env';
 import { GstDetail } from './gstDetail.model';
+import { decodeGstin, isValidGstin } from '../../common/gst';
 
 /** What the GST lookup returns for one GST number (the names the CRM uses, not the provider's). */
 export interface GstDetails {
@@ -81,7 +82,9 @@ export type GstCheck = {
 };
 
 export async function checkGstForField(gstin: string): Promise<GstCheck> {
-  const base = { gstin, legalName: null, tradeName: null, status: null, stateName: null, checkedAt: new Date().toISOString() };
+  // What the number itself says (state, PAN, holder type): shown even when no source knows the company.
+  const k = decodeGstin(gstin);
+  const base = { gstin, legalName: null, tradeName: null, status: null, stateName: k.stateName ? `${k.stateName} (${k.stateCode})` : null, pan: k.pan, entityType: k.businessType, checkedAt: new Date().toISOString() };
   const r = await lookupGst(gstin);
   if (!r.available) return { ...base, state: 'UNAVAILABLE', message: 'GST lookup is not set up on the server.' };
   if (!r.details) return { ...base, state: /not found/i.test(r.error) ? 'NOT_FOUND' : 'UNAVAILABLE', message: r.error };
@@ -144,4 +147,38 @@ export async function lookupGst(gstin: string): Promise<GstLookup> {
   if (cache.size >= CACHE_MAX) cache.delete(cache.keys().next().value as string);
   cache.set(gstin, { at: Date.now(), details });
   return { available: true, details, error: null };
+}
+
+/** The short answer most screens need for a GST number: is it valid, and whose is it. */
+export type GstQuick = {
+  gstin: string;
+  /** The number is well formed and ends with the right check character (worked out here, nothing is called). */
+  valid: boolean;
+  /** Read from the number itself (no lookup): e.g. 'Tamil Nadu (33)', the PAN and 'Individual / proprietor'. Null when the number is not valid. */
+  state: string | null;
+  pan: string | null;
+  businessType: string | null;
+  /** The registered (legal) name, or the trade name; null when no source knows this number (no key / not in our records / not found). */
+  companyName: string | null;
+  /** "Active", "Cancelled"... when a source knows it. */
+  status: string | null;
+  source: 'LOCAL' | 'PORTAL' | null;
+  message: string | null;
+};
+
+/**
+ * One function for 'is this GST number valid, and what is the company name'. A wrong number answers at once and costs no lookup;
+ * a right-looking one is looked up (own records first, then the paid provider). Never throws.
+ */
+export async function gstQuickCheck(raw: string): Promise<GstQuick> {
+  const gstin = String(raw ?? '').trim().toUpperCase().replace(/s+/g, '');
+  const none = { companyName: null, status: null, source: null, state: null, pan: null, businessType: null } as const;
+  if (!isValidGstin(gstin)) return { gstin, valid: false, ...none, message: gstin.length === 15 ? 'Wrong check character: this GST number does not exist.' : 'A GST number has 15 characters.' };
+  const k = decodeGstin(gstin);
+  const own = { state: k.stateName ? `${k.stateName} (${k.stateCode})` : k.stateCode, pan: k.pan, businessType: k.businessType };
+  const r = await lookupGst(gstin).catch(() => null);
+  if (!r || !r.available) return { gstin, valid: true, ...none, ...own, message: 'Number is well formed; company name lookup is not set up.' };
+  if (!r.details) return { gstin, valid: true, ...none, ...own, message: r.error };
+  const d = r.details;
+  return { gstin, valid: true, ...own, businessType: d.constitution ?? own.businessType, companyName: d.legalName ?? d.tradeName, status: d.status, source: r.local ? 'LOCAL' : 'PORTAL', message: null };
 }

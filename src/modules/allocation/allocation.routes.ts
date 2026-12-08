@@ -28,6 +28,7 @@ const P = '/projects/:projectId/allocation';
 export const allocationRouter = Router();
 allocationRouter.get(P, ...read, asyncHandler(async (req, res) => ok(res, await svc.getOverview(pid(req)))));
 allocationRouter.get(`${P}/shops`, ...read, asyncHandler(async (req, res) => { const r = await svc.listAllocation(pid(req), svc.listQuery.parse(req.query)); ok(res, r.items, r.meta); }));
+allocationRouter.get(`${P}/inhouse-logins`, ...write, asyncHandler(async (_req, res) => ok(res, await svc.inhouseLogins())));
 allocationRouter.get(`${P}/map`, ...read, asyncHandler(async (req, res) => ok(res, await svc.mapPoints(pid(req)))));
 allocationRouter.put(`${P}/origin`, ...write, asyncHandler(async (req, res) => ok(res, await svc.setOrigin(pid(req), svc.originBody.parse(req.body), actorOf(req)))));
 allocationRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assign(pid(req), svc.assignBody.parse(req.body), actorOf(req)))));
