@@ -35,7 +35,7 @@ export async function defaultScenario(projectId: string): Promise<Scenario> {
 }
 
 // ---- 1. upload & parse ----
-export async function uploadSheet(projectId: string, file: { buffer: Buffer; originalname: string; size: number }, actor: Actor) {
+export async function uploadSheet(projectId: string, file: { buffer: Buffer; originalname: string; size: number }, actor: Actor, sourceFileId?: string) {
   await requireProject(projectId);
   await assertNotCancelled(projectId);
   const parsed = await parseWorkbook(file.buffer, file.originalname);
@@ -43,13 +43,28 @@ export async function uploadSheet(projectId: string, file: { buffer: Buffer; ori
   const mapping = autoMap(parsed.headers);
   const batch = await ImportBatch.create({
     project: projectId, fileName: file.originalname.slice(0, 200), fileSize: file.size, sheetName: parsed.sheetName,
-    headers: parsed.headers, mapping, scenario, totalRows: parsed.rows.length, createdBy: actor.id,
+    headers: parsed.headers, mapping, scenario, totalRows: parsed.rows.length, createdBy: actor.id, sourceFileId,
   });
+  // Extracting the same project file again starts from what was already corrected, not from the untouched sheet.
+  const carried = sourceFileId ? await previousEdits(projectId, sourceFileId, String(batch._id)) : new Map<number, { overrides: unknown; edits: unknown[] }>();
   for (let i = 0; i < parsed.rows.length; i += CHUNK) {
-    await ImportRow.insertMany(parsed.rows.slice(i, i + CHUNK).map((r) => ({ batch: batch._id, rowNumber: r.rowNumber, raw: r.raw })), { ordered: false });
+    await ImportRow.insertMany(parsed.rows.slice(i, i + CHUNK).map((r) => ({ batch: batch._id, rowNumber: r.rowNumber, raw: r.raw, ...(carried.get(r.rowNumber) ?? {}) })), { ordered: false });
   }
   const sample = parsed.rows.slice(0, 8);
   return { batch: batch.toObject(), suggestedMapping: mapping, sample, problems: validateMapping(mapping, scenario), sheets: parsed.sheets };
+}
+
+/** The corrections (values + history) typed in the most recent earlier import of this same project file, by sheet row number. */
+async function previousEdits(projectId: string, sourceFileId: string, exceptBatch: string) {
+  const out = new Map<number, { overrides: unknown; edits: unknown[] }>();
+  const batches = await ImportBatch.find({ project: projectId, sourceFileId, _id: { $ne: exceptBatch }, status: { $ne: 'DISCARDED' } }).sort({ createdAt: -1 }).select('_id').lean();
+  for (const b of batches) {
+    const rows = await ImportRow.find({ batch: b._id, overrides: { $exists: true, $ne: null } }).select('rowNumber overrides edits').lean();
+    if (!rows.length) continue;
+    for (const r of rows) out.set(r.rowNumber, { overrides: r.overrides, edits: (r.edits ?? []) as unknown[] });
+    break;
+  }
+  return out;
 }
 
 /**
@@ -70,7 +85,7 @@ async function uploadFromHandoverFile(projectId: string, fileId: string, actor: 
   if (!file) throw AppError.notFound('That file is not an attachment of this project');
   const { name, content } = await readStoredFile(file);
   if (!/.(xlsx|csv)$/i.test(name)) throw AppError.badRequest('Only Excel (.xlsx) or CSV files can be extracted');
-  return uploadSheet(projectId, { buffer: content, originalname: name, size: content.length }, actor);
+  return uploadSheet(projectId, { buffer: content, originalname: name, size: content.length }, actor, fileId);
 }
 
 export async function uploadFromProjectFile(projectId: string, fileId: string, actor: Actor) {
@@ -82,7 +97,7 @@ export async function uploadFromProjectFile(projectId: string, fileId: string, a
   const chunks: Buffer[] = [];
   for await (const c of stream as AsyncIterable<Buffer | string>) chunks.push(typeof c === 'string' ? Buffer.from(c) : c);
   const buffer = Buffer.concat(chunks);
-  return uploadSheet(projectId, { buffer, originalname: name, size: buffer.length }, actor);
+  return uploadSheet(projectId, { buffer, originalname: name, size: buffer.length }, actor, fileId);
 }
 
 // ---- 2. apply mapping + validate ----
@@ -99,9 +114,10 @@ function rawFor(raw: Record<string, string>, mapping: Mapping) {
 }
 
 interface Evaluated { state: 'VALID' | 'WARNING' | 'ERROR'; mapped: Record<string, unknown>; extra: Record<string, string>; errors: RowIssue[]; warnings: RowIssue[] }
-function evaluate(raw: Record<string, string>, mapping: Mapping, scenario: Scenario, unit: Unit): Evaluated {
+function evaluate(raw: Record<string, string>, mapping: Mapping, scenario: Scenario, unit: Unit, overrides?: Record<string, unknown> | null): Evaluated {
   const { out, extra } = rawFor(raw, mapping);
-  const n = normalise(out, { scenario, defaultUnit: unit });
+  // What the person corrected in the review step wins over the sheet value, every time the rows are evaluated again.
+  const n = normalise({ ...out, ...(overrides ?? {}) } as never, { scenario, defaultUnit: unit });
   const state = n.errors.length ? 'ERROR' : n.warnings.length ? 'WARNING' : 'VALID';
   return { state, mapped: n.value as Record<string, unknown>, extra, errors: n.errors, warnings: n.warnings };
 }
@@ -113,10 +129,30 @@ const importableFilter = (batchId: string, policy: string): Record<string, unkno
 
 async function existingKeys(projectId: string) {
   // Worked out from the stored fields (not the stored dupKey) so shops imported under the older rule are still recognised.
-  const rows = await Site.find({ project: projectId, deletedAt: null }).select('shopName dealerName location mobile').lean();
+  const rows = await Site.find({ project: projectId, deletedAt: null }).sort({ seq: 1 }).select('shopName dealerName location mobile siteCode importBatch sourceRow').lean();
+  const files = new Map((await ImportBatch.find({ project: projectId }).select('fileName').lean()).map((b) => [String(b._id), b.fileName ?? '']));
   const byKey = new Map<string, string>();
-  for (const r of rows) for (const k of dupKeysOf(r as never)) if (!byKey.has(k)) byKey.set(k, String(r._id));
-  return { byKey };
+  const label = new Map<string, string>();
+  for (const r of rows) {
+    label.set(String(r._id), `${r.siteCode ?? ''} ${r.shopName || r.dealerName || ''}`.trim());
+    // The row this shop came from in its sheet: the same row of the same file is the same shop, even after its name or mobile was corrected.
+    const file = r.importBatch ? files.get(String(r.importBatch)) : '';
+    const src = file && r.sourceRow ? [sourceKey(file, r.sourceRow)] : [];
+    for (const k of [...src, ...dupKeysOf(r as never)]) if (!byKey.has(k)) byKey.set(k, String(r._id));
+  }
+  return { byKey, label };
+}
+
+/** Identity of a sheet row: file name + row number. Put first in a row's keys so it wins over a mobile / name match. */
+const sourceKey = (fileName: string, rowNumber: number) => `src:${fileName}#${rowNumber}`;
+const rowKeys = (fileName: string | undefined, rowNumber: number, v: unknown) => [...(fileName ? [sourceKey(fileName, rowNumber)] : []), ...dupKeysOf(v as never)];
+
+/** Says exactly which shop already holds the number / name, and which of the two matched. */
+function existingMessage(keys: string[], id: string, byKey: Map<string, string>, label: Map<string, string>) {
+  const k = keys.find((x) => byKey.get(x) === id) ?? '';
+  if (k.startsWith('src:')) return `This row of the file was already imported as ${label.get(id) || 'a shop'}`;
+  const why = k.startsWith('mob:') ? `Mobile ${k.slice(4)} is already used by` : 'Same shop + dealer + location as';
+  return `${why} ${label.get(id) || 'a shop'} in this project`;
 }
 
 export async function previewImport(projectId: string, batchId: string, body: z.infer<typeof previewBody>) {
@@ -128,18 +164,18 @@ export async function previewImport(projectId: string, batchId: string, body: z.
   const problems = validateMapping(mapping, scenario);
   if (problems.length) throw AppError.badRequest('Column mapping is incomplete', problems.map((message) => ({ path: 'mapping', message })));
 
-  const { byKey } = await existingKeys(projectId);
+  const { byKey, label } = await existingKeys(projectId);
   const seenKey = new Map<string, number>();
   const summary = { valid: 0, warning: 0, error: 0, duplicates: 0, skipped: 0 };
   const ops: any[] = [];
 
   const cursor = ImportRow.find({ batch: batchId }).sort({ rowNumber: 1 }).lean().cursor();
   for await (const row of cursor) {
-    const e = evaluate(row.raw as Record<string, string>, mapping, scenario, body.defaultUnit);
+    const e = evaluate(row.raw as Record<string, string>, mapping, scenario, body.defaultUnit, row.overrides as Record<string, unknown> | undefined);
     let dup: { type: 'FILE' | 'EXISTING'; ref: string } | null = null;
     const warnings = [...e.warnings];
-    const keys = dupKeysOf(e.mapped as never);
-    const dupKey = keys.join(' ');
+    const keys = rowKeys(batch.fileName ?? undefined, row.rowNumber, e.mapped);
+    const dupKey = dupKeysOf(e.mapped as never).join(' ');
     const inFileRow = keys.map((k) => seenKey.get(k)).find((n) => n !== undefined);
     if (inFileRow !== undefined) {
       dup = { type: 'FILE', ref: String(inFileRow) };
@@ -149,7 +185,7 @@ export async function previewImport(projectId: string, batchId: string, body: z.
       const existing = keys.map((k) => byKey.get(k)).find(Boolean);
       if (existing) {
         dup = { type: 'EXISTING', ref: existing };
-        warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: 'Same mobile number, or same shop + dealer + location, already in this project' });
+        warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: existingMessage(keys, existing, byKey, label) });
       }
     }
     const state = e.errors.length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID';
@@ -182,25 +218,67 @@ export async function listRows(projectId: string, batchId: string, q: z.infer<ty
 }
 
 /** Inline fix of a staged row: edits the normalised values, re-validates, keeps duplicate flags. */
-export async function patchRow(projectId: string, batchId: string, rowId: string, body: z.infer<typeof rowPatch>) {
+/**
+ * Works the duplicate flags out again for the whole staged file, in sheet order, from the values as they are NOW (after edits).
+ * Keeps the review numbers equal to what the commit will really do (a typed mobile number can make a row a duplicate).
+ */
+async function reflagDuplicates(projectId: string, batchId: string, fileName?: string) {
+  const { byKey, label } = await existingKeys(projectId);
+  const seenKey = new Map<string, number>();
+  const ops: any[] = [];
+  const cursor = ImportRow.find({ batch: batchId }).sort({ rowNumber: 1 }).lean().cursor();
+  for await (const row of cursor) {
+    const keys = rowKeys(fileName, row.rowNumber, row.mapped ?? {});
+    let dup: { type: 'FILE' | 'EXISTING'; ref: string } | null = null;
+    const inFileRow = keys.map((k) => seenKey.get(k)).find((n) => n !== undefined);
+    if (inFileRow !== undefined) dup = { type: 'FILE', ref: String(inFileRow) };
+    else {
+      for (const k of keys) seenKey.set(k, row.rowNumber);
+      const existing = keys.map((k) => byKey.get(k)).find(Boolean);
+      if (existing) dup = { type: 'EXISTING', ref: existing };
+    }
+    const warnings = ((row.warnings ?? []) as RowIssue[]).filter((w) => !String(w.code).startsWith('DUPLICATE_'));
+    if (dup?.type === 'FILE') warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same mobile number, or same shop + dealer + location, as row ${dup.ref} in this file` });
+    if (dup?.type === 'EXISTING') warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: existingMessage(keys, dup.ref, byKey, label) });
+    const state = (row.errors ?? []).length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID';
+    const dupKey = dupKeysOf((row.mapped ?? {}) as never).join(' ');
+    if (state === row.state && dupKey === row.dupKey && (dup?.type ?? null) === (row.dup?.type ?? null) && (dup?.ref ?? null) === (row.dup?.ref ?? null)) continue;
+    ops.push({ updateOne: { filter: { _id: row._id }, update: { $set: { warnings, state, dupKey, dup } } } });
+    if (ops.length >= CHUNK) await ImportRow.bulkWrite(ops.splice(0));
+  }
+  if (ops.length) await ImportRow.bulkWrite(ops);
+}
+
+export async function patchRow(projectId: string, batchId: string, rowId: string, body: z.infer<typeof rowPatch>, actor?: Actor) {
   const batch = await getBatch(projectId, batchId);
   if (['COMMITTING', 'COMMITTED'].includes(batch.status)) throw AppError.conflict('This import is already committed');
   const row = await ImportRow.findOne({ _id: rowId, batch: batchId });
   if (!row) throw AppError.notFound('Row not found');
   if (body.skipped !== undefined) row.skipped = body.skipped;
   if (body.mapped) {
-    const merged = { ...(row.mapped as Record<string, unknown>), ...body.mapped } as Record<string, unknown>;
+    const before = (row.mapped ?? {}) as Record<string, unknown>;
+    const merged = { ...before, ...body.mapped } as Record<string, unknown>;
     const n = normalise(merged as never, { scenario: batch.scenario as Scenario, defaultUnit: batch.defaultUnit as Unit });
     const warnings = [...n.warnings];
     const dupKey = dupKeysOf(n.value as never).join(' ');
     let dup = row.dup?.type && row.dup.type !== 'DEALER' ? { type: row.dup.type, ref: row.dup.ref ?? '' } : null;
-    if (dup && dupKey !== row.dupKey) dup = null; // identity changed: re-evaluated on commit
-    if (dup?.type === 'FILE') warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Duplicate of row ${dup.ref} in this file` });
-    if (dup?.type === 'EXISTING') warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: 'Already exists in this project' });
+    if (dup && dupKey !== row.dupKey) dup = null; // identity changed: the flags are worked out again for the whole file below
     row.set({ mapped: n.value, errors: n.errors, warnings, state: n.errors.length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID', dupKey, dup });
     row.markModified('mapped');
+    // Remember the typed value (kept when the columns are mapped again or the same file is extracted again) and who changed what.
+    const overrides = { ...((row.overrides ?? {}) as Record<string, unknown>), ...body.mapped };
+    row.set('overrides', overrides);
+    row.markModified('overrides');
+    for (const [field, to] of Object.entries(body.mapped)) {
+      const from = before[field] === undefined || before[field] === null ? '' : String(before[field]);
+      const next = to === undefined || to === null ? '' : String(to);
+      if (from === next) continue;
+      row.edits.push({ field, from, to: next, at: new Date(), by: actor?.id as never });
+    }
   }
   await row.save();
+  if (body.mapped) await reflagDuplicates(projectId, batchId, batch.fileName ?? undefined);
+  const fresh = await ImportRow.findById(rowId);
   const [valid, warning, error, skipped, duplicates] = await Promise.all([
     ImportRow.countDocuments({ batch: batchId, state: 'VALID' }), ImportRow.countDocuments({ batch: batchId, state: 'WARNING' }),
     ImportRow.countDocuments({ batch: batchId, state: 'ERROR' }), ImportRow.countDocuments({ batch: batchId, skipped: true }),
@@ -209,7 +287,7 @@ export async function patchRow(projectId: string, batchId: string, rowId: string
   const importable = await ImportRow.countDocuments(importableFilter(batchId, batch.duplicatePolicy ?? 'skip'));
   batch.summary = { valid, warning, error, skipped, duplicates, importable } as never;
   await batch.save();
-  return { row: row.toObject(), summary: batch.summary };
+  return { row: (fresh ?? row).toObject(), summary: batch.summary };
 }
 
 // ---- 3. commit ----
@@ -239,8 +317,8 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
       // Re-validate: rows may have been edited after preview.
       const n = normalise(row.mapped as never, { scenario, defaultUnit: locked.defaultUnit as Unit });
       if (n.errors.length) { errorRows++; continue; }
-      const keys = dupKeysOf(n.value as never);
-      const dupKey = keys[0] ?? '';
+      const keys = rowKeys(locked.fileName ?? undefined, row.rowNumber, n.value);
+      const dupKey = dupKeysOf(n.value as never)[0] ?? '';
       const inFile = keys.some((k) => seen.has(k));
       const existingId = keys.map((k) => byKey.get(k)).find(Boolean);
       keys.forEach((k) => seen.add(k));
@@ -288,7 +366,12 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
     const result = { created, updated, skippedRows, errorRows };
     locked.set({ status: 'COMMITTED', result, committedAt: new Date() });
     await locked.save();
-    await recordAudit({ actor, action: 'IMPORT_SITES', entity: 'ImportBatch', entityId: locked._id, project: projectId, reason: `${locked.fileName}: ${created} created, ${updated} updated, ${skippedRows} skipped, ${errorRows} with errors` });
+    // Corrections typed in the review step, listed in plain words so the activity timeline shows what was changed.
+    const edited = await ImportRow.find({ batch: batchId, 'edits.0': { $exists: true } }).sort({ rowNumber: 1 }).select('rowNumber edits').lean();
+    const editNote = edited.length
+      ? `. Edited before import: ${edited.slice(0, 8).map((r) => `row ${r.rowNumber} (${(r.edits ?? []).map((e) => `${e.field}: ${e.from || 'empty'} → ${e.to || 'empty'}`).join(', ')})`).join('; ')}${edited.length > 8 ? ` and ${edited.length - 8} more rows` : ''}`
+      : '';
+    await recordAudit({ actor, action: 'IMPORT_SITES', entity: 'ImportBatch', entityId: locked._id, project: projectId, reason: `${locked.fileName}: ${created} created, ${updated} updated, ${skippedRows} skipped, ${errorRows} with errors${editNote}` });
     if (created > 0) await tellRecceAboutNewShops(projectId, created, actor);
     if (created > 0) {
       await notifyProjectParty(
