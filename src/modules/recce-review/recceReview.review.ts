@@ -15,7 +15,7 @@ import {
   angleNumbers, assertCanSeeProject, assertProjectOpen, clientNameFor, CLOSED_PROJECT, EVENT_LABEL, flatItems, getConfig, link, logEvent, MONITOR_ROLES, nameMap, oid, OPS_ROLES, presentInstallation, presentPhoto, REVIEWABLE, roleMap, reviewPath, reviewProjectIds, shopDisplayName, siteLabel, stageOf, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { overrideUnits, presentShopUnits, reopenUnits } from './recceReview.units';
-import { OPEN_STAGE } from './recceReview.field';
+import { OPEN_STAGE, presentSalesManager } from './recceReview.field';
 import { nestBoards } from './recceReview.boards';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
 import { itemsFromMarks, marksBody, presentMarks, unitName, unsentProblems, writeMarks, type NewItem } from './recceReview.marks';
@@ -244,6 +244,11 @@ export async function workspace(actor: Actor, id: string) {
   const voice = new Map(await Promise.all(reviews.filter((r) => r.voiceNote?.key).map(async (r) => [String(r._id), (await link(r.voiceNote as never))?.url ?? null] as const)));
   const dec = (r: (typeof reviews)[number]) => ({ rejectMode: r.rejectMode ?? null, voiceNoteUrl: voice.get(String(r._id)) ?? null, stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], decision: r.decision, reviewer: r.reviewer ? (names.get(String(r.reviewer)) ?? null) : null, decidedAt: r.decidedAt ?? null, comment: r.comment, checklist: r.checklist, override: r.override?.reason ? { reason: r.override.reason, by: names.get(String(r.override.by)) ?? null } : null, history: (r.history ?? []).map((h) => ({ decision: h.decision ?? null, reviewer: h.reviewer ? (names.get(String(h.reviewer)) ?? null) : null, decidedAt: h.decidedAt ?? null, comment: h.comment ?? '', changedAt: h.changedAt ?? null })) });
   const numbers = angleNumbers(doc.photos as never);
+  // Optional sales manager contact the recce person saved for this shop, with a short-lived link to the visiting card.
+  const sm = (doc as unknown as { salesManager?: { name?: string | null; email?: string | null; phone?: string | null; card?: { key?: string | null; name?: string | null } | null } | null }).salesManager;
+  const salesManager = sm && (sm.name || sm.email || sm.phone || sm.card?.key)
+    ? { ...presentSalesManager(sm as never), cardUrl: sm.card?.key ? ((await link(sm.card as never))?.url ?? null) : null }
+    : null;
   const presented = await Promise.all(photos.map((p) => presentPhoto(p as never, names, { withHistory: true, roles, angleNo: numbers.get(String(p._id)) })));
   return {
     id: String(sub._id), status: sub.status, currentVersion: sub.currentVersion, attempts: sub.attempts, priority: sub.priority, submittedAt: sub.submittedAt ?? null, dueAt: sub.dueAt ?? null,
@@ -269,6 +274,7 @@ export async function workspace(actor: Actor, id: string) {
     unitPhotoCategories: cfg.unitPhotoCategories ?? [],
     // Unit-wise review record (project tracking flow). `boards` above stays the board + photos view the web and phone already read.
     unitBoards: await presentShopUnits(doc),
+    salesManager,
     summary: doc.summary ?? null,
     unitQuestions: cfg.unitQuestions ?? [],
     viewedAt: new Date(),
