@@ -53,8 +53,10 @@ interface ExUnit {
   front: Row | null;
   /** Estimate Excel: media code (GSB), side (SINGLE / DOUBLE), board name and the unit's own review status (null = no unit record). */
   mediaCode: string; sideCode: string | null; boardName: string; unitStatus: string | null;
+  /** Lisha PPT: the unit's own Front view only (no other angle). */
+  frontStrict: Row | null;
 }
-interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean; dealer: string; shopName: string; mobile: string; gst: string }
+interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean; dealer: string; shopName: string; mobile: string; gst: string; smName: string; smCard: Row | null }
 
 /**
  * The selected project's shops with their boards, the shop's review decision and each board's front photo record (no file bytes yet).
@@ -125,6 +127,7 @@ async function collect(actor: Actor, projectId: string) {
         approval: shopStatus === 'APPROVED' && appr ? { by: who(appr.reviewer), role: role(appr.stage), at: appr.decidedAt ?? null } : null,
         // The board's Front view; when it was not taken, the first other photo of the board in this order (any photo at the end).
         front: mine.filter((p) => p.category === 'SHOP_FRONT').at(-1) ?? FRONT_FALLBACK.map((c) => mine.find((p) => p.category === c)).find(Boolean) ?? mine[0] ?? null,
+        frontStrict: mine.filter((p) => p.category === 'SHOP_FRONT').at(-1) ?? null,
         mediaCode: String(b.mediaType ?? '').trim().toUpperCase(), sideCode: b.sided ?? null, boardName: String(b.name ?? b.mediaType ?? b.key), unitStatus: u.key ? (unitStatusOf.get(String(u.key)) ?? null) : null,
       };
     });
@@ -136,6 +139,7 @@ async function collect(actor: Actor, projectId: string) {
       // Approved shop = the shop's review is approved (one stage, CS or OPS, is enough); rework / pending / rejected shops are left out.
       approved: shopStatus === 'APPROVED' && units.length > 0,
       dealer: s.dealerName?.trim() || '', shopName: s.shopName?.trim() || '', mobile: s.mobile ?? '', gst: sub?.gstNumber ?? '',
+      smName: String(sub?.salesManager?.name ?? '').trim(), smCard: sub?.salesManager?.card?.key ? sub.salesManager.card : null,
     };
   });
   return { project: { code: String(project.code ?? ''), name: String(project.name ?? ''), client: client ?? '' }, shops };
@@ -151,11 +155,22 @@ async function bytes(p: Row | null): Promise<Buffer | null> {
     return null;
   }
 }
-async function loadFronts(units: ExUnit[]) {
+/** Bytes of a stored file (the sales manager's visiting card); null when it cannot be read. */
+async function fileBytes(f: Row | null): Promise<Buffer | null> {
+  if (!f?.key) return null;
+  try {
+    const r = await readStoredFile(f);
+    return Buffer.isBuffer(r.content) ? r.content : Buffer.from(r.content as Uint8Array);
+  } catch {
+    return null;
+  }
+}
+/** `strict`: the Front view only (Lisha); else the Front view or the first other photo of the board. */
+async function loadFronts(units: ExUnit[], strict = false) {
   const out = new Map<ExUnit, Buffer | null>();
   for (let i = 0; i < units.length; i += 6) {
     const part = units.slice(i, i + 6);
-    (await Promise.all(part.map((u) => bytes(u.front)))).forEach((b, k) => out.set(part[k]!, b));
+    (await Promise.all(part.map((u) => bytes(strict ? u.frontStrict : u.front)))).forEach((b, k) => out.set(part[k]!, b));
   }
   return out;
 }
@@ -436,7 +451,14 @@ export async function exportExcel(actor: Actor, projectId: string) {
 /* ------------------------------------------------ PPT: approved shops, existing template ------------------------------------------------ */
 
 type Box = [number, number, number, number];
-interface SlideSpec { from: number; texts?: Record<string, string>; photos?: Record<string, { img: Buffer | null; box: Box }> }
+/** `empty`: no photo → a grey dashed box with this title and note in the frame (else the frame is removed). */
+interface SlideSpec { from: number; texts?: Record<string, string>; photos?: Record<string, { img: Buffer | null; box: Box; empty?: [string, string] }> }
+
+/** A grey dashed box with a bold title and a note, where a photo will go later ("AFTER PHOTO PENDING"). */
+function pendingBox([x, y, w, h]: Box, [title, note]: [string, string], id: number) {
+  const run = (t: string, sz: number, bold: boolean, color: string) => `<a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="${sz}"${bold ? ' b="1"' : ''}><a:solidFill><a:srgbClr val="${color}"/></a:solidFill></a:rPr><a:t>${esc(t)}</a:t></a:r></a:p>`;
+  return `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Pending ${id}"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 4000"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="F5F5F5"/></a:solidFill><a:ln w="12700"><a:solidFill><a:srgbClr val="BDBDBD"/></a:solidFill><a:prstDash val="dash"/></a:ln></p:spPr><p:txBody><a:bodyPr wrap="square" lIns="182880" rIns="182880" anchor="ctr"/><a:lstStyle/>${run(title, 2000, true, '4B5563')}${run(note, 1300, false, '6B7280')}</p:txBody></p:sp>`;
+}
 
 const esc = (s: string) => s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
 const shapeRe = (tag: 'sp' | 'pic', name: string) => new RegExp(`<p:${tag}>(?:(?!<p:${tag}>)[\\s\\S])*?<p:cNvPr [^>]*name="${name.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')}"[\\s\\S]*?</p:${tag}>`);
@@ -462,13 +484,14 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
   const file = path.resolve(process.cwd(), 'refer_template', `${template}_template.pptx`);
   if (!fs.existsSync(file)) throw AppError.notFound(`The ${template === 'adinn' ? 'Adinn' : 'Lisha'} template file is missing on the server.`);
   const { project, shops } = await collect(actor, projectId);
-  const approved = shops.filter((s) => s.approved);
-  if (!approved.length) throw AppError.badRequest('No fully approved shops in this project yet.');
-  const fronts = await loadFronts(approved.flatMap((s) => s.units));
   const up = (s: string) => s.toUpperCase();
   const specs: SlideSpec[] = [];
 
   if (template === 'adinn') {
+    // Shops with at least one approved unit, each with its approved units only (same rule as Lisha and the Excel).
+    const approved = shops.map((s) => ({ ...s, units: s.units.filter((u) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved)) })).filter((s) => s.units.length);
+    if (!approved.length) throw AppError.badRequest('No approved boards in this project yet.');
+    const fronts = await loadFronts(approved.flatMap((s) => s.units));
     // Cover, client, then per district a section slide and one slide per approved board (after photo stays "pending"), closing.
     const pad = () => String(specs.length + 1).padStart(2, '0');
     const BEFORE: Box = [594360, 2441448, 5394960, 3346704];
@@ -487,16 +510,33 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
     }
     specs.push({ from: 7 });
   } else {
-    // Per approved shop: a shop slide (front view, assignee), then one slide per board with its size and front view.
-    const AREA: Box = [2204720, 1825625, 9300000, 4351655];
-    approved.forEach((s, i) => {
-      const firstFront = s.units.map((u) => fronts.get(u)).find(Boolean) ?? null;
-      specs.push({ from: 4, texts: { 'Title 3': `${i + 1}. ${up(s.name)}`, 'Text Box 4': s.team }, photos: { 'Content Placeholder 5': { img: firstFront, box: AREA } } });
-      for (const u of s.units) {
+    // Lisha (2026-12-08), approved units only. Shop slide (template slide 1): BEFORE = shop front photo, AFTER = the sales manager's
+    // visiting card. Board slide (template slide 2): BEFORE = the unit's own Front view only, AFTER = "after photo pending" box.
+    // The left text is the sales manager's name (blank when not added).
+    const BEFORE: Box = [1750000, 1825625, 2800000, 4351655];
+    const AFTER: Box = [7000000, 1825625, 3600000, 4351655];
+    const list = shops.map((s) => ({ s, units: s.units.filter((u) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved)) })).filter((x) => x.units.length);
+    if (!list.length) throw AppError.badRequest('No approved boards in this project yet.');
+    const strict = await loadFronts(list.flatMap((x) => x.units), true);
+    const cards = new Map(await Promise.all(list.map(async (x) => [x.s, await fileBytes(x.s.smCard)] as const)));
+    list.forEach(({ s, units }, i) => {
+      const shopFront = units.map((u) => strict.get(u)).find(Boolean) ?? null;
+      specs.push({
+        from: 1,
+        texts: { 'Title 3': `${i + 1}.${up(s.name)}`, 'Text Box 1': s.smName },
+        photos: {
+          'Content Placeholder 5': { img: shopFront, box: BEFORE, empty: ['FRONT PHOTO NOT TAKEN', 'No front view of this shop.'] },
+          'Content Placeholder 6': { img: cards.get(s) ?? null, box: AFTER, empty: ['VISITING CARD NOT ADDED', 'The sales manager card was not added.'] },
+        },
+      });
+      for (const u of units) {
         specs.push({
-          from: 4,
-          texts: { 'Title 3': `${i + 1}. ${up(s.name)}, ${u.unitId} ( ${up(u.mediaType)} )${inches(u.measurement) ? ` - ${inches(u.measurement).replace('×', 'X')}` : ''}`, 'Text Box 4': s.team },
-          photos: { 'Content Placeholder 5': { img: fronts.get(u) ?? null, box: AREA } },
+          from: 2,
+          texts: { 'Title 3': `${i + 1}.${up(s.name)}, ${u.unitId} ( ${up(u.mediaType)} )${inches(u.measurement) ? ` - ${inches(u.measurement).replace('×', 'X')}` : ''}`, 'Text Box 1': s.smName },
+          photos: {
+            'Content Placeholder 4': { img: strict.get(u) ?? null, box: BEFORE, empty: ['FRONT PHOTO NOT TAKEN', 'No front view of this board.'] },
+            'Content Placeholder 6': { img: null, box: AFTER, empty: ['AFTER PHOTO PENDING', 'Attach the installation photo when the work is completed.'] },
+          },
         });
       }
     });
@@ -531,11 +571,11 @@ async function fillTemplate(src: Buffer, specs: SlideSpec[]) {
     let rels = t.rels.replace(/<Relationship [^>]*notesSlide[^>]*\/>/g, '');
     for (const [name, text] of Object.entries(spec.texts ?? {})) xml = setText(xml, name, text);
     let k = 0;
-    for (const [name, { img, box }] of Object.entries(spec.photos ?? {})) {
+    for (const [name, { img, box, empty }] of Object.entries(spec.photos ?? {})) {
       const info = img ? imageInfo(img) : null;
       xml = xml.replace(shapeRe('pic', name), (pic) => {
-        // No photo: the frame stays empty (the template's sample photo is removed).
-        if (!img || !info) return '';
+        // No photo: the template's sample photo is removed (a "pending" box in its place when asked).
+        if (!img || !info) return empty ? pendingBox(box, empty, 9000 + ++k) : '';
         const rid = `rIdX${++k}`;
         const media = `exp_${n}_${k}.${info.ext}`;
         zip.file(`ppt/media/${media}`, img);
