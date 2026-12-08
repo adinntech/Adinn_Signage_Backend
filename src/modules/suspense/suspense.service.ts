@@ -59,12 +59,129 @@ async function openBillsByProject(userId: string, projectId?: string) {
 /** "Submitted Bills & Amount": additive keys, never part of settled or outstanding until a bill is settled. */
 const billKeys = (b: { paise: number; count: number } | undefined) => ({ submittedBillsAmount: toRupees(b?.paise ?? 0), submittedBillsCount: b?.count ?? 0 });
 
+/**
+ * Excess expense per project for one in-house person (paise). Ledger semantics (verified): for every non-cancelled allocation
+ * `issued - settled - returned` is its outstanding, and settled cash can never exceed issued minus returned (settle and
+ * settleFromBill refuse it). So, per project:
+ *   recognised expense = settled + open bills (PENDING / SETTLING, current version only; rejected / settled bills excluded)
+ *   net issued cash    = issued - returned
+ *   excess             = max(0, recognised expense - net issued cash)
+ * Computed project by project; a surplus in one project never offsets another. Read-only: nothing is written.
+ */
+export interface ProjectExcess {
+  projectId: string; issued: number; settled: number; returned: number; outstanding: number; pendingIssue: number;
+  billPaise: number; billCount: number; pendingBills: number; settlingBills: number; recognised: number; excess: number; lastUpdatedAt: Date | null;
+}
+export async function excessByProject(userId: string, projectId?: string): Promise<Map<string, ProjectExcess>> {
+  const user = new Types.ObjectId(userId);
+  const sFilter: Record<string, unknown> = { user, status: { $ne: 'CANCELLED' } };
+  const bFilter: Record<string, unknown> = { user, status: { $in: OPEN_BILL_STATUSES } };
+  if (projectId) sFilter.project = bFilter.project = new Types.ObjectId(projectId);
+  const [rows, bills] = await Promise.all([
+    Suspense.find(sFilter).select('project status issuedPaise settledPaise returnedPaise amountPaise updatedAt').lean() as unknown as Promise<(Row & { updatedAt?: Date })[]>,
+    RecceBill.find(bFilter).select('project status amountPaise updatedAt').lean() as unknown as Promise<{ project: Types.ObjectId; status: string; amountPaise: number; updatedAt?: Date }[]>,
+  ]);
+  const out = new Map<string, ProjectExcess>();
+  const get = (pid: string) => {
+    let e = out.get(pid);
+    if (!e) {
+      e = { projectId: pid, issued: 0, settled: 0, returned: 0, outstanding: 0, pendingIssue: 0, billPaise: 0, billCount: 0, pendingBills: 0, settlingBills: 0, recognised: 0, excess: 0, lastUpdatedAt: null };
+      out.set(pid, e);
+    }
+    return e;
+  };
+  const later = (e: ProjectExcess, d?: Date) => { if (d && (!e.lastUpdatedAt || d > e.lastUpdatedAt)) e.lastUpdatedAt = d; };
+  for (const r of rows) {
+    const e = get(String(r.project));
+    e.issued += r.issuedPaise; e.settled += r.settledPaise; e.returned += r.returnedPaise;
+    e.outstanding += outstandingOf(r); e.pendingIssue += pendingOf(r);
+    later(e, r.updatedAt);
+  }
+  for (const b of bills) {
+    const e = get(String(b.project));
+    e.billPaise += b.amountPaise; e.billCount += 1;
+    if (b.status === 'SETTLING') e.settlingBills += 1; else e.pendingBills += 1;
+    later(e, b.updatedAt);
+  }
+  for (const e of out.values()) {
+    e.recognised = e.settled + e.billPaise;
+    e.excess = Math.max(0, e.recognised - (e.issued - e.returned));
+  }
+  return out;
+}
+const totalExcess = (m: Map<string, ProjectExcess>) => [...m.values()].reduce((n, e) => n + e.excess, 0);
+
+/** Project-wise excess details of the signed-in in-house person (only projects with an excess). */
+export async function myExcess(actor: Actor) {
+  if (actor.role !== 'RECCE_EXECUTIVE') throw AppError.forbidden('Suspense is only for in-house recce logins');
+  const m = await excessByProject(actor.id);
+  const list = [...m.values()].filter((e) => e.excess > 0);
+  const info = new Map((await Project.find({ _id: { $in: list.map((e) => e.projectId) } }).select('name code').lean()).map((p) => [String(p._id), p]));
+  return {
+    excessAmount: toRupees(totalExcess(m)),
+    excessProjectCount: list.length,
+    projects: list
+      .sort((a, b) => b.excess - a.excess)
+      .map((e) => ({
+        projectId: e.projectId, code: info.get(e.projectId)?.code ?? null, name: info.get(e.projectId)?.name ?? null,
+        issued: toRupees(e.issued), outstanding: toRupees(e.outstanding), settled: toRupees(e.settled), returned: toRupees(e.returned),
+        submittedBillsAmount: toRupees(e.billPaise), submittedBillsCount: e.billCount,
+        recognizedExpense: toRupees(e.recognised), excessAmount: toRupees(e.excess),
+        billStatus: { pending: e.pendingBills, settling: e.settlingBills }, lastUpdatedAt: e.lastUpdatedAt,
+      })),
+  };
+}
+
+/** Project money for Recce Operations' bill review: every in-house person of the project, or one person (read-only). */
+export async function projectMoney(projectId: string, userId?: string) {
+  const filter: Record<string, unknown> = { project: new Types.ObjectId(projectId), status: { $ne: 'CANCELLED' } };
+  if (userId) filter.user = new Types.ObjectId(userId);
+  const rows = (await Suspense.find(filter).select('status issuedPaise settledPaise returnedPaise').lean()) as unknown as Row[];
+  return {
+    issued: toRupees(rows.reduce((n, r) => n + r.issuedPaise, 0)),
+    outstanding: toRupees(rows.reduce((n, r) => n + outstandingOf(r), 0)),
+    scope: userId ? 'PERSON' : 'PROJECT',
+    // Additive: the same excess the phone shows (`excessByProject`), per person and never offset between people.
+    excess: await projectExcess(projectId, userId),
+  };
+}
+
+/**
+ * Excess of one project for the web (Recce Bills): one person's figure, or the sum of every person's own figure on the project
+ * (one person's unused cash never hides another person's excess). Same calculation as the phone; nothing is recalculated on the web.
+ */
+export async function projectExcess(projectId: string, userId?: string) {
+  const pid = new Types.ObjectId(projectId);
+  const users = userId
+    ? [userId]
+    : [...new Set([
+        ...(await Suspense.distinct('user', { project: pid, status: { $ne: 'CANCELLED' } })),
+        ...(await RecceBill.distinct('user', { project: pid, status: { $in: OPEN_BILL_STATUSES } })),
+      ].map(String))];
+  const people = (await Promise.all(users.map(async (u) => ({ u, e: (await excessByProject(u, projectId)).get(projectId) })))).filter((x) => !!x.e) as { u: string; e: ProjectExcess }[];
+  const t = { issued: 0, outstanding: 0, settled: 0, returned: 0, billPaise: 0, billCount: 0, pendingBills: 0, settlingBills: 0, recognised: 0, excess: 0 };
+  for (const { e } of people) {
+    t.issued += e.issued; t.outstanding += e.outstanding; t.settled += e.settled; t.returned += e.returned;
+    t.billPaise += e.billPaise; t.billCount += e.billCount; t.pendingBills += e.pendingBills; t.settlingBills += e.settlingBills;
+    t.recognised += e.recognised; t.excess += e.excess;
+  }
+  const names = new Map((await User.find({ _id: { $in: people.filter((p) => p.e.excess > 0).map((p) => p.u) } }).select('name').lean()).map((x) => [String(x._id), String(x.name ?? '')]));
+  return {
+    excessAmount: toRupees(t.excess),
+    issued: toRupees(t.issued), outstanding: toRupees(t.outstanding), settled: toRupees(t.settled), returned: toRupees(t.returned),
+    submittedBillsAmount: toRupees(t.billPaise), submittedBillsCount: t.billCount, billStatus: { pending: t.pendingBills, settling: t.settlingBills },
+    recognizedExpense: toRupees(t.recognised),
+    people: people.filter((p) => p.e.excess > 0).map((p) => ({ userId: p.u, name: names.get(p.u) ?? null, excessAmount: toRupees(p.e.excess) })),
+  };
+}
+
 /** One person's suspense: totals, and project-wise (open allocations only; a closed one carries no money). */
 export async function summaryFor(userId: string) {
-  const [rows, revision, bills] = await Promise.all([
+  const [rows, revision, bills, excess] = await Promise.all([
     Suspense.find({ user: userId, status: { $in: ['PENDING_ISSUE', 'ISSUED'] } }).sort({ allocatedAt: -1, _id: -1 }).lean() as unknown as Promise<Row[]>,
     balanceRevision(userId),
     openBillsByProject(userId),
+    excessByProject(userId),
   ]);
   const projects = await Project.find({ _id: { $in: [...new Set(rows.map((r) => String(r.project)))] } }).select('name code').lean();
   const info = new Map(projects.map((p) => [String(p._id), p]));
@@ -86,6 +203,7 @@ export async function summaryFor(userId: string) {
     /** What this project holds for the person in total (outstanding + not yet issued): the figure to show against the project. */
     amount: toRupees(paise.outstanding + paise.pending),
     ...billKeys(bills.get(e.projectId)),
+    excessAmount: toRupees(excess.get(e.projectId)?.excess ?? 0),
   }));
   const outstanding = rows.reduce((n, r) => n + outstandingOf(r), 0);
   const pending = rows.reduce((n, r) => n + pendingOf(r), 0);
@@ -94,6 +212,9 @@ export async function summaryFor(userId: string) {
     shopCount: projectsOut.reduce((n, p) => n + p.shops, 0), balanceRevision: revision, projects: projectsOut,
     // Bills waiting for review / settlement, every project of the person (also one whose suspense is already closed).
     ...billKeys([...bills.values()].reduce((a, b) => ({ paise: a.paise + b.paise, count: a.count + b.count }), { paise: 0, count: 0 })),
+    // Sum of per-project excess (every project of the person, also one whose suspense is closed); no cross-project offset.
+    excessAmount: toRupees(totalExcess(excess)),
+    excessProjectCount: [...excess.values()].filter((e) => e.excess > 0).length,
     _paise: { outstanding, pending },
   };
 }
@@ -165,6 +286,10 @@ export async function myProject(actor: Actor, projectId: string) {
     projectId, shops: open.reduce((n, r) => n + r.shopCount, 0), estimated: sum((r) => r.estimatedPaise), allocated: sum((r) => r.amountPaise),
     issued: sum((r) => r.issuedPaise), settled: sum((r) => r.settledPaise), returned: sum((r) => r.returnedPaise), outstanding: sum(outstandingOf), pendingIssue: sum(pendingOf),
     ...billKeys((await openBillsByProject(actor.id, projectId)).get(projectId)),
+    ...(await (async () => {
+      const e = (await excessByProject(actor.id, projectId)).get(projectId);
+      return { recognizedExpense: toRupees(e?.recognised ?? 0), excessAmount: toRupees(e?.excess ?? 0) };
+    })()),
     allocations: rows.map(view),
   };
 }

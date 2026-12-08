@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, requireAnyPermission, requirePermission } from '../../common/auth.middleware';
+import { authenticate, requireAnyPermission, requirePermission, requireRole } from '../../common/auth.middleware';
 import { syncAllInhouseSuspense } from '../costing/costing.service';
 import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
@@ -20,4 +20,6 @@ suspenseRouter.post('/cost/suspense/:id/settle', authenticate, requirePermission
 suspenseRouter.post('/cost/suspense/:id/cancel', authenticate, requirePermission('sites:write'), asyncHandler(async (req, res) => ok(res, await svc.cancel(I(req), actorOf(req)))));
 // The in-house login itself: the person is always the token owner.
 suspenseRouter.get('/recce/inhouse/suspense-summary', authenticate, asyncHandler(async (req, res) => ok(res, await svc.mySummary(actorOf(req)))));
+// Project-wise excess expense of the signed-in in-house person (read-only; the id comes from the token).
+suspenseRouter.get('/recce/inhouse/suspense/excess', authenticate, requireRole('RECCE_EXECUTIVE'), asyncHandler(async (req, res) => ok(res, await svc.myExcess(actorOf(req)))));
 suspenseRouter.get('/recce/inhouse/projects/:projectId/suspense', authenticate, asyncHandler(async (req, res) => ok(res, await svc.myProject(actorOf(req), objectId.parse(req.params.projectId)))));

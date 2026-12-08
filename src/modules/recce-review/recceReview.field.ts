@@ -1,4 +1,5 @@
 import { Types } from 'mongoose';
+import { assertContactConfirmed, contactBlocks } from '../shop-contact/shopContact.service';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
 import { escapeRegex, objectId, pageMeta, type Actor } from '../../common/query';
@@ -215,6 +216,8 @@ export async function ensureSubmission(actor: Actor, site: Awaited<ReturnType<ty
     }
     return found;
   }
+  // A shop not started yet: the current assignee must have confirmed the shop contact first (shops already started are never blocked).
+  await assertContactConfirmed(site as never);
   try {
     const created = await RecceSubmission.create({
       project: site.project, site: site._id, assignee: actor.id, channel: site.channel, vendor: site.vendor, mediaItems: mergeFieldItems([], seedItems(site)), startedAt: new Date(),
@@ -262,7 +265,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
   const open = await Project.find({ status: { $nin: ['CANCELLED', 'LOSS'] }, deletedAt: null }).select('_id').lean();
   filter.project = q.projectId ? { $in: open.map((p) => p._id).filter((id) => String(id) === q.projectId) } : { $in: open.map((p) => p._id) };
   if (q.q) { const re = new RegExp(escapeRegex(q.q), 'i'); filter.$and = [{ $or: [{ shopName: re }, { dealerName: re }, { siteCode: re }, { district: re }, { location: re }] }]; }
-  const sites = await Site.find(filter).select('project siteCode seq shopName dealerName location district address1 address2 address3 pincode mobile contactPerson boardType width height unit quantity remarks assignedTo assignedToAt').sort({ project: 1, seq: 1 }).lean();
+  const sites = await Site.find(filter).select('project siteCode seq shopName dealerName location district address1 address2 address3 pincode mobile contactPerson boardType width height unit quantity remarks assignedTo assignedToAt channel vendor').sort({ project: 1, seq: 1 }).lean();
   const cfg = await getConfig();
   // The photos and rework requests of a shop are inside its own document: one read, only the few fields the list needs.
   const subs = await RecceSubmission.find({ site: { $in: sites.map((s) => s._id) } }).select('site status currentVersion mediaItems.units.currentVersion mediaItems.units.status mediaItems.units.reworks mediaItems.mediaKey mediaItems.key mediaItems.name mediaItems.quantity mediaItems.width mediaItems.height mediaItems.units.unitNo mediaItems.units.unitId mediaItems.units.fieldKey mediaItems.units.key mediaItems.units.measurement mediaItems.units.width mediaItems.units.height photos.category photos.mediaKey photos.state reworks.status').lean();
@@ -271,6 +274,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
   const projects = new Map((await Project.find({ _id: { $in: [...new Set(sites.map((s) => String(s.project)))] } }).select('code name client clientDetails requirementType targetDate status').lean()).map((p) => [String(p._id), p]));
   const clientNames = new Map<string, string | null>();
   for (const p of projects.values()) clientNames.set(String(p._id), await clientNameFor(p));
+  const contacts = await contactBlocks(sites as never, new Set(subs.map((s) => String(s.site))));
 
   let rows = sites.map((s) => {
     const sub = subBy.get(String(s._id)) ?? null;
@@ -289,6 +293,8 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
       address: [s.address1, s.address2, s.address3, s.pincode].filter(Boolean).join(', '), contactPerson: s.contactPerson ?? null, mobile: s.mobile ?? null,
       mediaTypes: items.map((i) => ({ name: i.name, quantity: i.quantity ?? 1 })), assignedAt: s.assignedToAt ?? null, expectedBy: project?.targetDate ?? null,
       status, progress: shownPercent(status, m.percent), photoCount: ph.length, missing: m.missing.length, reworkOpen: reworkBy.has(String(sub?._id)), correction: sub ? correctionCounts(sub as never) : { boards: 0, items: 0 }, version: sub?.currentVersion ?? 0, submissionId: sub ? String(sub._id) : null,
+      // Shop contact verification (additive): status, whether it still blocks the recce, latest hold reason.
+      contact: contacts.get(String(s._id)) ?? null,
     };
   });
   if (q.status) rows = rows.filter((r) => r.status === q.status);
@@ -335,6 +341,8 @@ export async function shopDetail(actor: Actor, siteId: string) {
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), expectedBy: project.targetDate ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
     // Derived scope of the rework the phone may correct while the shop is still under review (never client input); `editable` stays as is.
     correction: correctionBlock(sub),
+    // Shop contact verification (additive; `editable` keeps its meaning): a shop not started stays locked until the contact is confirmed.
+    contact: (await contactBlocks([site as never], new Set(sub ? [String(site._id)] : []))).get(String(site._id)) ?? null,
     submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || (EDITABLE as string[]).includes(sub.status), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
     // `units` (additive): each physical board's own size / installation / answers, so the phone keeps "Different installations" after a save.
     mediaItems: items.map((i) => ({ ...presentItem(i), ...(i.units?.length ? { units: i.units.map((u) => ({ key: u.key, unitNo: u.unitNo, width: u.width ?? null, height: u.height ?? null, unit: u.unit ?? 'FT', installationType: u.installationType ?? null, answers: u.answers ?? [], notes: u.notes ?? '' })) } : {}), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',

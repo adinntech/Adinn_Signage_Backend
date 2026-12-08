@@ -14,7 +14,7 @@ import type { StoredFile } from '../files/storedFile.schema';
 import { notify } from '../notifications/notification.service';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
-import { settleFromBill, toPaise, toRupees } from '../suspense/suspense.service';
+import { projectMoney, settleFromBill, toPaise, toRupees } from '../suspense/suspense.service';
 import { RecceBill, type RecceBillStatus } from './recceBill.model';
 
 /* ------------------------------------------------------------------ input rules */
@@ -171,6 +171,8 @@ function overview(bills: BillLean[]) {
     pending: { count: open.length, amount: sum(open) },
     rejected: { count: by(['REJECTED']).length, amount: sum(by(['REJECTED'])) },
     settled: { count: by(['SETTLED']).length, amount: sum(by(['SETTLED'])) },
+    // Approved by Recce Operations (approve = settle): settled plus the short SETTLING step, each bill once, its current version only.
+    approved: { count: by(['SETTLING', 'SETTLED']).length, amount: sum(by(['SETTLING', 'SETTLED'])) },
     submittedBillsAmount: sum(open),
     submittedBillsCount: open.length,
   };
@@ -351,6 +353,8 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery
   return {
     projectId: q.projectId,
     summary: overview(all as never),
+    // Issued / outstanding suspense of this project (the chosen person only when filtered); read from the suspense ledger.
+    suspense: await projectMoney(q.projectId, q.userId),
     people: [...people.entries()].map(([id, p]) => ({ id, name: p.name })),
     bills: await presentAll(shown as never),
   };
