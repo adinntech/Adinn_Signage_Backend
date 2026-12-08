@@ -1,13 +1,16 @@
 import fs from 'node:fs';
 import path from 'node:path';
+import ExcelJS from 'exceljs';
 import JSZip from 'jszip';
 import PDFDocument from 'pdfkit';
 import { z } from 'zod';
-import { tabularFile, type ExportColumn } from '../../common/tabular';
 import { AppError } from '../../common/errors';
 import type { Actor } from '../../common/query';
 import { readStoredFile } from '../files/file.service';
 import { LOGO_PATHS, LOGO_VIEWBOX } from '../ratecards/adinn-logo';
+import { RateItem } from '../ratecards/ratecard.model';
+import { Project } from '../projects/project.model';
+import { SalesOrder } from '../sales/sales.model';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
 import { visibleProject } from './recceReview.approval';
@@ -48,8 +51,10 @@ interface ExUnit {
   decision: { verb: string; by: string; role: string; at: Date | null; remarks: string } | null;
   approval: { by: string; role: string; at: Date | null } | null;
   front: Row | null;
+  /** Estimate Excel: media code (GSB), side (SINGLE / DOUBLE), board name and the unit's own review status (null = no unit record). */
+  mediaCode: string; sideCode: string | null; boardName: string; unitStatus: string | null;
 }
-interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean }
+interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean; dealer: string; shopName: string; mobile: string; gst: string }
 
 /**
  * The selected project's shops with their boards, the shop's review decision and each board's front photo record (no file bytes yet).
@@ -59,7 +64,7 @@ interface ExShop { siteId: string; code: string; name: string; address: string; 
 async function collect(actor: Actor, projectId: string) {
   const project = await visibleProject(actor, projectId);
   const [sites, subs, client] = await Promise.all([
-    Site.find({ project: project._id, deletedAt: null }).select('shopName dealerName siteCode district location address1 pincode channel vendor assignedTo').sort({ seq: 1, _id: 1 }).lean<Row[]>().exec(),
+    Site.find({ project: project._id, deletedAt: null }).select('shopName dealerName siteCode district location address1 pincode channel vendor assignedTo mobile').sort({ seq: 1, _id: 1 }).lean<Row[]>().exec(),
     RecceSubmission.find({ project: project._id }).lean<Row[]>().exec(),
     clientNameFor(project),
   ]);
@@ -87,6 +92,8 @@ async function collect(actor: Actor, projectId: string) {
     const marks = (sub?.marks ?? []).filter((m: Row) => m.versionNo === cur && (m.decision === 'REJECTED' || m.decision === 'REWORK'));
     const openItems = (sub?.reworks ?? []).filter((r: Row) => r.versionNo === cur).flatMap((r: Row) => r.items ?? []);
     const shopStatus = String(sub?.status ?? '');
+    // Unit-wise review status by the phone's unit key (b1_u1), from the unit record.
+    const unitStatusOf = new Map<string, string>(((sub?.mediaItems ?? []) as Row[]).flatMap((m) => ((m.units ?? []) as Row[]).filter((x) => x.fieldKey).map((x) => [String(x.fieldKey), String(x.status)] as [string, string])));
     // One entry per UNIT (quantity 2 = Unit 1 and Unit 2): each has its own size, installation, answers and front photo. A board without
     // units (older data) is one unit made of the board's own details.
     const pieces = boards.flatMap((b) => {
@@ -118,6 +125,7 @@ async function collect(actor: Actor, projectId: string) {
         approval: shopStatus === 'APPROVED' && appr ? { by: who(appr.reviewer), role: role(appr.stage), at: appr.decidedAt ?? null } : null,
         // The board's Front view; when it was not taken, the first other photo of the board in this order (any photo at the end).
         front: mine.filter((p) => p.category === 'SHOP_FRONT').at(-1) ?? FRONT_FALLBACK.map((c) => mine.find((p) => p.category === c)).find(Boolean) ?? mine[0] ?? null,
+        mediaCode: String(b.mediaType ?? '').trim().toUpperCase(), sideCode: b.sided ?? null, boardName: String(b.name ?? b.mediaType ?? b.key), unitStatus: u.key ? (unitStatusOf.get(String(u.key)) ?? null) : null,
       };
     });
     return {
@@ -127,6 +135,7 @@ async function collect(actor: Actor, projectId: string) {
       units: cur ? units : [],
       // Approved shop = the shop's review is approved (one stage, CS or OPS, is enough); rework / pending / rejected shops are left out.
       approved: shopStatus === 'APPROVED' && units.length > 0,
+      dealer: s.dealerName?.trim() || '', shopName: s.shopName?.trim() || '', mobile: s.mobile ?? '', gst: sub?.gstNumber ?? '',
     };
   });
   return { project: { code: String(project.code ?? ''), name: String(project.name ?? ''), client: client ?? '' }, shops };
@@ -297,34 +306,131 @@ export async function exportPdf(actor: Actor, projectId: string, only?: z.infer<
 
 /* ------------------------------------------------ Excel: approved shops only ------------------------------------------------ */
 
+/* ------------------------------------------------ Excel: estimate of approved boards, priced by the project's rate card ------------------------------------------------ */
+
+/** Transportation row of the estimate: km x rate per km. TODO: use the project's total km once the backend stores it. */
+const TRANSPORT_KM = 100;
+const TRANSPORT_RATE = 14;
+const GST_RATE = 0.18;
+
+interface RateLine { particulars: string; unit: string; rate: number; mediaCode: string; side: string | null }
+
+/** The project's rate card: the latest revision of its order's rate card (the quoted rates Client Servicing saved), with each line's media code + side. */
+async function projectRates(projectId: string): Promise<RateLine[]> {
+  const p = await Project.findById(projectId).select('salesOrder').lean<Row>();
+  const o = p?.salesOrder ? await SalesOrder.findById(p.salesOrder).select('rateCardArray.revision rateCardArray.items').lean<Row>() : null;
+  const rev = [...((o?.rateCardArray ?? []) as Row[])].sort((a, b) => (b.revision ?? 0) - (a.revision ?? 0))[0];
+  const lines = (rev?.items ?? []) as Row[];
+  const masters = await RateItem.find({ _id: { $in: lines.map((l) => l.masterItem).filter(Boolean) } }).select('mediaCode side').lean<Row[]>();
+  const byId = new Map(masters.map((m) => [String(m._id), m]));
+  return lines.map((l) => {
+    const m = l.masterItem ? byId.get(String(l.masterItem)) : null;
+    return { particulars: String(l.particulars ?? ''), unit: String(l.unit ?? 'SQFT'), rate: Number(l.quotedRate ?? 0), mediaCode: String(m?.mediaCode ?? '').trim().toUpperCase(), side: m?.side ?? null };
+  });
+}
+
+/**
+ * Estimate Excel (same layout as the team's store estimates): one row per approved board with dealer, sub dealer, address, contact, GST,
+ * board type, width x height (ft), Sq.ft, the rate card's quoted rate and the amount; then transportation, Sub Total, GST 18% and Grand Total,
+ * and a summary by board type below. Sq.ft, amounts and totals are Excel formulas. A board with no matching rate line shows "Rate not set".
+ */
 export async function exportExcel(actor: Actor, projectId: string) {
   const { project, shops } = await collect(actor, projectId);
-  const rows = shops.filter((s) => s.approved).flatMap((s) => s.units.map((u) => ({ s, u })));
-  if (!rows.length) throw AppError.badRequest('No fully approved shops in this project yet.');
-  type R = (typeof rows)[number] & { n: number };
-  const cols: ExportColumn<R>[] = [
-    { header: 'S.No', value: (r) => r.n, width: 7 },
-    { header: 'Project Code', value: () => project.code, width: 16 },
-    { header: 'Client Name', value: () => project.client, width: 22 },
-    { header: 'Shop Code', value: (r) => r.s.code, width: 20 },
-    { header: 'Shop Name', value: (r) => r.s.name, width: 26 },
-    { header: 'Shop Address / Location', value: (r) => [r.s.address, r.s.district].filter(Boolean).join(', '), width: 40 },
-    { header: 'Assigned Vendor / In-house Staff', value: (r) => (r.s.team ? `${r.s.team} (${r.s.channel})` : ''), width: 28 },
-    { header: 'Media Type', value: (r) => r.u.mediaType, width: 18 },
-    { header: 'Board ID', value: (r) => r.u.unitId, width: 10 },
-    { header: 'Board Side', value: (r) => r.u.side.replace(' side', ''), width: 11 },
-    { header: 'Quantity', value: (r) => r.u.quantity, width: 9 },
-    { header: 'Width', value: (r) => (r.u.measurement?.width != null ? `${num(r.u.measurement.width)} ${r.u.measurement.unit ?? 'FT'}` : ''), width: 10 },
-    { header: 'Height', value: (r) => (r.u.measurement?.height != null ? `${num(r.u.measurement.height)} ${r.u.measurement.unit ?? 'FT'}` : ''), width: 10 },
-    { header: 'Installation Type', value: (r) => r.u.installationType, width: 18 },
-    { header: 'Approved Status', value: () => 'Approved', width: 14 },
-    { header: 'Approved By', value: (r) => r.u.approval?.by ?? '', width: 20 },
-    { header: 'Approved Role', value: (r) => r.u.approval?.role ?? '', width: 18 },
-    { header: 'Approved Date & Time', value: (r) => ist(r.u.approval?.at), width: 24 },
-    { header: 'Latest Approved Version', value: (r) => (r.u.version ? `V${r.u.version}` : ''), width: 12 },
-  ];
-  const f = await tabularFile('xlsx', 'Approved Shops', cols, rows.map((r, i) => ({ ...r, n: i + 1 })));
-  return { buffer: f.buffer, name: `${fileBase(project)}.xlsx`, contentType: f.contentType };
+  // Approved boards: the unit's own approval when it has a unit record, else the shop's approval (older data).
+  const rows = shops.flatMap((s) => s.units.filter((u) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved)).map((u) => ({ s, u })));
+  if (!rows.length) throw AppError.badRequest('No approved boards in this project yet.');
+  const rates = await projectRates(projectId);
+  const rateOf = (u: ExUnit) => rates.find((r) => r.mediaCode && r.mediaCode === u.mediaCode && r.side === u.sideCode) ?? rates.find((r) => r.mediaCode && r.mediaCode === u.mediaCode && !r.side) ?? null;
+
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Estimate');
+  const NAVY = 'FF102449';
+  const MONEY = '#,##0.00';
+  const thin = { style: 'thin' as const, color: { argb: 'FFCBD5E1' } };
+  const box = (c: ExcelJS.Cell) => { c.border = { top: thin, left: thin, bottom: thin, right: thin }; };
+  const headers = ['Sr No', 'Store No', 'Dealer name', 'Sub Dealer name', 'Sub Dealer Address', 'Contact Number', 'GST', 'Sample Board Type', 'Width (ft)', 'Height (ft)', 'Sq.ft', 'Rate', 'Amount'];
+  [7, 9, 26, 30, 44, 18, 18, 34, 11, 11, 11, 11, 14].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
+  const head = ws.getRow(1);
+  headers.forEach((h, i) => { const c = head.getCell(i + 1); c.value = h; c.font = { bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: NAVY } }; c.alignment = { vertical: 'middle', wrapText: true }; box(c); });
+  ws.views = [{ state: 'frozen', ySplit: 1 }];
+
+  const ft = (v: number | null | undefined, unit: string) => (v == null ? null : +(v * ((INCH[unit] ?? 12) / 12)).toFixed(2));
+  const groups = new Map<string, { label: string; qty: number; sqft: number; rate: number | null; perUnit: boolean }>();
+  let store = 0;
+  let lastShop = '';
+  rows.forEach(({ s, u }, i) => {
+    const r = i + 2;
+    if (s.siteId !== lastShop) { store += 1; lastShop = s.siteId; }
+    const first = i === 0 || rows[i - 1]!.s.siteId !== s.siteId;
+    const line = rateOf(u);
+    const unit = u.measurement?.unit ?? 'FT';
+    const w = ft(u.measurement?.width, unit);
+    const h = ft(u.measurement?.height, unit);
+    const sqft = w != null && h != null ? +(w * h).toFixed(4) : 0;
+    const perUnit = line?.unit === 'UNIT';
+    const label = line?.particulars || [u.boardName, u.side].filter(Boolean).join(' - ');
+    const row = ws.getRow(r);
+    row.values = [i + 1, first ? store : null, project.client || null, s.dealer || s.shopName || s.name, [s.address, s.district].filter(Boolean).join(', '), s.mobile || null, s.gst || null, label, w, h,
+      { formula: `I${r}*J${r}`, result: sqft }, line ? line.rate : null, line ? { formula: perUnit ? `L${r}` : `K${r}*L${r}`, result: perUnit ? line.rate : sqft * line.rate } : null];
+    for (let c = 1; c <= 13; c++) box(row.getCell(c));
+    row.getCell(5).alignment = { wrapText: true, vertical: 'top' };
+    [11, 12, 13].forEach((c) => { row.getCell(c).numFmt = MONEY; });
+    if (!line) { const n = row.getCell(14); n.value = 'Rate not set in the rate card'; n.font = { color: { argb: 'FFDC2626' }, italic: true }; }
+    const g = groups.get(label) ?? { label, qty: 0, sqft: 0, rate: line?.rate ?? null, perUnit };
+    g.qty += 1; g.sqft += sqft;
+    groups.set(label, g);
+  });
+
+  // Transportation, Sub Total, GST, Grand Total under the main table (labels merged H:J / H:L as in the team's estimate).
+  const totals = (top: number, firstRow: number, amountCol: string, labelTo: string, kmCol: string, rateCol: string) => {
+    const t = top;
+    ws.mergeCells(`H${t}:${kmCol === 'K' ? 'J' : 'I'}${t}`);
+    ws.getCell(`H${t}`).value = 'Transportation Charge';
+    ws.getCell(`${kmCol}${t}`).value = TRANSPORT_KM;
+    ws.getCell(`${rateCol}${t}`).value = TRANSPORT_RATE;
+    ws.getCell(`${amountCol}${t}`).value = { formula: `${kmCol}${t}*${rateCol}${t}`, result: TRANSPORT_KM * TRANSPORT_RATE };
+    const lines: [string, string][] = [['Sub Total', `SUM(${amountCol}${firstRow}:${amountCol}${t})`], [`GST@${GST_RATE * 100}%`, `${amountCol}${t + 1}*${GST_RATE}`], ['Grand Total', `${amountCol}${t + 1}+${amountCol}${t + 2}`]];
+    lines.forEach(([label, formula], k) => {
+      const r = t + 1 + k;
+      ws.mergeCells(`H${r}:${labelTo}${r}`);
+      ws.getCell(`H${r}`).value = label;
+      ws.getCell(`H${r}`).font = { bold: true };
+      ws.getCell(`H${r}`).alignment = { horizontal: 'right' };
+      ws.getCell(`${amountCol}${r}`).value = { formula };
+      ws.getCell(`${amountCol}${r}`).font = { bold: true };
+    });
+    for (let r = t; r <= t + 3; r++) for (const col of ['H', 'I', 'J', 'K', 'L', 'M']) { if (col <= amountCol) { box(ws.getCell(`${col}${r}`)); } }
+    for (let r = t; r <= t + 3; r++) ws.getCell(`${amountCol}${r}`).numFmt = MONEY;
+    return t + 3;
+  };
+  const lastData = rows.length + 1;
+  const end = totals(lastData + 1, 2, 'M', 'L', 'K', 'L');
+
+  // Summary by board type.
+  const s0 = end + 3;
+  ws.mergeCells(`H${s0}:L${s0}`);
+  const title = ws.getCell(`H${s0}`);
+  title.value = `${project.name || project.client || project.code} | Summary`;
+  title.font = { bold: true, color: { argb: 'FFFFFFFF' } };
+  title.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: NAVY } };
+  const sh = ws.getRow(s0 + 1);
+  ['Sample Board Type', 'Qty', 'Sqft', 'Rate', 'Amount'].forEach((h, i) => { const c = sh.getCell(8 + i); c.value = h; c.font = { bold: true }; box(c); });
+  let r = s0 + 2;
+  for (const g of groups.values()) {
+    const row = ws.getRow(r);
+    row.getCell(8).value = g.label;
+    row.getCell(9).value = g.qty;
+    row.getCell(10).value = +g.sqft.toFixed(4);
+    row.getCell(11).value = g.rate;
+    row.getCell(12).value = g.rate == null ? null : { formula: g.perUnit ? `I${r}*K${r}` : `J${r}*K${r}` };
+    [10, 11, 12].forEach((c) => { row.getCell(c).numFmt = MONEY; });
+    for (let c = 8; c <= 12; c++) box(row.getCell(c));
+    r += 1;
+  }
+  totals(r, s0 + 2, 'L', 'K', 'J', 'K');
+
+  const buffer = Buffer.from((await wb.xlsx.writeBuffer()) as ArrayBuffer);
+  return { buffer, name: `${fileBase(project)}_Estimate.xlsx`, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
 }
 
 /* ------------------------------------------------ PPT: approved shops, existing template ------------------------------------------------ */
