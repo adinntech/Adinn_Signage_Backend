@@ -79,6 +79,13 @@ describe('normalise', () => {
   it('dup key ignores case and punctuation', () => {
     expect(dupKeyOf({ shopName: 'ABC Traders', dealerName: 'Raj', district: 'Vellore' })).toBe(dupKeyOf({ shopName: 'abc  traders.', dealerName: 'RAJ', district: 'vellore' }));
   });
+  it('a GST number needs the right check character, not only the right shape', () => {
+    const code = (g: string) => normalise({ shopName: 'ABC', gstin: g }, { scenario: 'MEASUREMENT_REQUIRED' }).errors.map((e) => e.code);
+    expect(code('33GXOPM0159M1ZY')).toEqual([]);
+    expect(code('33gxopm0159m1zy')).toEqual([]);
+    expect(code('33GXOPM0159M1ZA')).toEqual(['BAD_GST']);
+    expect(code('33GXOPM0159M1Z')).toEqual(['BAD_GST']);
+  });
 });
 
 describe('the Madurai recce test workbook', () => {

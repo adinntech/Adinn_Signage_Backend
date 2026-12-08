@@ -4,7 +4,8 @@ import { AppError } from '../../common/errors';
 import { assertNotCancelled } from '../../common/project-access';
 import { escapeRegex, objectId, pageMeta, type Actor } from '../../common/query';
 import { recordAudit } from '../audit/audit.service';
-import { getPolicy } from '../costing/costing.service';
+import { getPolicy, syncInhouseSuspense } from '../costing/costing.service';
+import { User } from '../users/user.model';
 import { Project } from '../projects/project.model';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
@@ -21,8 +22,11 @@ export const assignBody = z
     siteIds: z.array(objectId).min(1, 'Select at least one shop').max(20000),
     channel: z.enum(['VENDOR', 'IN_HOUSE', 'NONE']),
     vendorId: objectId.optional(),
+    /** In-house only: the recce login who holds these shops. Moving some of the shops to another login keeps the rest where they are. */
+    assigneeId: objectId.optional(),
   })
-  .refine((v) => v.channel !== 'VENDOR' || !!v.vendorId, { path: ['vendorId'], message: 'Choose the vendor' });
+  .refine((v) => v.channel !== 'VENDOR' || !!v.vendorId, { path: ['vendorId'], message: 'Choose the vendor' })
+  .refine((v) => !v.assigneeId || v.channel === 'IN_HOUSE', { path: ['assigneeId'], message: 'A recce login can only be chosen for the in-house team' });
 export const listQuery = z.object({
   q: z.string().trim().max(100).optional(),
   district: z.string().trim().max(120).optional(),
@@ -48,8 +52,8 @@ async function requireProject(projectId: string) {
 }
 const originOf = (p: { originLat?: number | null; originLng?: number | null }): LatLng | null => (hasCoords({ lat: p.originLat, lng: p.originLng }) ? { lat: p.originLat as number, lng: p.originLng as number } : null);
 
-interface Row { _id: Types.ObjectId; seq: number; siteCode: string; shopName?: string; dealerName?: string; location?: string; district?: string; mobile?: string; address1?: string; address2?: string; address3?: string; pincode?: string; geoQuality?: string; lat?: number | null; lng?: number | null; channel?: string; vendor?: Types.ObjectId | null }
-const LIGHT = 'seq siteCode shopName dealerName location district mobile address1 address2 address3 pincode geoQuality lat lng channel vendor';
+interface Row { _id: Types.ObjectId; seq: number; siteCode: string; shopName?: string; dealerName?: string; location?: string; district?: string; mobile?: string; address1?: string; address2?: string; address3?: string; pincode?: string; geoQuality?: string; lat?: number | null; lng?: number | null; channel?: string; vendor?: Types.ObjectId | null; assignedTo?: Types.ObjectId | null }
+const LIGHT = 'seq siteCode shopName dealerName location district mobile address1 address2 address3 pincode geoQuality lat lng channel vendor assignedTo';
 
 async function loadSites(projectId: string, extra: Record<string, unknown> = {}) {
   return Site.find({ project: projectId, deletedAt: null, ...extra }).select(LIGHT).sort({ seq: 1 }).limit(20000).lean<Row[]>();
@@ -123,6 +127,12 @@ export async function getOverview(projectId: string) {
   };
 }
 
+/** The active in-house recce logins an Operations person can give shops to (with the shops they hold in this project is not needed here). */
+export async function inhouseLogins() {
+  const users = await User.find({ role: 'RECCE_EXECUTIVE', isActive: true, deletedAt: null }).select('name phone employeeId').sort({ name: 1 }).lean();
+  return users.map((u) => ({ id: String(u._id), name: u.name, phone: u.phone ?? null, employeeId: u.employeeId ?? null }));
+}
+
 export async function listAllocation(projectId: string, q: z.infer<typeof listQuery>) {
   const project = await requireProject(projectId);
   const origin = originOf(project);
@@ -143,7 +153,9 @@ export async function listAllocation(projectId: string, q: z.infer<typeof listQu
   const items = filtered.slice((q.page - 1) * q.limit, q.page * q.limit);
   const vendors = await Vendor.find({ _id: { $in: items.filter((i) => i.vendor).map((i) => i.vendor) } }).select('name code').lean();
   const vName = new Map(vendors.map((v) => [String(v._id), `${v.name}`]));
-  return { items: items.map((i) => ({ ...i, vendorName: i.vendor ? vName.get(String(i.vendor)) ?? null : null })), meta: pageMeta(q.page, q.limit, filtered.length) };
+  const holders = await User.find({ _id: { $in: [...new Set(items.filter((i) => i.assignedTo && i.channel === 'IN_HOUSE').map((i) => String(i.assignedTo)))] } }).select('name').lean();
+  const hName = new Map(holders.map((u) => [String(u._id), u.name]));
+  return { items: items.map((i) => ({ ...i, vendorName: i.vendor ? vName.get(String(i.vendor)) ?? null : null, assigneeName: i.channel === 'IN_HOUSE' && i.assignedTo ? hName.get(String(i.assignedTo)) ?? null : null })), meta: pageMeta(q.page, q.limit, filtered.length) };
 }
 
 /** Every shop with a position, for the map (light fields only). */
@@ -181,9 +193,17 @@ export async function assign(projectId: string, body: z.infer<typeof assignBody>
         : { channel: { $ne: 'IN_HOUSE' } };
   await Site.updateMany({ ...filter, ...changesHands }, { $unset: { assignedTo: 1, assignedToAt: 1, assignedToBy: 1 }, $set: { status: 'PENDING' } });
   const r = await Site.updateMany(filter, set);
+  // In-house with a chosen login: these shops (and only these) go to that person, even when they were another in-house person's.
+  let holder: { name: string } | null = null;
+  if (body.channel === 'IN_HOUSE' && body.assigneeId) {
+    holder = await User.findOne({ _id: body.assigneeId, role: 'RECCE_EXECUTIVE', isActive: true, deletedAt: null }).select('name').lean();
+    if (!holder) throw AppError.conflict('Choose an active in-house recce login');
+    await Site.updateMany(filter, { $set: { assignedTo: body.assigneeId, assignedToAt: new Date(), assignedToBy: actor.id, status: 'IN_PROGRESS' } });
+  }
+  await syncInhouseSuspense(projectId, actor); // the estimated cost follows the shops (no-op until the plan is assigned)
   if (body.channel === 'VENDOR') await notifyNewShops(projectId, { kind: 'VENDOR', vendorId: body.vendorId as string }, fresh, actor);
   else if (body.channel === 'IN_HOUSE') await notifyNewShops(projectId, { kind: 'IN_HOUSE' }, fresh, actor);
-  await recordAudit({ actor, action: 'ALLOCATE', entity: 'Project', entityId: projectId, project: projectId, reason: `${r.modifiedCount} shop(s) → ${body.channel === 'VENDOR' ? vendor?.name : body.channel === 'IN_HOUSE' ? 'in-house team' : 'unassigned'}` });
+  await recordAudit({ actor, action: 'ALLOCATE', entity: 'Project', entityId: projectId, project: projectId, reason: `${r.modifiedCount} shop(s) → ${body.channel === 'VENDOR' ? vendor?.name : body.channel === 'IN_HOUSE' ? (holder ? `in-house: ${holder.name}` : 'in-house team') : 'unassigned'}` });
   return { affected: r.modifiedCount, overview: await getOverview(projectId) };
 }
 

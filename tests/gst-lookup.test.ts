@@ -109,5 +109,7 @@ describe('GST check for the recce phone', () => {
     expect((await checkGstForField('29AAGCA2094M1ZK')).state).toBe('NOT_FOUND');
     stub(500, {});
     expect((await checkGstForField('27AAGCA2094M1ZK')).state).toBe('UNAVAILABLE');
+    // Even when nobody knows the company, the number itself still gives state, PAN and holder type.
+    expect(await checkGstForField('33AFOPU0177R1ZL')).toMatchObject({ state: 'UNAVAILABLE', legalName: null, stateName: 'Tamil Nadu (33)', pan: 'AFOPU0177R', entityType: 'Individual / proprietor' });
   });
 });

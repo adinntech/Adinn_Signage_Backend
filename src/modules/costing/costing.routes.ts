@@ -38,4 +38,6 @@ costRouter.post(`${P}/decide`, authenticate, requirePermission('finance:manage')
 costRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignPlan(pid(req), actorOf(req)))));
 costRouter.get(`${P}/logins`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legLogins(pid(req)))));
 costRouter.post(`${P}/assign-logins`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignLogins(pid(req), svc.loginsBody.parse(req.body), actorOf(req)))));
+// Re-works each in-house person's suspense from the shops they hold now (same thing that runs after every allocation).
+costRouter.post(`${P}/suspense-sync`, ...write, asyncHandler(async (req, res) => { await svc.syncInhouseSuspense(pid(req), actorOf(req)); ok(res, { synced: true }); }));
 costRouter.post(`${P}/client-decision`, ...write, asyncHandler(async (req, res) => ok(res, await svc.clientDecision(pid(req), svc.clientBody.parse(req.body), actorOf(req)))));

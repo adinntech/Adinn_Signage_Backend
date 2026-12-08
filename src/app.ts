@@ -14,6 +14,7 @@ import { userRouter } from './modules/users/user.routes';
 import { siteRouter } from './modules/sites/site.routes';
 import { boardRouter } from './modules/boards/boardOption.routes';
 import { costRouter } from './modules/costing/costing.routes';
+import { suspenseRouter } from './modules/suspense/suspense.routes';
 import { expenseRouter } from './modules/expenses/expense.routes';
 import { recceCostRouter } from './modules/recce-cost/recceCost.routes';
 import { vendorRouter } from './modules/vendors/vendor.routes';
@@ -82,6 +83,7 @@ export function createApp() {
   app.use('/api/v1', siteRouter);
   app.use('/api/v1', boardRouter);
   app.use('/api/v1', costRouter);
+  app.use('/api/v1', suspenseRouter);
   app.use('/api/v1', expenseRouter);
   app.use('/api/v1', recceCostRouter);
   app.use('/api/v1/vendors', vendorRouter);

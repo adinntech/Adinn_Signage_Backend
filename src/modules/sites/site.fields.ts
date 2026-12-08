@@ -1,6 +1,8 @@
 // Pure field definitions, header auto-mapping, normalisation and validation for site rows.
 // Shared by Excel import, manual add and inline edit so every path applies the same rules.
 
+import { isValidGstin } from '../../common/gst';
+
 export const UNITS = ['ft', 'in', 'm', 'cm', 'mm'] as const;
 export type Unit = (typeof UNITS)[number];
 export const SCENARIOS = ['MEASUREMENT_REQUIRED', 'CLIENT_PROVIDED'] as const;
@@ -182,8 +184,9 @@ export function normalise(raw: Raw, opts: { scenario: Scenario; defaultUnit?: Un
 
   const gst = s(raw.gstin).toUpperCase().replace(/\s/g, '');
   if (gst) {
-    if (GST_RE.test(gst)) v.gstin = gst;
-    else err('gstin', 'BAD_GST', `Invalid GST number "${gst}"`);
+    if (!GST_RE.test(gst)) err('gstin', 'BAD_GST', `Invalid GST number "${gst}"`);
+    else if (!isValidGstin(gst)) err('gstin', 'BAD_GST', `Invalid GST number "${gst}" (wrong check character, please verify)`);
+    else v.gstin = gst;
   }
 
   // Measurements: a combined size cell wins over separate width/height.
