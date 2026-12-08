@@ -10,6 +10,7 @@ import { CostPlan } from '../costing/costing.model';
 import { Expense } from '../expenses/expense.model';
 import { Suspense } from '../suspense/suspense.model';
 import { RecceBill } from '../recce-bills/recceBill.model';
+import { RecceReturn } from '../recce-returns/recceReturn.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
@@ -35,6 +36,7 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'Expense claims', model: Expense, field: 'project' },
   { name: 'In-house suspense', model: Suspense, field: 'project' },
   { name: 'In-house recce bills', model: RecceBill, field: 'project' },
+  { name: 'In-house cash returns', model: RecceReturn, field: 'project' },
   { name: 'Shop contact states', model: ShopContact, field: 'project' },
   { name: 'Shop contact attempts', model: ShopContactAttempt, field: 'project' },
   { name: 'Recce trip claims', model: RecceTrip, field: 'project' },
