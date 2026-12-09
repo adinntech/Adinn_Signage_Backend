@@ -2,7 +2,6 @@ import { Types } from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
 import { objectId, type Actor } from '../../common/query';
-import { mobileRule } from '../../common/validators/contact';
 import { getStorageFor, type StorageType } from '../files/storage';
 import { discardStoredFiles, eraseStoredFile, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
 import { Project } from '../projects/project.model';
@@ -18,12 +17,19 @@ import { RecceSubmission } from './recceReview.model';
  */
 
 const text = (max: number) => z.string().trim().max(max);
+/**
+ * The sales manager phone (2026-12-08): exactly ten ASCII digits 0-9, kept as typed (leading zeros stay; no country code, spaces or
+ * symbols, nothing trimmed, rewritten or cut). Only this field: the shared `mobileRule` of clients / projects / sales is unchanged.
+ * Older stored values are never rewritten; they are only checked again when the phone sends a new value.
+ */
+export const SALES_MANAGER_PHONE_MESSAGE = 'Phone number must be exactly 10 digits (0-9)';
+const salesManagerPhone = z.string().regex(/^[0-9]{10}$/, SALES_MANAGER_PHONE_MESSAGE);
 /** `strict()` rejects any other property (no mass assignment). Blank = clear; anything else must be valid. */
 export const salesManagerBody = z
   .object({
     name: text(120).optional(),
     email: z.union([z.literal(''), z.string().trim().toLowerCase().max(254).email('Enter a valid email address')]).optional(),
-    phone: z.union([z.literal(''), mobileRule]).optional(),
+    phone: z.union([z.literal(''), salesManagerPhone], { error: SALES_MANAGER_PHONE_MESSAGE }).optional(),
   })
   .strict();
 
