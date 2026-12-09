@@ -1,0 +1,443 @@
+import { randomUUID } from 'node:crypto';
+import path from 'node:path';
+import { Types } from 'mongoose';
+import { z } from 'zod';
+import { AppError } from '../../common/errors';
+import { nextSeq } from '../../common/counter.model';
+import { assertNotCancelled, assertProjectAccess } from '../../common/project-access';
+import { objectId, type Actor } from '../../common/query';
+import { recordAudit } from '../audit/audit.service';
+import { clientNameOf } from '../clients/clientDetails';
+import { discardStoredFiles, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
+import { getStorageFor, type StorageType } from '../files/storage';
+import type { StoredFile } from '../files/storedFile.schema';
+import { notify } from '../notifications/notification.service';
+import { Project } from '../projects/project.model';
+import { User } from '../users/user.model';
+import { projectMoney, settleFromBill, toPaise, toRupees } from '../suspense/suspense.service';
+import { RecceBill, type RecceBillStatus } from './recceBill.model';
+
+/* ------------------------------------------------------------------ input rules */
+
+/** Rupees, more than zero, at most 2 decimals, at most ₹10,00,000 per bill. Numbers only (no strings, no exponent forms). */
+export const billAmount = z
+  .number({ error: 'Enter the bill amount' })
+  .finite()
+  .gt(0, 'The amount must be more than zero')
+  .max(1_000_000, 'The amount is too large')
+  .refine((v) => Math.abs(v * 100 - Math.round(v * 100)) < 1e-6, 'Use at most 2 decimal places');
+const description = z.string().trim().max(1000, 'Description is too long').default('');
+const rowKey = z.string().regex(/^[A-Za-z0-9_-]{1,40}$/, 'Invalid row key');
+export const MAX_ROWS = 20;
+export const MAX_FILES_PER_BILL = 10;
+export const MAX_VOICE_PER_BILL = 3;
+
+export const submitMeta = z.object({
+  idempotencyKey: z.string().trim().min(8).max(100),
+  bills: z.array(z.object({ key: rowKey, amount: billAmount, description })).min(1, 'Add at least one bill').max(MAX_ROWS, `At most ${MAX_ROWS} bills at a time`),
+});
+export const editMeta = z.object({
+  expectedVersion: z.number().int().min(1),
+  amount: billAmount,
+  description,
+  keepFiles: z.array(objectId).max(MAX_FILES_PER_BILL).default([]),
+  keepVoice: z.array(objectId).max(MAX_VOICE_PER_BILL).default([]),
+});
+export const reviewBody = z.object({ expectedVersion: z.number().int().min(1) });
+export const rejectBody = reviewBody.extend({ reason: z.string().trim().min(5, 'Enter the reason (at least 5 characters)').max(500) });
+export const reviewListQuery = z.object({
+  projectId: objectId,
+  status: z.enum(['PENDING', 'REJECTED', 'SETTLING', 'SETTLED']).optional(),
+  userId: objectId.optional(),
+  from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+});
+
+/** The JSON part of a multipart request (field `meta`). */
+export function parseMeta<T>(schema: z.ZodType<T>, raw: unknown): T {
+  let v: unknown = raw;
+  if (typeof raw === 'string') {
+    try {
+      v = JSON.parse(raw);
+    } catch {
+      throw AppError.badRequest('meta must be JSON');
+    }
+  }
+  return schema.parse(v);
+}
+
+const BILL_EXT = new Set(['.jpg', '.jpeg', '.png', '.pdf']);
+const VOICE_EXT = new Set(['.m4a', '.aac', '.mp3', '.ogg', '.wav', '.webm']);
+
+/* ------------------------------------------------------------------ helpers */
+
+interface BillVersion { version: number; amountPaise: number; description?: string | null; files?: StoredFile[] | null; voice?: StoredFile[] | null; submittedAt: Date }
+interface BillEvent { at: Date; by?: Types.ObjectId | null; action: string; version?: number | null; amountPaise?: number | null; reason?: string | null }
+/** A bill as read with `.lean()` / `.toObject()`. */
+interface BillLean {
+  _id: Types.ObjectId; billNo: string; batchId: string; project: Types.ObjectId; user: Types.ObjectId; status: string; currentVersion: number; amountPaise: number;
+  versions: BillVersion[]; events: BillEvent[]; submittedAt: Date; updatedAt?: Date;
+  rejectedBy?: Types.ObjectId | null; rejectedAt?: Date | null; rejectionReason?: string | null; rejectedVersion?: number | null;
+  approvedBy?: Types.ObjectId | null; approvedAt?: Date | null; approvedVersion?: number | null; settledAt?: Date | null; settlementRef?: string | null;
+}
+
+async function projectInfo(projectId: string) {
+  const p = await Project.findOne({ _id: projectId, deletedAt: null }).select('code name client clientDetails assignedTo').lean();
+  if (!p) throw AppError.notFound('Project not found');
+  return p;
+}
+
+/** Only an in-house recce login, and only a project it works on (same scope as its shops). */
+async function assertInhouse(actor: Actor, projectId: string) {
+  if (actor.role !== 'RECCE_EXECUTIVE') throw AppError.forbidden('Bills are only for in-house recce logins');
+  await assertProjectAccess(actor, projectId);
+}
+
+/** Recce Operations (and Super Admin): only projects in their existing scope. */
+async function assertReviewer(actor: Actor, projectId: string) {
+  if (!['OPERATIONS', 'RECCE_COORDINATOR', 'SUPER_ADMIN'].includes(actor.role)) throw AppError.forbidden();
+  await assertProjectAccess(actor, projectId);
+}
+
+/** Stores the bill pictures / PDFs and voice notes of one row (validated: type, real content, size). */
+async function storeRowFiles(actor: Actor, project: Awaited<ReturnType<typeof projectInfo>>, billId: Types.ObjectId, files: UploadedFile[], voice: UploadedFile[]) {
+  for (const f of files) if (!BILL_EXT.has(path.extname(f.originalname).toLowerCase())) throw AppError.badRequest(`${f.originalname}: only JPG, PNG or PDF bills are accepted`);
+  for (const f of voice) if (!VOICE_EXT.has(path.extname(f.originalname).toLowerCase())) throw AppError.badRequest(`${f.originalname}: this voice note format is not accepted`);
+  const clientName = (await clientNameOf(project as never)) ?? 'Client';
+  const stored: { files: StoredFile[]; voice: StoredFile[] } = { files: [], voice: [] };
+  const owner = { entity: 'RecceBill', id: billId };
+  try {
+    for (const f of files) stored.files.push(await storeEmbeddedFile({ category: 'RECCE_BILL', clientName, folderKey: project.code, file: f, actor, owner } as never));
+    for (const f of voice) stored.voice.push(await storeEmbeddedFile({ category: 'RECCE_BILL_VOICE_NOTE', clientName, folderKey: project.code, file: f, actor, owner } as never));
+  } catch (e) {
+    await discardStoredFiles([...stored.files, ...stored.voice]);
+    throw e;
+  }
+  return stored;
+}
+
+const fileView = (f: StoredFile) => ({ id: String(f.fileId), name: f.name ?? 'file', mimeType: f.mimeType ?? null, size: f.size ?? null, kind: f.kind ?? null });
+
+async function namesOf(ids: (Types.ObjectId | null | undefined)[]) {
+  const list = [...new Set(ids.filter(Boolean).map(String))];
+  const users = list.length ? await User.find({ _id: { $in: list } }).select('name role').lean() : [];
+  return new Map(users.map((u) => [String(u._id), { name: u.name as string, role: u.role as string }]));
+}
+
+/** Everything a client shows for one bill. Files are opened through the bill's own file route (never a storage URL). */
+function present(b: BillLean, names: Map<string, { name: string; role: string }>) {
+  const n = (id: unknown) => (id ? (names.get(String(id))?.name ?? null) : null);
+  const cur = b.versions.find((v) => v.version === b.currentVersion) ?? b.versions[b.versions.length - 1]!;
+  const lastEvent = b.events[b.events.length - 1];
+  return {
+    id: String(b._id),
+    billNo: b.billNo,
+    batchId: b.batchId,
+    projectId: String(b.project),
+    user: { id: String(b.user), name: n(b.user) },
+    status: b.status as RecceBillStatus,
+    /** Pending again after a rejection (label "Resubmitted"). */
+    resubmitted: b.status === 'PENDING' && lastEvent?.action === 'RESUBMITTED',
+    currentVersion: b.currentVersion,
+    amount: toRupees(b.amountPaise),
+    description: cur.description ?? '',
+    files: (cur.files ?? []).map(fileView),
+    voice: (cur.voice ?? []).map(fileView),
+    submittedAt: b.submittedAt,
+    lastSubmittedAt: cur.submittedAt,
+    updatedAt: b.updatedAt,
+    editable: b.status === 'PENDING' || b.status === 'REJECTED',
+    rejection: b.rejectedAt ? { by: n(b.rejectedBy), at: b.rejectedAt, reason: b.rejectionReason ?? '', version: b.rejectedVersion ?? null } : null,
+    approval: b.approvedAt ? { by: n(b.approvedBy), at: b.approvedAt, version: b.approvedVersion ?? null } : null,
+    settledAt: b.settledAt ?? null,
+    settlementRef: b.settlementRef ?? null,
+    versions: b.versions.map((v) => ({ version: v.version, amount: toRupees(v.amountPaise), description: v.description ?? '', files: (v.files ?? []).map(fileView), voice: (v.voice ?? []).map(fileView), submittedAt: v.submittedAt })),
+    events: b.events.map((e) => ({ at: e.at, action: e.action, version: e.version ?? null, amount: e.amountPaise != null ? toRupees(e.amountPaise) : null, reason: e.reason ?? null, by: n(e.by) })),
+  };
+}
+
+async function presentAll(bills: BillLean[]) {
+  const names = await namesOf(bills.flatMap((b) => [b.user, b.rejectedBy, b.approvedBy, ...b.events.map((e) => e.by)]));
+  return bills.map((b) => present(b, names));
+}
+
+/** Counts and amounts per status (latest version of each bill, each bill once). */
+function overview(bills: BillLean[]) {
+  const by = (s: RecceBillStatus[]) => bills.filter((b) => s.includes(b.status as RecceBillStatus));
+  const sum = (l: BillLean[]) => toRupees(l.reduce((n, b) => n + b.amountPaise, 0));
+  const open = by(['PENDING', 'SETTLING']);
+  return {
+    total: { count: bills.length, amount: sum(bills) },
+    pending: { count: open.length, amount: sum(open) },
+    rejected: { count: by(['REJECTED']).length, amount: sum(by(['REJECTED'])) },
+    settled: { count: by(['SETTLED']).length, amount: sum(by(['SETTLED'])) },
+    // Approved by Recce Operations (approve = settle): settled plus the short SETTLING step, each bill once, its current version only.
+    approved: { count: by(['SETTLING', 'SETTLED']).length, amount: sum(by(['SETTLING', 'SETTLED'])) },
+    submittedBillsAmount: sum(open),
+    submittedBillsCount: open.length,
+  };
+}
+
+const opsOf = (p: { assignedTo?: unknown }) => (p.assignedTo ? [String(p.assignedTo)] : []);
+
+/* ------------------------------------------------------------------ in-house person (mobile) */
+
+/**
+ * Submits one or more bills at once (rows of the Submit Bills screen). Each row becomes its own bill, all sharing one batch id.
+ * The time stamps come from the server. A retry with the same idempotency key returns the bills of the first call.
+ */
+export async function submitBills(actor: Actor, projectId: string, meta: z.infer<typeof submitMeta>, uploads: (UploadedFile & { fieldname: string })[]) {
+  await assertInhouse(actor, projectId);
+  await assertNotCancelled(projectId);
+  const already = await RecceBill.find({ user: actor.id, submissionKey: meta.idempotencyKey }).sort({ billNo: 1 }).lean();
+  if (already.length) {
+    if (already.some((b) => String(b.project) !== projectId)) throw AppError.conflict('This idempotency key was used for another project');
+    return { batchId: already[0]!.batchId, bills: await presentAll(already as never) };
+  }
+  const keys = meta.bills.map((b) => b.key);
+  if (new Set(keys).size !== keys.length) throw AppError.badRequest('Two bills have the same row key');
+  const known = new Set(keys.flatMap((k) => [`file_${k}`, `voice_${k}`]));
+  const stray = uploads.find((u) => !known.has(u.fieldname));
+  if (stray) throw AppError.badRequest(`Unexpected file field ${stray.fieldname}`);
+  for (const b of meta.bills) {
+    const files = uploads.filter((u) => u.fieldname === `file_${b.key}`);
+    const voice = uploads.filter((u) => u.fieldname === `voice_${b.key}`);
+    if (!files.length) throw new AppError(422, 'VALIDATION_ERROR', 'Every bill needs at least one picture or PDF', [{ path: `bills.${b.key}.files`, message: 'Attach the bill' }]);
+    if (files.length > MAX_FILES_PER_BILL) throw AppError.badRequest(`At most ${MAX_FILES_PER_BILL} files per bill`);
+    if (voice.length > MAX_VOICE_PER_BILL) throw AppError.badRequest(`At most ${MAX_VOICE_PER_BILL} voice notes per bill`);
+  }
+  const project = await projectInfo(projectId);
+  const batchId = randomUUID();
+  const now = new Date();
+  const stored: StoredFile[] = [];
+  const docs: Record<string, unknown>[] = [];
+  try {
+    for (const b of meta.bills) {
+      const _id = new Types.ObjectId();
+      const files = await storeRowFiles(actor, project, _id, uploads.filter((u) => u.fieldname === `file_${b.key}`), uploads.filter((u) => u.fieldname === `voice_${b.key}`));
+      stored.push(...files.files, ...files.voice);
+      const paise = toPaise(b.amount);
+      docs.push({
+        _id, billNo: `RB-${String(await nextSeq('recceBill')).padStart(6, '0')}`, batchId, project: projectId, user: actor.id, status: 'PENDING',
+        currentVersion: 1, amountPaise: paise, submittedAt: now, submissionKey: meta.idempotencyKey, rowKey: b.key,
+        versions: [{ version: 1, amountPaise: paise, description: b.description, files: files.files, voice: files.voice, submittedAt: now, submittedBy: actor.id }],
+        events: [{ at: now, by: actor.id, action: 'SUBMITTED', version: 1, amountPaise: paise }],
+      });
+    }
+    await RecceBill.insertMany(docs, { ordered: true });
+  } catch (e) {
+    await discardStoredFiles(stored);
+    // The same submit raced itself (double tap / network retry): hand back what the first one stored.
+    if ((e as { code?: number }).code === 11000) {
+      await RecceBill.deleteMany({ _id: { $in: docs.map((d) => d._id) }, submissionKey: meta.idempotencyKey, user: actor.id, batchId });
+      const won = await RecceBill.find({ user: actor.id, submissionKey: meta.idempotencyKey }).sort({ billNo: 1 }).lean();
+      if (won.length) return { batchId: won[0]!.batchId, bills: await presentAll(won as never) };
+    }
+    throw e;
+  }
+  const total = docs.reduce((n, d) => n + (d.amountPaise as number), 0);
+  await recordAudit({ actor, action: 'RECCE_BILL_SUBMIT', entity: 'RecceBill', entityId: docs[0]!._id as Types.ObjectId, project: projectId, reason: `${docs.length} bill(s), ₹${toRupees(total)}` });
+  const client = { name: await clientNameOf(project as never) };
+  void notify({
+    recipients: opsOf(project), kind: 'COST_APPROVAL', title: 'Recce bills submitted',
+    body: `${docs.length} bill(s) for ₹${toRupees(total)} are waiting for review on ${project.code}.`,
+    project: { _id: project._id, code: project.code, clientName: client.name ?? undefined }, path: `/recce-tracking?project=${projectId}&tab=bills`, actorId: actor.id,
+    dedupe: (r) => `recce-bill-submit:${batchId}:${r}`,
+  });
+  const out = await RecceBill.find({ batchId }).sort({ billNo: 1 }).lean();
+  return { batchId, bills: await presentAll(out as never) };
+}
+
+/** The person's own bills of one project, newest first, with the totals of the "Submitted Bills & Amount" tile. */
+export async function myBills(actor: Actor, projectId: string) {
+  await assertInhouse(actor, projectId);
+  const bills = await RecceBill.find({ project: projectId, user: actor.id }).sort({ submittedAt: -1, billNo: -1 }).lean();
+  return { projectId, summary: overview(bills as never), bills: await presentAll(bills as never) };
+}
+
+async function myBill(actor: Actor, projectId: string, billId: string) {
+  await assertInhouse(actor, projectId);
+  const b = await RecceBill.findOne({ _id: billId, project: projectId, user: actor.id });
+  if (!b) throw AppError.notFound('Bill not found');
+  return b;
+}
+
+export async function myBillDetail(actor: Actor, projectId: string, billId: string) {
+  const b = await myBill(actor, projectId, billId);
+  return (await presentAll([b.toObject() as never]))[0];
+}
+
+/**
+ * Edit of a PENDING bill, or correction of a REJECTED one (= resubmit). Appends a new immutable version; earlier versions,
+ * files and the rejection stay in the history. A settled (or settling) bill can never change. `expectedVersion` must be the
+ * version the person saw, so an edit never overwrites a review made meanwhile.
+ */
+export async function editBill(actor: Actor, projectId: string, billId: string, meta: z.infer<typeof editMeta>, uploads: (UploadedFile & { fieldname: string })[]) {
+  const b = await myBill(actor, projectId, billId);
+  await assertNotCancelled(projectId);
+  if (b.status !== 'PENDING' && b.status !== 'REJECTED') throw AppError.conflict('A settled bill cannot be changed');
+  if (b.currentVersion !== meta.expectedVersion) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
+  const stray = uploads.find((u) => u.fieldname !== 'file' && u.fieldname !== 'voice');
+  if (stray) throw AppError.badRequest(`Unexpected file field ${stray.fieldname}`);
+  const cur = b.versions.find((v) => v.version === b.currentVersion)!;
+  const keepFiles = (cur.files ?? []).filter((f) => meta.keepFiles.includes(String(f.fileId)));
+  const keepVoice = (cur.voice ?? []).filter((f) => meta.keepVoice.includes(String(f.fileId)));
+  if (keepFiles.length !== meta.keepFiles.length || keepVoice.length !== meta.keepVoice.length) throw AppError.badRequest('A kept file is not part of this bill');
+  const newFiles = uploads.filter((u) => u.fieldname === 'file');
+  const newVoice = uploads.filter((u) => u.fieldname === 'voice');
+  if (keepFiles.length + newFiles.length === 0) throw new AppError(422, 'VALIDATION_ERROR', 'Every bill needs at least one picture or PDF', [{ path: 'files', message: 'Attach the bill' }]);
+  if (keepFiles.length + newFiles.length > MAX_FILES_PER_BILL) throw AppError.badRequest(`At most ${MAX_FILES_PER_BILL} files per bill`);
+  if (keepVoice.length + newVoice.length > MAX_VOICE_PER_BILL) throw AppError.badRequest(`At most ${MAX_VOICE_PER_BILL} voice notes per bill`);
+  const project = await projectInfo(projectId);
+  const stored = await storeRowFiles(actor, project, b._id, newFiles, newVoice);
+  const now = new Date();
+  const version = b.currentVersion + 1;
+  const paise = toPaise(meta.amount);
+  const action = b.status === 'REJECTED' ? 'RESUBMITTED' : 'EDITED';
+  const res = await RecceBill.updateOne(
+    { _id: b._id, rev: b.rev, currentVersion: b.currentVersion, status: { $in: ['PENDING', 'REJECTED'] } },
+    {
+      $set: { status: 'PENDING', currentVersion: version, amountPaise: paise },
+      $unset: { rejectedBy: 1, rejectedAt: 1, rejectionReason: 1, rejectedVersion: 1 },
+      $inc: { rev: 1 },
+      $push: {
+        versions: { version, amountPaise: paise, description: meta.description, files: [...keepFiles, ...stored.files], voice: [...keepVoice, ...stored.voice], submittedAt: now, submittedBy: actor.id },
+        // The rejection is kept in the history even though the bill is pending again.
+        events: { at: now, by: actor.id, action, version, amountPaise: paise },
+      },
+    },
+  );
+  if (!res.modifiedCount) {
+    await discardStoredFiles([...stored.files, ...stored.voice]);
+    throw AppError.conflict('This bill changed meanwhile. Reload and try again');
+  }
+  await recordAudit({ actor, action: `RECCE_BILL_${action}`, entity: 'RecceBill', entityId: b._id, project: projectId, reason: `${b.billNo} v${version} ₹${meta.amount}` });
+  if (action === 'RESUBMITTED') {
+    void notify({
+      recipients: opsOf(project), kind: 'COST_APPROVAL', title: 'Recce bill resubmitted', body: `${b.billNo} (₹${meta.amount}) was corrected and is waiting for review on ${project.code}.`,
+      project: { _id: project._id, code: project.code }, path: `/recce-tracking?project=${projectId}&tab=bills`, actorId: actor.id, dedupe: (r) => `recce-bill-resubmit:${b._id}:${version}:${r}`,
+    });
+  }
+  return myBillDetail(actor, projectId, billId);
+}
+
+/* ------------------------------------------------------------------ files (owner or reviewer) */
+
+async function streamOf(b: BillLean, fileId: string) {
+  const f = b.versions.flatMap((v) => [...(v.files ?? []), ...(v.voice ?? [])]).find((x) => String(x.fileId) === fileId);
+  if (!f?.key || !f.storage) throw AppError.notFound('File not found');
+  return { stream: await getStorageFor(f.storage as StorageType).stream(f.key), mimeType: f.mimeType ?? 'application/octet-stream', size: f.size ?? undefined, name: f.name ?? 'file' };
+}
+
+export async function myBillFile(actor: Actor, projectId: string, billId: string, fileId: string) {
+  const b = await myBill(actor, projectId, billId);
+  return streamOf(b.toObject() as never, fileId);
+}
+
+/* ------------------------------------------------------------------ Recce Operations (web /recce-tracking) */
+
+export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery>) {
+  await assertReviewer(actor, q.projectId);
+  const filter: Record<string, unknown> = { project: q.projectId };
+  if (q.userId) filter.user = q.userId;
+  if (q.from || q.to) {
+    const range: Record<string, Date> = {};
+    // Dates are IST calendar days.
+    if (q.from) range.$gte = new Date(`${q.from}T00:00:00+05:30`);
+    if (q.to) range.$lte = new Date(`${q.to}T23:59:59.999+05:30`);
+    filter.submittedAt = range;
+  }
+  const all = await RecceBill.find(filter).sort({ submittedAt: -1, billNo: -1 }).lean();
+  const shown = q.status ? all.filter((b) => b.status === q.status) : all;
+  const people = await namesOf([...new Set(all.map((b) => String(b.user)))].map((id) => new Types.ObjectId(id)));
+  return {
+    projectId: q.projectId,
+    summary: overview(all as never),
+    // Issued / outstanding suspense of this project (the chosen person only when filtered); read from the suspense ledger.
+    suspense: await projectMoney(q.projectId, q.userId),
+    people: [...people.entries()].map(([id, p]) => ({ id, name: p.name })),
+    bills: await presentAll(shown as never),
+  };
+}
+
+async function reviewerBill(actor: Actor, billId: string) {
+  const b = await RecceBill.findById(billId);
+  if (!b) throw AppError.notFound('Bill not found');
+  await assertReviewer(actor, String(b.project));
+  return b;
+}
+
+export async function reviewBillFile(actor: Actor, billId: string, fileId: string) {
+  const b = await reviewerBill(actor, billId);
+  return streamOf(b.toObject() as never, fileId);
+}
+
+/**
+ * Approve = settle (decision of 2026-12-08): the current version's amount moves into `settled` of the person's suspense for
+ * this project (oldest issued allocation first) and `outstanding` drops by the same amount. Only this bill changes.
+ * A second approval, an approval of an old version or of a rejected bill is refused (409); so is an amount above the
+ * outstanding (409 BILL_EXCEEDS_OUTSTANDING) — the bill then stays pending.
+ */
+export async function approveBill(actor: Actor, billId: string, body: z.infer<typeof reviewBody>) {
+  const b = await reviewerBill(actor, billId);
+  if (b.status === 'SETTLED' || b.status === 'SETTLING') throw AppError.conflict('This bill is already settled');
+  if (b.status !== 'PENDING') throw AppError.conflict('Only a bill waiting for review can be approved');
+  if (b.currentVersion !== body.expectedVersion) throw AppError.conflict('The bill was changed after you opened it. Review the new version');
+  const lock = await RecceBill.updateOne({ _id: b._id, rev: b.rev, status: 'PENDING', currentVersion: body.expectedVersion }, { $set: { status: 'SETTLING' }, $inc: { rev: 1 } });
+  if (!lock.modifiedCount) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
+  const ref = `${b.billNo}-v${b.currentVersion}`;
+  let parts: { suspense: Types.ObjectId; paise: number }[];
+  try {
+    parts = await settleFromBill({ userId: String(b.user), projectId: String(b.project), paise: b.amountPaise, ref, actor });
+  } catch (e) {
+    await RecceBill.updateOne({ _id: b._id, status: 'SETTLING' }, { $set: { status: 'PENDING' }, $inc: { rev: 1 } });
+    throw e;
+  }
+  const now = new Date();
+  await RecceBill.updateOne(
+    { _id: b._id, status: 'SETTLING' },
+    {
+      $set: { status: 'SETTLED', approvedBy: actor.id, approvedAt: now, approvedVersion: b.currentVersion, settledAt: now, settlementRef: ref, settlement: parts },
+      $inc: { rev: 1 },
+      $push: { events: { at: now, by: actor.id, action: 'SETTLED', version: b.currentVersion, amountPaise: b.amountPaise } },
+    },
+  );
+  await recordAudit({ actor, action: 'RECCE_BILL_APPROVE', entity: 'RecceBill', entityId: b._id, project: String(b.project), reason: `${ref} ₹${toRupees(b.amountPaise)} settled` });
+  const p = await Project.findById(b.project).select('code').lean();
+  void notify({
+    recipients: [String(b.user)], kind: 'COST_APPROVAL', title: 'Bill approved',
+    body: `${b.billNo} (₹${toRupees(b.amountPaise)}) was approved and settled.`, project: p ? { _id: p._id, code: p.code } : undefined, actorId: actor.id,
+    dedupe: (r) => `recce-bill-settled:${b._id}:${r}`,
+  });
+  return reviewOne(b._id);
+}
+
+/** Rejects the current version of ONE bill with a reason; the person sees the amount and the reason and may correct it. */
+export async function rejectBill(actor: Actor, billId: string, body: z.infer<typeof rejectBody>) {
+  const b = await reviewerBill(actor, billId);
+  if (b.status !== 'PENDING') throw AppError.conflict(b.status === 'REJECTED' ? 'This bill is already rejected' : 'A settled bill cannot be rejected');
+  if (b.currentVersion !== body.expectedVersion) throw AppError.conflict('The bill was changed after you opened it. Review the new version');
+  const now = new Date();
+  const res = await RecceBill.updateOne(
+    { _id: b._id, rev: b.rev, status: 'PENDING', currentVersion: body.expectedVersion },
+    {
+      $set: { status: 'REJECTED', rejectedBy: actor.id, rejectedAt: now, rejectionReason: body.reason, rejectedVersion: b.currentVersion },
+      $inc: { rev: 1 },
+      $push: { events: { at: now, by: actor.id, action: 'REJECTED', version: b.currentVersion, amountPaise: b.amountPaise, reason: body.reason } },
+    },
+  );
+  if (!res.modifiedCount) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
+  await recordAudit({ actor, action: 'RECCE_BILL_REJECT', entity: 'RecceBill', entityId: b._id, project: String(b.project), reason: `${b.billNo} v${b.currentVersion}: ${body.reason}` });
+  const p = await Project.findById(b.project).select('code').lean();
+  void notify({
+    recipients: [String(b.user)], kind: 'COST_APPROVAL', title: 'Bill rejected',
+    body: `${b.billNo} (₹${toRupees(b.amountPaise)}) was rejected: ${body.reason}`, project: p ? { _id: p._id, code: p.code } : undefined, actorId: actor.id,
+    dedupe: (r) => `recce-bill-rejected:${b._id}:${b.currentVersion}:${r}`,
+  });
+  return reviewOne(b._id);
+}
+
+async function reviewOne(id: Types.ObjectId) {
+  const b = await RecceBill.findById(id).lean();
+  return (await presentAll([b as never]))[0];
+}

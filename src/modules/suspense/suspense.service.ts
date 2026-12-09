@@ -7,6 +7,8 @@ import { recordAudit } from '../audit/audit.service';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { Suspense, SuspenseBalance } from './suspense.model';
+import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
+import { OPEN_RETURN_STATUSES, RecceReturn } from '../recce-returns/recceReturn.model';
 
 /* ---------- money: integer paise inside, rupees (2 decimals max) outside ---------- */
 export const toPaise = (rupees: number) => Math.round(rupees * 100);
@@ -48,11 +50,188 @@ export async function balanceRevision(userId: string): Promise<number> {
   return b!.revision;
 }
 
+/** Open bills (waiting for review or settlement) of one person, per project, in paise. Rejected and settled bills are not counted. */
+async function openBillsByProject(userId: string, projectId?: string) {
+  const match: Record<string, unknown> = { user: new Types.ObjectId(userId), status: { $in: OPEN_BILL_STATUSES } };
+  if (projectId) match.project = new Types.ObjectId(projectId);
+  const agg = (await RecceBill.aggregate([{ $match: match }, { $group: { _id: '$project', paise: { $sum: '$amountPaise' }, count: { $sum: 1 } } }])) as { _id: Types.ObjectId; paise: number; count: number }[];
+  return new Map(agg.map((a) => [String(a._id), { paise: a.paise, count: a.count }]));
+}
+/** "Submitted Bills & Amount": additive keys, never part of settled or outstanding until a bill is settled. */
+const billKeys = (b: { paise: number; count: number } | undefined) => ({ submittedBillsAmount: toRupees(b?.paise ?? 0), submittedBillsCount: b?.count ?? 0 });
+
+/** Cash-return requests of one person per project (paise, current version of each request once), by status group. */
+type ReturnTotals = { pending: number; pendingCount: number; rejected: number; rejectedCount: number; approvedCount: number };
+async function returnsByProject(userId: string, projectId?: string) {
+  const match: Record<string, unknown> = { user: new Types.ObjectId(userId) };
+  if (projectId) match.project = new Types.ObjectId(projectId);
+  const agg = (await RecceReturn.aggregate([{ $match: match }, { $group: { _id: { p: '$project', s: '$status' }, paise: { $sum: '$amountPaise' }, count: { $sum: 1 } } }])) as { _id: { p: Types.ObjectId; s: string }; paise: number; count: number }[];
+  const out = new Map<string, ReturnTotals>();
+  for (const a of agg) {
+    const k = String(a._id.p);
+    const t = out.get(k) ?? { pending: 0, pendingCount: 0, rejected: 0, rejectedCount: 0, approvedCount: 0 };
+    if ((OPEN_RETURN_STATUSES as string[]).includes(a._id.s)) { t.pending += a.paise; t.pendingCount += a.count; }
+    else if (a._id.s === 'REJECTED') { t.rejected += a.paise; t.rejectedCount += a.count; }
+    else if (a._id.s === 'RETURNED') t.approvedCount += a.count;
+    out.set(k, t);
+  }
+  return out;
+}
+/**
+ * Cash a person may still return on a project (paise): outstanding - open returns - open bills, never below zero
+ * (decision of 2026-12-08: bills come first, so a return never makes a later bill approval fail).
+ * `excludeReturnId` leaves one request out (its own edit or approval).
+ */
+export async function returnAvailability(userId: string, projectId: string, excludeReturnId?: string) {
+  const user = new Types.ObjectId(userId);
+  const project = new Types.ObjectId(projectId);
+  const rFilter: Record<string, unknown> = { user, project, status: { $in: OPEN_RETURN_STATUSES } };
+  if (excludeReturnId) rFilter._id = { $ne: new Types.ObjectId(excludeReturnId) };
+  const [rows, bills, returns] = await Promise.all([
+    Suspense.find({ user, project, status: 'ISSUED' }).select('status issuedPaise settledPaise returnedPaise').lean() as unknown as Promise<Row[]>,
+    RecceBill.find({ user, project, status: { $in: OPEN_BILL_STATUSES } }).select('amountPaise').lean(),
+    RecceReturn.find(rFilter).select('amountPaise').lean(),
+  ]);
+  const outstanding = rows.reduce((n, r) => n + outstandingOf(r), 0);
+  const openBills = bills.reduce((n, b) => n + (b.amountPaise as number), 0);
+  const openReturns = returns.reduce((n, b) => n + (b.amountPaise as number), 0);
+  return { outstanding, openBills, openReturns, available: Math.max(0, outstanding - openBills - openReturns) };
+}
+/** Additive return keys (existing keys keep their meaning). `available` is in paise or undefined when not computed. */
+const returnKeys = (t: ReturnTotals | undefined, available?: number) => ({
+  pendingReturnAmount: toRupees(t?.pending ?? 0), pendingReturnCount: t?.pendingCount ?? 0,
+  rejectedReturnAmount: toRupees(t?.rejected ?? 0), rejectedReturnCount: t?.rejectedCount ?? 0,
+  approvedReturnCount: t?.approvedCount ?? 0,
+  ...(available === undefined ? {} : { availableReturnAmount: toRupees(available) }),
+});
+
+/**
+ * Excess expense per project for one in-house person (paise). Ledger semantics (verified): for every non-cancelled allocation
+ * `issued - settled - returned` is its outstanding, and settled cash can never exceed issued minus returned (settle and
+ * settleFromBill refuse it). So, per project:
+ *   recognised expense = settled + open bills (PENDING / SETTLING, current version only; rejected / settled bills excluded)
+ *   net issued cash    = issued - returned
+ *   excess             = max(0, recognised expense - net issued cash)
+ * Computed project by project; a surplus in one project never offsets another. Read-only: nothing is written.
+ */
+export interface ProjectExcess {
+  projectId: string; issued: number; settled: number; returned: number; outstanding: number; pendingIssue: number;
+  billPaise: number; billCount: number; pendingBills: number; settlingBills: number; recognised: number; excess: number; lastUpdatedAt: Date | null;
+}
+export async function excessByProject(userId: string, projectId?: string): Promise<Map<string, ProjectExcess>> {
+  const user = new Types.ObjectId(userId);
+  const sFilter: Record<string, unknown> = { user, status: { $ne: 'CANCELLED' } };
+  const bFilter: Record<string, unknown> = { user, status: { $in: OPEN_BILL_STATUSES } };
+  if (projectId) sFilter.project = bFilter.project = new Types.ObjectId(projectId);
+  const [rows, bills] = await Promise.all([
+    Suspense.find(sFilter).select('project status issuedPaise settledPaise returnedPaise amountPaise updatedAt').lean() as unknown as Promise<(Row & { updatedAt?: Date })[]>,
+    RecceBill.find(bFilter).select('project status amountPaise updatedAt').lean() as unknown as Promise<{ project: Types.ObjectId; status: string; amountPaise: number; updatedAt?: Date }[]>,
+  ]);
+  const out = new Map<string, ProjectExcess>();
+  const get = (pid: string) => {
+    let e = out.get(pid);
+    if (!e) {
+      e = { projectId: pid, issued: 0, settled: 0, returned: 0, outstanding: 0, pendingIssue: 0, billPaise: 0, billCount: 0, pendingBills: 0, settlingBills: 0, recognised: 0, excess: 0, lastUpdatedAt: null };
+      out.set(pid, e);
+    }
+    return e;
+  };
+  const later = (e: ProjectExcess, d?: Date) => { if (d && (!e.lastUpdatedAt || d > e.lastUpdatedAt)) e.lastUpdatedAt = d; };
+  for (const r of rows) {
+    const e = get(String(r.project));
+    e.issued += r.issuedPaise; e.settled += r.settledPaise; e.returned += r.returnedPaise;
+    e.outstanding += outstandingOf(r); e.pendingIssue += pendingOf(r);
+    later(e, r.updatedAt);
+  }
+  for (const b of bills) {
+    const e = get(String(b.project));
+    e.billPaise += b.amountPaise; e.billCount += 1;
+    if (b.status === 'SETTLING') e.settlingBills += 1; else e.pendingBills += 1;
+    later(e, b.updatedAt);
+  }
+  for (const e of out.values()) {
+    e.recognised = e.settled + e.billPaise;
+    e.excess = Math.max(0, e.recognised - (e.issued - e.returned));
+  }
+  return out;
+}
+const totalExcess = (m: Map<string, ProjectExcess>) => [...m.values()].reduce((n, e) => n + e.excess, 0);
+
+/** Project-wise excess details of the signed-in in-house person (only projects with an excess). */
+export async function myExcess(actor: Actor) {
+  if (actor.role !== 'RECCE_EXECUTIVE') throw AppError.forbidden('Suspense is only for in-house recce logins');
+  const m = await excessByProject(actor.id);
+  const list = [...m.values()].filter((e) => e.excess > 0);
+  const info = new Map((await Project.find({ _id: { $in: list.map((e) => e.projectId) } }).select('name code').lean()).map((p) => [String(p._id), p]));
+  return {
+    excessAmount: toRupees(totalExcess(m)),
+    excessProjectCount: list.length,
+    projects: list
+      .sort((a, b) => b.excess - a.excess)
+      .map((e) => ({
+        projectId: e.projectId, code: info.get(e.projectId)?.code ?? null, name: info.get(e.projectId)?.name ?? null,
+        issued: toRupees(e.issued), outstanding: toRupees(e.outstanding), settled: toRupees(e.settled), returned: toRupees(e.returned),
+        submittedBillsAmount: toRupees(e.billPaise), submittedBillsCount: e.billCount,
+        recognizedExpense: toRupees(e.recognised), excessAmount: toRupees(e.excess),
+        billStatus: { pending: e.pendingBills, settling: e.settlingBills }, lastUpdatedAt: e.lastUpdatedAt,
+      })),
+  };
+}
+
+/** Project money for Recce Operations' bill review: every in-house person of the project, or one person (read-only). */
+export async function projectMoney(projectId: string, userId?: string) {
+  const filter: Record<string, unknown> = { project: new Types.ObjectId(projectId), status: { $ne: 'CANCELLED' } };
+  if (userId) filter.user = new Types.ObjectId(userId);
+  const rows = (await Suspense.find(filter).select('status issuedPaise settledPaise returnedPaise').lean()) as unknown as Row[];
+  return {
+    issued: toRupees(rows.reduce((n, r) => n + r.issuedPaise, 0)),
+    outstanding: toRupees(rows.reduce((n, r) => n + outstandingOf(r), 0)),
+    // Additive (Return Amount tiles): ledger totals, as stored.
+    settled: toRupees(rows.reduce((n, r) => n + r.settledPaise, 0)),
+    returned: toRupees(rows.reduce((n, r) => n + r.returnedPaise, 0)),
+    scope: userId ? 'PERSON' : 'PROJECT',
+    // Additive: the same excess the phone shows (`excessByProject`), per person and never offset between people.
+    excess: await projectExcess(projectId, userId),
+  };
+}
+
+/**
+ * Excess of one project for the web (Recce Bills): one person's figure, or the sum of every person's own figure on the project
+ * (one person's unused cash never hides another person's excess). Same calculation as the phone; nothing is recalculated on the web.
+ */
+export async function projectExcess(projectId: string, userId?: string) {
+  const pid = new Types.ObjectId(projectId);
+  const users = userId
+    ? [userId]
+    : [...new Set([
+        ...(await Suspense.distinct('user', { project: pid, status: { $ne: 'CANCELLED' } })),
+        ...(await RecceBill.distinct('user', { project: pid, status: { $in: OPEN_BILL_STATUSES } })),
+      ].map(String))];
+  const people = (await Promise.all(users.map(async (u) => ({ u, e: (await excessByProject(u, projectId)).get(projectId) })))).filter((x) => !!x.e) as { u: string; e: ProjectExcess }[];
+  const t = { issued: 0, outstanding: 0, settled: 0, returned: 0, billPaise: 0, billCount: 0, pendingBills: 0, settlingBills: 0, recognised: 0, excess: 0 };
+  for (const { e } of people) {
+    t.issued += e.issued; t.outstanding += e.outstanding; t.settled += e.settled; t.returned += e.returned;
+    t.billPaise += e.billPaise; t.billCount += e.billCount; t.pendingBills += e.pendingBills; t.settlingBills += e.settlingBills;
+    t.recognised += e.recognised; t.excess += e.excess;
+  }
+  const names = new Map((await User.find({ _id: { $in: people.filter((p) => p.e.excess > 0).map((p) => p.u) } }).select('name').lean()).map((x) => [String(x._id), String(x.name ?? '')]));
+  return {
+    excessAmount: toRupees(t.excess),
+    issued: toRupees(t.issued), outstanding: toRupees(t.outstanding), settled: toRupees(t.settled), returned: toRupees(t.returned),
+    submittedBillsAmount: toRupees(t.billPaise), submittedBillsCount: t.billCount, billStatus: { pending: t.pendingBills, settling: t.settlingBills },
+    recognizedExpense: toRupees(t.recognised),
+    people: people.filter((p) => p.e.excess > 0).map((p) => ({ userId: p.u, name: names.get(p.u) ?? null, excessAmount: toRupees(p.e.excess) })),
+  };
+}
+
 /** One person's suspense: totals, and project-wise (open allocations only; a closed one carries no money). */
 export async function summaryFor(userId: string) {
-  const [rows, revision] = await Promise.all([
+  const [rows, revision, bills, excess, returns] = await Promise.all([
     Suspense.find({ user: userId, status: { $in: ['PENDING_ISSUE', 'ISSUED'] } }).sort({ allocatedAt: -1, _id: -1 }).lean() as unknown as Promise<Row[]>,
     balanceRevision(userId),
+    openBillsByProject(userId),
+    excessByProject(userId),
+    returnsByProject(userId),
   ]);
   const projects = await Project.find({ _id: { $in: [...new Set(rows.map((r) => String(r.project)))] } }).select('name code').lean();
   const info = new Map(projects.map((p) => [String(p._id), p]));
@@ -73,12 +252,22 @@ export async function summaryFor(userId: string) {
     ...e, issued: toRupees(paise.issued), outstanding: toRupees(paise.outstanding), pendingIssue: toRupees(paise.pending),
     /** What this project holds for the person in total (outstanding + not yet issued): the figure to show against the project. */
     amount: toRupees(paise.outstanding + paise.pending),
+    ...billKeys(bills.get(e.projectId)),
+    excessAmount: toRupees(excess.get(e.projectId)?.excess ?? 0),
+    ...returnKeys(returns.get(e.projectId), Math.max(0, paise.outstanding - (bills.get(e.projectId)?.paise ?? 0) - (returns.get(e.projectId)?.pending ?? 0))),
   }));
   const outstanding = rows.reduce((n, r) => n + outstandingOf(r), 0);
   const pending = rows.reduce((n, r) => n + pendingOf(r), 0);
   return {
     outstanding: toRupees(outstanding), pendingIssue: toRupees(pending), projectCount: projectsOut.length,
     shopCount: projectsOut.reduce((n, p) => n + p.shops, 0), balanceRevision: revision, projects: projectsOut,
+    // Bills waiting for review / settlement, every project of the person (also one whose suspense is already closed).
+    ...billKeys([...bills.values()].reduce((a, b) => ({ paise: a.paise + b.paise, count: a.count + b.count }), { paise: 0, count: 0 })),
+    // Sum of per-project excess (every project of the person, also one whose suspense is closed); no cross-project offset.
+    excessAmount: toRupees(totalExcess(excess)),
+    excessProjectCount: [...excess.values()].filter((e) => e.excess > 0).length,
+    // Cash-return requests of every project of the person (pending = waiting for Recce Operations; not yet in `returned`).
+    ...returnKeys([...returns.values()].reduce((a, t) => ({ pending: a.pending + t.pending, pendingCount: a.pendingCount + t.pendingCount, rejected: a.rejected + t.rejected, rejectedCount: a.rejectedCount + t.rejectedCount, approvedCount: a.approvedCount + t.approvedCount }), { pending: 0, pendingCount: 0, rejected: 0, rejectedCount: 0, approvedCount: 0 })),
     _paise: { outstanding, pending },
   };
 }
@@ -149,6 +338,12 @@ export async function myProject(actor: Actor, projectId: string) {
   return {
     projectId, shops: open.reduce((n, r) => n + r.shopCount, 0), estimated: sum((r) => r.estimatedPaise), allocated: sum((r) => r.amountPaise),
     issued: sum((r) => r.issuedPaise), settled: sum((r) => r.settledPaise), returned: sum((r) => r.returnedPaise), outstanding: sum(outstandingOf), pendingIssue: sum(pendingOf),
+    ...billKeys((await openBillsByProject(actor.id, projectId)).get(projectId)),
+    ...(await (async () => {
+      const e = (await excessByProject(actor.id, projectId)).get(projectId);
+      return { recognizedExpense: toRupees(e?.recognised ?? 0), excessAmount: toRupees(e?.excess ?? 0) };
+    })()),
+    ...returnKeys((await returnsByProject(actor.id, projectId)).get(projectId), (await returnAvailability(actor.id, projectId)).available),
     allocations: rows.map(view),
   };
 }
@@ -242,6 +437,63 @@ export async function syncLegSuspense(i: { projectId: string; legKey: string; le
     await recordAudit({ actor: i.actor, action: 'SUSPENSE_ALLOCATE', entity: 'Suspense', entityId: doc._id, project: i.projectId, reason: `₹${toRupees(paise)} (estimated cost) for ${i.legName}` });
   }
   for (const u of touched) await touch(new Types.ObjectId(u));
+}
+
+/**
+ * Settles an approved expense bill of an in-house person against the suspense of that project: the oldest ISSUED allocation
+ * first, split over the next ones when needed. Uses the same outstanding rule as `settle` (issued - settled - returned) and
+ * refuses (409) an amount larger than what is still outstanding, so outstanding never goes below zero.
+ * Every allocation is changed with compare-and-set; if one of them changed meanwhile, the parts already applied are put back
+ * and the call fails (409), so a bill is either settled in full or not at all.
+ */
+export async function settleFromBill(i: { userId: string; projectId: string; paise: number; ref: string; actor: Actor }) {
+  if (!Number.isInteger(i.paise) || i.paise <= 0) throw AppError.badRequest('Invalid bill amount');
+  return postAgainstIssued(i, 'settledPaise', (paise, available) =>
+    new AppError(409, 'BILL_EXCEEDS_OUTSTANDING', `The bill (₹${toRupees(paise)}) is more than the outstanding suspense of this project (₹${toRupees(available)})`, { outstanding: toRupees(available), bill: toRupees(paise) }));
+}
+
+/**
+ * An approved cash-return request (Recce Operations, decision of 2026-12-08): `returned` grows by the amount, outstanding drops
+ * by the same amount; issued and settled never change. Same oldest-first split, compare-and-set and compensation as bills.
+ */
+export async function returnFromRequest(i: { userId: string; projectId: string; paise: number; ref: string; actor: Actor }) {
+  if (!Number.isInteger(i.paise) || i.paise <= 0) throw AppError.badRequest('Invalid return amount');
+  return postAgainstIssued(i, 'returnedPaise', (paise, available) =>
+    new AppError(409, 'RETURN_EXCEEDS_OUTSTANDING', `The return (₹${toRupees(paise)}) is more than the outstanding suspense of this project (₹${toRupees(available)})`, { outstanding: toRupees(available), amount: toRupees(paise) }));
+}
+
+async function postAgainstIssued(i: { userId: string; projectId: string; paise: number; ref: string; actor: Actor }, field: 'settledPaise' | 'returnedPaise', tooMuch: (paise: number, available: number) => AppError) {
+  const isBill = field === 'settledPaise';
+  const rows = (await Suspense.find({ user: i.userId, project: i.projectId, status: 'ISSUED' }).sort({ allocatedAt: 1, _id: 1 }).lean()) as unknown as Row[];
+  const available = rows.reduce((n, r) => n + outstandingOf(r), 0);
+  if (i.paise > available) throw tooMuch(i.paise, available);
+  const applied: { suspense: Types.ObjectId; paise: number }[] = [];
+  let left = i.paise;
+  const now = new Date();
+  const what = (take: number) => (isBill ? `bill ${i.ref}: expense ₹${toRupees(take)}` : `return ${i.ref}: returned ₹${toRupees(take)}`);
+  try {
+    for (const r of rows) {
+      if (left <= 0) break;
+      const take = Math.min(left, outstandingOf(r));
+      if (take <= 0) continue;
+      const done = take === outstandingOf(r);
+      const res = await Suspense.updateOne(
+        { _id: r._id, status: 'ISSUED', settledPaise: r.settledPaise, returnedPaise: r.returnedPaise },
+        { $inc: { [field]: take }, $set: { settledBy: i.actor.id, settledAt: now, ...(done ? { status: 'SETTLED' } : {}) }, $push: { history: { by: i.actor.id, action: done ? 'SETTLED' : 'PART_SETTLED', note: what(take) } } },
+      );
+      if (!res.modifiedCount) throw AppError.conflict(isBill ? 'The suspense changed while settling. Reload and try again' : 'The suspense changed while posting the return. Reload and try again');
+      applied.push({ suspense: r._id, paise: take });
+      left -= take;
+    }
+  } catch (e) {
+    for (const a of applied) {
+      await Suspense.updateOne({ _id: a.suspense }, { $inc: { [field]: -a.paise }, $set: { status: 'ISSUED' }, $push: { history: { by: i.actor.id, action: 'SETTLE_REVERTED', note: `${isBill ? 'bill' : 'return'} ${i.ref}` } } }).catch((err) => console.error('suspense revert failed', { suspense: String(a.suspense) }, err));
+    }
+    throw e;
+  }
+  await touch(new Types.ObjectId(i.userId));
+  await recordAudit({ actor: i.actor, action: isBill ? 'SUSPENSE_SETTLE' : 'SUSPENSE_RETURN', entity: 'Suspense', entityId: applied[0]!.suspense, project: i.projectId, reason: isBill ? `bill ${i.ref}: expense ₹${toRupees(i.paise)}` : `return ${i.ref}: returned ₹${toRupees(i.paise)}` });
+  return applied;
 }
 
 /** Compensation when the shop assignment fails after the record was written: no orphan suspense. */

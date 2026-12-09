@@ -155,6 +155,8 @@ const schema = z
      * our database. true: Zoho is called (screens, estimates, and the background sync that keeps the database copy up to date).
      */
     ZOHO_API_ENABLED: z.enum(['true', 'false']).default('false'),
+    /** Shop contact verification before a recce starts (on by default; only the test config switches it off for the older suites). */
+    SHOP_CONTACT_VERIFICATION: z.enum(['true', 'false']).default('true'),
     /** When true, a plan the client accepted can no longer be edited (the original rule). Off for now so shops can be moved to another login. */
     PLAN_LOCK_AFTER_CLIENT_ACCEPT: z.enum(['true', 'false']).default('false'),
     /** How often the background sync re-reads Zoho while the switch is on (minutes). Each run is only list pages: details are re-read weekly. */
@@ -217,6 +219,7 @@ export const env = {
   signageProjectMailEnabled: !!((parsed.data.SIGNAGE_MAIL_API_URL ?? parsed.data.SIGNAGE_MAIL_URL) && (parsed.data.SIGNAGE_MAIL_API_KEY ?? parsed.data.SIGNAGE_MAIL_KEY)),
   /** The ZOHO_API_ENABLED master switch alone (keys may or may not be there). */
   zohoApiOn: parsed.data.ZOHO_API_ENABLED === 'true',
+  shopContactVerification: parsed.data.SHOP_CONTACT_VERIFICATION !== 'false',
   /** Zoho keys are in the environment (whatever the switch says). */
   zohoConfigured: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
   /** CRM customers: keys present AND the switch on. */
