@@ -5,10 +5,10 @@ import { AppError } from '../../common/errors';
 import { assertNotCancelled } from '../../common/project-access';
 import { escapeRegex, objectId, type Actor } from '../../common/query';
 import { listAudit, recordAudit } from '../audit/audit.service';
-import { hasCoords, haversineKm, roadKm, ROAD_FACTOR, type LatLng } from '../allocation/allocation.geo';
-import { geocode, googleMapsAddressUrl } from '../allocation/allocation.maps';
+import { hasCoords, haversineKm, nearestOrder, roadKm, ROAD_FACTOR, type LatLng } from '../allocation/allocation.geo';
+import { geocode, googleAddressAt, googleMapsAddressUrl, googlePin, googlePlace, roadTripResult, type TripPoint } from '../allocation/allocation.maps';
 import { notifyNewShops } from '../allocation/allocation.notify';
-import { addressOf, planRoute, type RouteSite } from '../allocation/allocation.route';
+import { addressOf, placeAddress, planRoute, type RouteSite } from '../allocation/allocation.route';
 import { clientNameOf } from '../clients/clientDetails';
 import { listExpenses, notifyApprovers } from '../expenses/expense.service';
 import { notify } from '../notifications/notification.service';
@@ -23,7 +23,7 @@ import { VendorPrice } from '../vendors/vendorPrice.model';
 import { Vendor } from '../vendors/vendor.model';
 import { adoptZohoVendor } from '../vendors/vendor.service';
 import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
-import { calculateLeg, DEFAULT_RATES, estimateTrip, PLANNING, totalsOf, type Channel, type CostRates, type LegInput } from './costing.calc';
+import { BUS_CLASSES, calculateLeg, DEFAULT_RATES, estimateTrip, PLANNING, totalsOf, type BusClass, type Channel, type CostRates, type LegInput, type Transport } from './costing.calc';
 import { BaseLocation } from './baseLocation.model';
 import { CHANNELS, CostPlan, CostPolicy } from './costing.model';
 import { ratesAt } from '../recce-cost/recceCost.service';
@@ -50,6 +50,11 @@ export const legBody = z
     tripEnd: dateTime,
     clientsShared: z.coerce.number().int().min(1).max(20).default(1),
     otherAmount: money.default(0),
+    transport: z.enum(['BIKE', 'BUS']).nullable().optional(),
+    busClass: z.enum(BUS_CLASSES as [BusClass, ...BusClass[]]).nullable().optional(),
+    transportReason: z.string().trim().max(500).nullable().optional(),
+    stayOverride: z.boolean().nullable().optional(),
+    stayReason: z.string().trim().max(500).nullable().optional(),
   })
   .superRefine((v, ctx) => {
     if (v.tripStart && v.tripEnd && v.tripEnd < v.tripStart) ctx.addIssue({ code: 'custom', path: ['tripEnd'], message: 'The trip must end after it starts' });
@@ -115,10 +120,12 @@ type LegDoc = {
   key: string; name: string; district?: string | null; shops: number; distanceKm?: number | null; routeKm?: number | null; deadline?: string | null;
   channel?: Channel | null; vendor?: Types.ObjectId | null; vendorName?: string | null; vendorRate?: number | null; cardRate?: number | null; cardFarRate?: number | null;
   vendorOther?: number | null; tripStart?: string | null; tripEnd?: string | null; clientsShared?: number | null; otherAmount?: number | null; clustered?: boolean | null; autoSelected?: boolean | null;
+  transport?: Transport | null; busClass?: BusClass | null; transportReason?: string | null; stayOverride?: boolean | null; stayReason?: string | null;
 };
 const legInput = (l: LegDoc): LegInput => ({
   shops: l.shops, distanceKm: l.distanceKm ?? 0, routeKm: l.routeKm, tripStart: l.tripStart, tripEnd: l.tripEnd, clientsShared: l.clientsShared ?? 1,
   otherAmount: l.otherAmount ?? 0, vendorRate: l.vendorRate, vendorOther: l.vendorOther ?? 0, cardRate: l.cardRate, cardFarRate: l.cardFarRate,
+  transport: l.transport, busClass: l.busClass, transportReason: l.transportReason, stayOverride: l.stayOverride, stayReason: l.stayReason,
 });
 
 /** The shops grouped by district: how many, how many have a map position, and where they are on average. */
@@ -241,6 +248,10 @@ export async function saveLegs(projectId: string, body: z.infer<typeof legsBody>
     return { ...l, clustered: !!was?.clustered, autoSelected: sameChoice && !!was?.autoSelected, vendor: v?._id ?? null, vendorName: v?.name ?? null, cardRate: v?.ratePerShop ?? null, cardFarRate: v?.farRatePerShop ?? null, channel: l.channel ?? null };
   });
   if (body.refreshRates) plan.set({ rates: (await getPolicy()) as unknown as Record<string, number> });
+  // A transport or stay choice that goes against the suggestion must carry its reason.
+  const planRates = plan.rates && !body.refreshRates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
+  const missing = legs.flatMap((l) => calculateLeg(legInput(l as unknown as LegDoc), planRates).missing.map((m) => `${l.name}: ${m}`));
+  if (missing.length) throw AppError.badRequest(missing[0]!, missing);
   plan.set({ legs, updatedBy: actor.id });
   reopen(plan);
   await plan.save();
@@ -274,8 +285,103 @@ export async function routeLeg(projectId: string, key: string, actor: Actor, sho
   await plan.save();
   return {
     ...(await getPlan(projectId)),
-    route: { key, located: located.length, missing: rows.length - located.length, roadDistance: route.roadDistance, totalKm: route.totalKm, days: route.days.map((d) => ({ day: d.day, km: d.km, minutes: d.minutes, stops: d.stops.length, source: d.source, googleUrl: d.googleUrl, googleAddressUrl: d.googleAddressUrl })) },
+    route: { key, located: located.length, missing: rows.length - located.length, roadDistance: route.roadDistance, warning: route.warning, totalKm: route.totalKm, days: route.days.map((d) => ({ day: d.day, km: d.km, minutes: d.minutes, stops: d.stops.length, source: d.source, provider: d.provider, mode: d.mode, googleUrl: d.googleUrl, googleAddressUrl: d.googleAddressUrl })) },
   };
+}
+
+export const roadPathBody = z.object({
+  siteIds: z.array(objectId).min(1).max(300),
+  origin: z.object({ lat: z.coerce.number().min(-90).max(90), lng: z.coerce.number().min(-180).max(180) }).optional(),
+});
+
+// Google Routes is a paid call; the same route is asked for again whenever someone hovers a card, so keep each answer for a while.
+const ROAD_PATH_TTL_MS = 60 * 60 * 1000;
+const roadPathCache = new Map<string, { at: number; value: Awaited<ReturnType<typeof computeRoadPath>> }>();
+/** computeRoadPath with the hour-long memory; the planner map and the planner's cost both ask through here so they agree. */
+export async function cachedRoadPath(points: TripPoint[]) {
+  const key = points.map((p) => `${p.lat.toFixed(5)},${p.lng.toFixed(5)}${p.address ? `@${p.address}` : ''}`).join('|');
+  const hit = roadPathCache.get(key);
+  if (hit && Date.now() - hit.at < ROAD_PATH_TTL_MS) return hit.value;
+  const value = await computeRoadPath(points);
+  if (value.ok) {
+    if (roadPathCache.size > 500) roadPathCache.clear();
+    roadPathCache.set(key, { at: Date.now(), value });
+  }
+  return value;
+}
+/** Google allows 25 stops between the two ends, so a longer route is asked for in consecutive pieces. */
+const ROAD_PATH_PIECE = 24;
+
+export async function computeRoadPath(points: TripPoint[]) {
+  const all = [...points, points[0]!]; // start, the stops in the given order, back to the start
+  const path: [number, number][] = [];
+  let km = 0, minutes = 0, provider: string | null = null, mode: string | null = null;
+  const legs: { km: number; minutes: number; to?: LatLng; from?: LatLng }[] = [];
+  for (let i = 0; i < all.length - 1; i += ROAD_PATH_PIECE + 1) {
+    const piece = all.slice(i, Math.min(i + ROAD_PATH_PIECE + 2, all.length));
+    const { trip, issue } = await roadTripResult(piece.slice(0, -1), { end: piece[piece.length - 1]!, keepOrder: true });
+    if (!trip) return { ok: false as const, issue: issue ?? 'No road route was found' };
+    path.push(...trip.path); legs.push(...trip.legs);
+    km += trip.km; minutes += trip.minutes; provider = trip.source; mode = trip.mode;
+  }
+  return { ok: true as const, provider, mode, km: Math.round(km * 10) / 10, minutes, path, legs };
+}
+
+/**
+ * The real road route (Google, two-wheeler) through the given shops in the given order, round trip from the start point, for the
+ * planner map. Nothing is saved. Straight lines are never made up: when no road service answers, `issue` says why.
+ */
+export async function roadPath(projectId: string, body: z.infer<typeof roadPathBody>) {
+  const project = await requireProject(projectId);
+  const origin = body.origin ?? originOf(project);
+  if (!origin) throw AppError.conflict('Set the start point (office / hub) first');
+  const rows = await Site.find({ project: projectId, deletedAt: null, _id: { $in: body.siteIds } }).select('lat lng address1 address2 address3 location district pincode').lean();
+  const byId = new Map(rows.map((r) => [String(r._id), r]));
+  // Each stop carries its written address, so Google places it exactly as Google Maps does when someone types the address in.
+  const used = body.siteIds.filter((id) => { const r = byId.get(id); return r && hasCoords(r); });
+  const stored = used.map((id) => { const r = byId.get(id)!; return { lat: r.lat as number, lng: r.lng as number, address: placeAddress(r as unknown as RouteSite) }; });
+  if (!stored.length) throw AppError.conflict('None of these shops has a map position yet');
+  // The written address is only trusted when Google finds it where the shop is stored (within 50 m). When the address lookup lands on
+  // a different building (a similar street number), the stored position, which comes from the shop's own Google listing, wins.
+  const pins = await Promise.all(stored.map((s) => (s.address ? pinOf(s.address) : Promise.resolve(null))));
+  const agrees = pins.map((p, i) => !!p && haversineKm(p, stored[i]!) <= 0.05);
+  const stops: TripPoint[] = stored.map((s, i) => ({ lat: s.lat, lng: s.lng, ...(agrees[i] ? { address: s.address } : {}) }));
+  const value = await cachedRoadPath([origin, ...stops]);
+  if (!value.ok) return { ...value, stopsAt: [], originRoad: null, stops: stops.length, missing: body.siteIds.length - stops.length };
+  // Like Google Maps: the pin sits on the exact spot Google finds for the written address, the road line ends on the road in front
+  // of it (leg i ends at stop i), and the screen joins the two with a short dashed line. With no address the stored position is the pin.
+  const stopsAt = used.flatMap((siteId, i) => {
+    const road = value.legs[i]?.to;
+    const pin = agrees[i] ? pins[i] : null;
+    return road ? [{ siteId, pin: pin ? { lat: pin.lat, lng: pin.lng } : { lat: stops[i]!.lat, lng: stops[i]!.lng }, road, exact: pin?.exact ?? false }] : [];
+  });
+  const originAddress = await addressOfPlace(origin);
+  return { ...value, stopsAt, originRoad: value.legs[0]?.from ?? null, originAddress, stops: stops.length, missing: body.siteIds.length - stops.length };
+}
+
+const placeNames = new Map<string, string | null>();
+/** What Google Maps calls the spot the start point sits on, so a wrongly pinned start point is easy to notice. */
+async function addressOfPlace(p: LatLng) {
+  const key = `${p.lat.toFixed(5)},${p.lng.toFixed(5)}`;
+  if (placeNames.has(key)) return placeNames.get(key) ?? null;
+  try {
+    const a = await googleAddressAt(p);
+    if (placeNames.size > 500) placeNames.clear();
+    placeNames.set(key, a);
+    return a;
+  } catch { return null; }
+}
+
+const pinCache = new Map<string, { at: number; pin: { lat: number; lng: number; exact: boolean } | null }>();
+/** Google's pin for a written address, remembered for a day (addresses do not move; every lookup is a paid call). */
+async function pinOf(address: string) {
+  const hit = pinCache.get(address);
+  if (hit && Date.now() - hit.at < 24 * 60 * 60 * 1000) return hit.pin;
+  let pin: Awaited<ReturnType<typeof googlePin>> = null;
+  try { pin = await googlePin(address); } catch { return null; } // a failed lookup is not remembered
+  if (pinCache.size > 2000) pinCache.clear();
+  pinCache.set(address, { at: Date.now(), pin });
+  return pin;
 }
 
 /**
@@ -607,7 +713,7 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
   if (!readiness.verified) throw AppError.conflict(`None of the ${readiness.total} shops is verified yet. Check the shop details in Shop verification first (shops without an address cannot be verified), then analyse`);
   // The smart plan works on verified shops; the others wait and are reported.
   const sites = await Site.find({ project: projectId, deletedAt: null, ...verifiedFilter(project.requirementType) }).select('district location address1 address2 address3 pincode lat lng').lean();
-  const saved = await CostPlan.findOne({ project: projectId }).select('rates').lean();
+    const saved = await CostPlan.findOne({ project: projectId }).select('rates').lean();
   const rates = saved?.rates ? await withLiveTravel(ratesOf(saved.rates as Record<string, unknown>)) : await getPolicy();
   // The project's own start point, else the company's default base, so the plan is priced with travel straight away.
   const own = originOf(project);
@@ -640,10 +746,22 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
   const shops = sites.map((s) => ({ id: String(s._id), district: (s.district ?? '').trim(), location: s.location ?? null, lat: s.lat ?? null, lng: s.lng ?? null, pincode: s.pincode ?? null }));
   // `district` mode: a radius so large that nothing splits inside a district.
   const clusters = clusterShops(shops, origin, body.groupBy === 'district' ? 100000 : undefined);
+  // Travel is priced on the real two-wheeler road km (Google), in the same visiting order the map draws. The straight-line x 1.25
+  // figure from the grouping stays only where no road service answers, and then the area carries a warning saying so.
+  const roadIssue = new Map<string, string>();
+  for (let i = 0; i < clusters.length; i += 4) {
+    await Promise.all(clusters.slice(i, i + 4).map(async (g) => {
+      const pts = g.shops.filter(hasCoords).map((x) => ({ lat: x.lat as number, lng: x.lng as number, })) as TripPoint[];
+      if (!pts.length) return;
+      const r = await cachedRoadPath([origin, ...nearestOrder(origin, pts)]);
+      if (r.ok) g.routeKm = r.km; else roadIssue.set(g.key, r.issue);
+    }));
+  }
 
   const proposals = clusters.map((g) => {
     const count = g.shops.length;
     const warnings: string[] = [];
+    if (roadIssue.has(g.key)) warnings.push(`Road km could not be found (${roadIssue.get(g.key)}); a straight-line estimate is used for travel.`);
     if (g.located === 0) warnings.push('None of these shops are on the map, so travel is not counted. Use "Locate shops from address" in Shop Allocation.');
     else if (g.located < count) warnings.push(`${count - g.located} of ${count} shops are not on the map; their travel is not counted.`);
     const est = estimateTrip(count, g.distanceKm, g.routeKm || undefined, startDay);
@@ -798,6 +916,9 @@ export async function findPlace(body: z.infer<typeof findPlaceBody>) {
   const clean = parts.map((p) => p.replace(/\b\d{6}\b/g, '').replace(/\s+/g, ' ').trim()).filter(Boolean);
   // The whole address, then its last 5, 4, 3 and 2 lines (area, town, state), so a building OpenStreetMap does not know still lands on its locality.
   const tries = [...new Set([clean.length, 5, 4, 3, 2].filter((n) => n >= 2 && n <= clean.length))];
+  // First the Google Maps search box way: it knows business names ("Adinn Advertising Services Limited, Factory") and puts the pin where Google Maps does.
+  const place = await googlePlace(body.address);
+  if (place) return { lat: place.lat, lng: place.lng, exact: true, quality: 'ADDRESS' as const, label: [place.name, place.address].filter(Boolean).join(' · ') };
   for (const n of tries) {
     const hit = await geocode({ address: clean.slice(-n).join(', ') }, pause);
     if (hit) return { lat: hit.lat, lng: hit.lng, exact: n === clean.length, quality: hit.quality };

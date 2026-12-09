@@ -44,6 +44,13 @@ const legSchema = new Schema(
     autoSelected: { type: Boolean, default: false },
     clientsShared: { type: Number, default: 1 },
     otherAmount: { type: Number, default: 0 },
+    /** Blank = the suggestion (bike up to the bike limit, bus beyond it). A different choice carries its reason. */
+    transport: { type: String, enum: ['BIKE', 'BUS'] },
+    busClass: { type: String, enum: ['NORMAL', 'DELUXE', 'SUPERFAST'] },
+    transportReason: String,
+    /** true = stay allowed although the shop count is below the rule, false = stay refused although allowed; blank = follow the rule. */
+    stayOverride: Boolean,
+    stayReason: String,
   },
   { _id: false },
 );
