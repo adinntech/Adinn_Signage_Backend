@@ -137,6 +137,13 @@ export interface LegInput {
   /** Stay was allowed (or refused) by a person against the shop-count rule; needs a reason. */
   stayOverride?: boolean | null | undefined;
   stayReason?: string | null | undefined;
+  /** A person fixed the stay amount for the whole trip (needs a reason). Wins over nights x rate. */
+  stayAmountOverride?: number | null | undefined;
+  /** Set when Operations gave the trip dates: food and stay then follow the Recce cost rate settings (meal windows, night rate and cap). */
+  foodAmount?: number | undefined;
+  foodMeals?: number | undefined;
+  stayRate?: number | undefined;
+  stayCap?: number | undefined;
 }
 
 export interface LegResult {
@@ -194,8 +201,11 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   const stayBlockedNights = !stayOn ? trip.nights : 0;
   if (stayBlockedNights > 0) reasons.push(`In-house: stay is not allowed for ${shops} shop(s) (needs ${rates.stayMinShops}+). Compare with a vendor, or allow stay with a reason.`);
 
-  const food = r2(trip.meals * (rates.foodPerDay / 3));
-  const stay = r2((stayOn ? trip.nights : 0) * rates.stayPerNight);
+  if (input.stayAmountOverride != null && stayOn && !input.stayReason?.trim()) missing.push('Give the reason for changing the stay amount');
+  const meals = input.foodMeals ?? trip.meals;
+  const food = input.foodAmount != null ? r2(input.foodAmount) : r2(trip.meals * (rates.foodPerDay / 3));
+  const byNights = (stayOn ? trip.nights : 0) * (input.stayRate ?? rates.stayPerNight);
+  const stay = r2(!stayOn ? 0 : input.stayAmountOverride != null ? nn(input.stayAmountOverride) : input.stayCap != null ? Math.min(byNights, input.stayCap) : byNights);
   const bus = transport === 'BUS' ? r2(2 * busFarePerSeat) : 0;
   const fuel = transport === 'BIKE' ? r2(routeKm * rates.fuelRatePerKm) : 0;
   const local = r2(transport === 'BUS' ? trip.days * nn(rates.localBusPerDay) + nn(rates.busHomeLocalPerTrip) : trip.days * nn(rates.localPerDay));
@@ -229,7 +239,7 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
 
   return {
     vendor: { perShopRate, far, negotiated, shopCost: vShop, other: vOther, total: vTotal, perShop: vendorPerShop },
-    inHouse: { meals: trip.meals, days: trip.days, nights: trip.nights, datesAssumed: !trip.valid, routeKm: r2(routeKm), food, stay, fuel, local, other, subtotal, total: hTotal, perShop: hPerShop, bus, transport, suggestedTransport, busClass, busFarePerSeat, stayBlockedNights },
+    inHouse: { meals, days: trip.days, nights: trip.nights, datesAssumed: !trip.valid, routeKm: r2(routeKm), food, stay, fuel, local, other, subtotal, total: hTotal, perShop: hPerShop, bus, transport, suggestedTransport, busClass, busFarePerSeat, stayBlockedNights },
     missing,
     comparison: { difference, inHouseSavingPercent: vTotal > 0 ? r2((difference / vTotal) * 100) : 0, inHouseOverVendorPercent: overVendorPct, cheaper },
     flags,

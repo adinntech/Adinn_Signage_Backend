@@ -31,6 +31,7 @@ costRouter.get(`${P}/history`, ...read, asyncHandler(async (req, res) => ok(res,
 costRouter.post(`${P}/edit-shops`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editPlanShops(pid(req), svc.editShopsBody.parse(req.body), actorOf(req)))));
 costRouter.post(`${P}/choose`, ...write, asyncHandler(async (req, res) => ok(res, await svc.chooseArea(pid(req), svc.chooseBody.parse(req.body), actorOf(req)))));
 costRouter.put(P, ...write, asyncHandler(async (req, res) => ok(res, await svc.saveLegs(pid(req), svc.legsBody.parse(req.body), actorOf(req)))));
+costRouter.put(`${P}/legs/:key/trip`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editLegTrip(pid(req), String(req.params.key), svc.tripBody.parse(req.body), actorOf(req)))));
 costRouter.get(`${P}/legs/:key/map-links`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legMapLinks(pid(req), String(req.params.key)))));
 costRouter.post(`${P}/legs/:key/route`, ...write, asyncHandler(async (req, res) => ok(res, await svc.routeLeg(pid(req), String(req.params.key), actorOf(req)))));
 costRouter.post(`${P}/road-path`, ...read, asyncHandler(async (req, res) => ok(res, await svc.roadPath(pid(req), svc.roadPathBody.parse(req.body)))));

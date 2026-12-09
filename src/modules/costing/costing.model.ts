@@ -51,6 +51,10 @@ const legSchema = new Schema(
     /** true = stay allowed although the shop count is below the rule, false = stay refused although allowed; blank = follow the rule. */
     stayOverride: Boolean,
     stayReason: String,
+    /** Stay amount fixed by a person for the whole trip (with stayReason). */
+    stayAmountOverride: Number,
+    /** The trip dates were given by Operations (the recce schedule or an edit): food and stay follow the Recce cost rate settings. */
+    scheduled: { type: Boolean, default: false },
   },
   { _id: false },
 );
@@ -61,6 +65,8 @@ const planSchema = new Schema(
     project: { type: Schema.Types.ObjectId, ref: 'Project', required: true, unique: true },
     rates: ratesShape,
     legs: { type: [legSchema], default: [] },
+    /** The recce window Operations entered (wall-clock yyyy-mm-ddThh:mm, India time). */
+    schedule: { start: String, end: String },
     status: { type: String, enum: PLAN_STATUSES, default: 'DRAFT' },
     justification: String,
     requestedBy: { type: Schema.Types.ObjectId, ref: 'User' },

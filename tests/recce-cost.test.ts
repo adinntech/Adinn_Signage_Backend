@@ -92,7 +92,7 @@ const trip = (over: Record<string, unknown> = {}) => ({
   misc: [{ type: 'PARKING', date: '2026-11-10', amount: 60 }],
   ...over,
 });
-const rates = { effectiveFrom: '2026-01-01', kmRate: 3, breakfast: { from: '07:00', to: '10:00', amount: 100 }, lunch: { from: '14:00', to: '16:00', amount: 100 }, dinner: { from: '20:00', to: '22:00', amount: 100 }, dailyFoodMax: 300, mealMinOverlapMinutes: 60, stayDistanceKm: 200, stayDurationHours: 6, stayPerNight: 800, stayMaxAmount: 4000, receiptRequiredAbove: 1000, adminApprovalAbove: 5000, maxTripKm: 1000 };
+const rates = { effectiveFrom: '2026-01-01', kmRate: 3, breakfast: { from: '07:00', to: '10:00', amount: 100 }, lunch: { from: '14:00', to: '16:00', amount: 100 }, dinner: { from: '20:00', to: '22:00', amount: 100 }, dailyFoodMax: 300, mealMinOverlapMinutes: 60, stayDistanceKm: 200, stayDurationHours: 6, stayPerNight: 800, stayMaxAmount: 4000, receiptRequiredAbove: 1000, adminApprovalAbove: 5000, maxTripKm: 1000, reason: 'Initial policy' };
 
 describe('recce cost API', () => {
   it('only Admin / Finance change rates; a new version never alters a submitted claim', async () => {
@@ -106,7 +106,7 @@ describe('recce cost API', () => {
     expect(t.body.data.calc.total).toBe(650 + 60 + 100);
     expect((await api().post(`/api/v1/recce-cost/trips/${t.body.data._id}/submit`).set(as('REC'))).status).toBe(200);
 
-    await api().post('/api/v1/recce-cost/rates').set(as('ADMIN')).send({ ...rates, effectiveFrom: '2026-11-01', kmRate: 5, breakfast: { ...rates.breakfast, amount: 200 } });
+    await api().post('/api/v1/recce-cost/rates').set(as('ADMIN')).send({ ...rates, effectiveFrom: '2026-11-01', kmRate: 5, reason: 'Fuel revision', breakfast: { ...rates.breakfast, amount: 200 } });
     const again = await api().get(`/api/v1/recce-cost/trips/${t.body.data._id}`).set(as('REC'));
     expect(again.body.data.calc.food.suggested).toBe(100);
     expect(again.body.data.rateSnapshot.rates.kmRate).toBe(3);

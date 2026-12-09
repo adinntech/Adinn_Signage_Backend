@@ -1,4 +1,5 @@
 import { Router } from 'express';
+import multer from 'multer';
 import { z } from 'zod';
 import { authenticate, requireAnyPermission, requirePermission } from '../../common/auth.middleware';
 import { AppError } from '../../common/errors';
@@ -7,7 +8,13 @@ import { assertProjectAccess } from '../../common/project-access';
 import { actorOf, objectId } from '../../common/query';
 import { ROLE_PERMISSIONS, type Role } from '../roles/roles';
 import { RecceTrip } from './recceCost.model';
+import * as fares from './busFare.service';
 import * as svc from './recceCost.service';
+
+const fareSheet = multer({
+  storage: multer.memoryStorage(), defParamCharset: 'utf8', limits: { fileSize: 2 * 1024 * 1024, files: 1 },
+  fileFilter: (_req, file, cb) => (/\.(xlsx|csv)$/i.test(file.originalname) ? cb(null, true) : cb(AppError.badRequest('Upload an .xlsx or .csv file'))),
+}).single('file');
 
 export const recceCostRouter = Router();
 const R = '/recce-cost';
@@ -27,6 +34,25 @@ const scopeTrip = asyncHandler(async (req, _res, next) => {
 recceCostRouter.get(`${R}/rates`, authenticate, requireAnyPermission('recce-cost:submit', 'recce-cost:review', 'finance:manage'), asyncHandler(async (req, res) => ok(res, await svc.ratesAt(req.query.at ? new Date(String(req.query.at)) : new Date()))));
 recceCostRouter.get(`${R}/rates/history`, authenticate, requirePermission('finance:manage'), asyncHandler(async (_req, res) => ok(res, await svc.rateHistory())));
 recceCostRouter.post(`${R}/rates`, authenticate, requirePermission('finance:manage'), asyncHandler(async (req, res) => ok(res, await svc.saveRates(svc.rateBody.parse(req.body), actorOf(req)), undefined, 201)));
+
+recceCostRouter.post(`${R}/rates/preview`, authenticate, requirePermission('finance:manage'), asyncHandler(async (req, res) => ok(res, await svc.previewImpact(svc.rateBody.parse(req.body)))));
+
+// City-to-city bus fare master (every row is a dated version; revisions are new rows, so the history is never overwritten)
+const fareRead = requireAnyPermission('recce-cost:submit', 'recce-cost:review', 'finance:manage');
+recceCostRouter.get(`${R}/bus-fares`, authenticate, fareRead, asyncHandler(async (req, res) => ok(res, await fares.listFares(fares.fareListQuery.parse(req.query)))));
+recceCostRouter.get(`${R}/bus-fares/lookup`, authenticate, fareRead, asyncHandler(async (req, res) => {
+  const q = z.object({ from: z.string().trim().min(1).max(80), to: z.string().trim().min(1).max(80), category: z.string().trim().max(20).default('ORDINARY'), at: z.coerce.date().optional() }).parse(req.query);
+  ok(res, await fares.lookupFare(q.from, q.to, q.category.toUpperCase(), q.at));
+}));
+recceCostRouter.get(`${R}/bus-fares/history`, authenticate, fareRead, asyncHandler(async (req, res) => ok(res, await fares.fareHistory(z.string().trim().min(3).max(300).parse(req.query.routeKey)))));
+recceCostRouter.get(`${R}/bus-fares/sample`, authenticate, requirePermission('finance:manage'), asyncHandler(async (_req, res) => {
+  const f = await fares.sampleSheet();
+  res.setHeader('Content-Type', f.contentType);
+  res.setHeader('Content-Disposition', 'attachment; filename="bus-fares-sample.xlsx"');
+  res.send(f.buffer);
+}));
+recceCostRouter.post(`${R}/bus-fares`, authenticate, requirePermission('finance:manage'), asyncHandler(async (req, res) => ok(res, await fares.saveFare(fares.fareBody.parse(req.body), actorOf(req)), undefined, 201)));
+recceCostRouter.post(`${R}/bus-fares/import`, authenticate, requirePermission('finance:manage'), fareSheet, asyncHandler(async (req, res) => ok(res, await fares.importFares(req.file && { originalname: req.file.originalname, buffer: req.file.buffer }, actorOf(req)))));
 
 // Trips
 recceCostRouter.get(`${R}/trips`, authenticate, requireAnyPermission('recce-cost:submit', 'recce-cost:review'), asyncHandler(async (req, res) => {
