@@ -166,14 +166,15 @@ describe('one board sent back while the others still wait', () => {
     expect(await Notification.countDocuments({ recipient: ids.va, title: 'Rework required' })).toBe(2);
   });
 
-  it('when every board is decided the normal rework round takes over: shop in rework, editable, one real request, no advisory copy', async () => {
+  it('when every board is decided the normal rework round takes over: shop in rework (locked to the rejected items), one real request, no advisory copy', async () => {
     expect((await reject(tokens.cs, 'b1', 'SS-02', photoOf['b1-u2']!, 'Too dark')).status).toBe(200);
     expect((await reject(tokens.cs, 'b2', 'DS-02', photoOf['b2-u2']!, 'Cut off')).status).toBe(200);
     const sub = await RecceSubmission.findOne({ site: siteId }).select('status reworks').lean();
     expect(sub!.status).toBe('REWORK_REQUIRED');
     expect(sub!.reworks).toHaveLength(1);
     const d = await detail();
-    expect(d.editable).toBe(true);
+    expect(d.editable).toBe(false); // named photo rework: only the rejected items may be corrected (2026-12-09)
+    expect(d.correction.targets.length).toBeGreaterThan(0);
     expect(rework(d)).toHaveLength(1);
     expect(rework(d)[0].id).toBe(String(sub!.reworks![0]!._id));
     expect(await Notification.countDocuments({ recipient: ids.va, kind: 'RECCE_REVIEWED' })).toBeGreaterThanOrEqual(3);

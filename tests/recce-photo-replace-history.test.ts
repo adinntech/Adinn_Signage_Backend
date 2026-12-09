@@ -159,12 +159,14 @@ describe('ten photos of one angle, exact replacement in place, pipeline history'
     }
     // a retry of the same upload (same clientId) is stored once
     expect((await rep(targets[0]!, cid)).status).toBe(201);
-    // One unit only: the reject ended the round (shop REWORK_REQUIRED, editable) -> the existing full resubmit is the path, and it is
-    // refused while a rejected photo has no replacement (checked above implicitly by the server's REWORK_UNRESOLVED rule).
-    expect((await api().get(`/api/v1/recce/shops/${site3}`).set(auth(tokens.va))).body.data.correction).toBeNull();
-    const sent = await api().post(`/api/v1/recce/shops/${site3}/submit`).set(auth(tokens.va)).send({ idempotencyKey: 'sc-key-0003-v2' });
+    // One unit only: the reject ended the round (shop REWORK_REQUIRED). Since 2026-12-09 that round is NOT freely editable: the reviewer's
+    // named photos are the scope, the whole-shop submit is refused and the correction is sent through the scoped correction route.
+    const d3 = (await api().get(`/api/v1/recce/shops/${site3}`).set(auth(tokens.va))).body.data;
+    expect(d3.editable).toBe(false);
+    expect(d3.correction.targets[0].photos).toHaveLength(3);
+    expect((await api().post(`/api/v1/recce/shops/${site3}/submit`).set(auth(tokens.va)).send({ idempotencyKey: 'sc-key-0003-v2' })).status).toBe(409);
+    const sent = await api().post(`/api/v1/recce/shops/${site3}/correction/submit`).set(auth(tokens.va));
     expect(sent.status, JSON.stringify(sent.body.error)).toBe(200);
-    expect((await api().post(`/api/v1/recce/shops/${site3}/submit`).set(auth(tokens.va)).send({ idempotencyKey: 'sc-key-0003-v2' })).status).toBe(200); // same key: same version
     const v2 = await unitPhotos(2);
     expect(v2).toHaveLength(10);
     for (const old of targets) expect(v2.map((p) => p.id)).not.toContain(old);
@@ -176,7 +178,7 @@ describe('ten photos of one angle, exact replacement in place, pipeline history'
     const sub = (await RecceSubmission.findById(sub3).lean())!;
     for (const old of targets) expect(sub.photos.find((p) => String(p._id) === old)!.state).toBe('SUPERSEDED');
     expect(sub.photos.filter((p) => p.category === 'SHOP_FRONT' && p.state === 'SUBMITTED')).toHaveLength(10);
-    expect(sub.currentVersion).toBe(2); // full resubmit: existing shop rule
+    expect(sub.currentVersion).toBe(1); // scoped correction: the shop version is untouched, the board went V1 -> V2
   });
 
   it('pipeline history: three PHOTO_REPLACED events (server actor + time, old -> new link) and the resubmit event', async () => {

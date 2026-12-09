@@ -6,7 +6,7 @@ import { getStorageFor, type StorageType } from '../files/storage';
 import { discardStoredFiles, eraseStoredFile, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
 import { Project } from '../projects/project.model';
 import { assertCanSeeProject, assertProjectOpen, clientNameFor, logEvent } from './recceReview.common';
-import { assertEditable, ensureSubmission, mySite, presentSalesManager } from './recceReview.field';
+import { assertFullyEditable, ensureSubmission, mySite, presentSalesManager } from './recceReview.field';
 import { RecceSubmission } from './recceReview.model';
 
 /**
@@ -48,7 +48,7 @@ export async function saveSalesManager(actor: Actor, siteId: string, input: z.in
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   if (input.name !== undefined && !noMarkup(input.name)) throw AppError.badRequest('The name cannot contain < or >');
   const set: Record<string, unknown> = {};
   for (const k of ['name', 'email', 'phone'] as const) if (input[k] !== undefined) set[`salesManager.${k}`] = input[k];
@@ -68,7 +68,7 @@ export async function saveCard(actor: Actor, siteId: string, file: UploadedFile 
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   if (!file) throw AppError.badRequest('Attach the picture in the "file" field');
   const project = await Project.findOne({ _id: site.project, deletedAt: null }).select('code client clientDetails').lean();
   if (!project) throw AppError.notFound('Project not found');
@@ -98,7 +98,7 @@ export async function removeCard(actor: Actor, siteId: string) {
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   const old = (sub.salesManager?.card ?? null) as Card | null;
   if (!old) return presentSalesManager(sub.salesManager as never);
   const res = await RecceSubmission.updateOne(

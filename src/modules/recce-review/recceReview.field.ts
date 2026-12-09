@@ -15,7 +15,7 @@ import { User } from '../users/user.model';
 import {
   angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
-import { correctionCounts, correctionScope, ensureReworkCards, pendingUnitRework, resubmitCorrection, saveCorrectionMeasurement, correctionMeasurementBody, storedItemsOf, unitVersionHistory, syncAfterSubmit } from './recceReview.units';
+import { correctionCounts, correctionScope, scopeLocksShop, ensureReworkCards, pendingUnitRework, resubmitCorrection, saveCorrectionMeasurement, correctionMeasurementBody, storedItemsOf, unitVersionHistory, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
 import { byPhotoOrder, photoHistory, photoReviews, presentItem, versionHistory, compareVersions, compareQuery } from './recceReview.versions';
 import { CATEGORY_LABEL, ELECTRICAL_ACCESS, PHOTO_CATEGORIES, PHOTO_SOURCES, REVIEW_STAGES, TRI_STATES, RecceSubmission, STAGE_LABEL, isRenderCategory, type ReviewStage } from './recceReview.model';
@@ -230,6 +230,14 @@ export async function ensureSubmission(actor: Actor, site: Awaited<ReturnType<ty
   }
 }
 
+export const ROUND_LOCKED = 'This shop is in rework. Only the items the reviewer rejected can be corrected.';
+
+/** Whole-shop writes (draft, GST, sales manager, order, renders, full submit): refused while a rework names exactly what to fix. */
+export function assertFullyEditable(sub: { status: string }) {
+  assertEditable(sub.status);
+  if (scopeLocksShop(sub as never)) throw AppError.conflict(ROUND_LOCKED);
+}
+
 export function assertEditable(status: string) {
   if ((EDITABLE as string[]).includes(status)) return;
   const why: Record<string, string> = {
@@ -250,8 +258,11 @@ type Scoped = { statuses: string[]; scoped: boolean };
  * UNDER_REVIEW stays locked, except for a photo that replaces a photo a reviewer rejected (derived `correctionScope`, never client input).
  */
 export function editGate(sub: { status: string }, replaces?: unknown): Scoped {
-  if ((EDITABLE as string[]).includes(sub.status)) return { statuses: EDITABLE as string[], scoped: false };
-  if (OPEN_REVIEW.includes(sub.status) && replaces && correctionScope(sub as never)?.photoIds.has(String(replaces))) return { statuses: [...(EDITABLE as string[]), ...OPEN_REVIEW], scoped: true };
+  // REWORK_REQUIRED with a named scope behaves like the locked round: only the rejected photos may be answered.
+  const round = scopeLocksShop(sub as never);
+  if ((EDITABLE as string[]).includes(sub.status) && !round) return { statuses: EDITABLE as string[], scoped: false };
+  if ((OPEN_REVIEW.includes(sub.status) || round) && replaces && correctionScope(sub as never)?.photoIds.has(String(replaces))) return { statuses: [...(EDITABLE as string[]), ...OPEN_REVIEW], scoped: true };
+  if (round) throw AppError.conflict(ROUND_LOCKED);
   assertEditable(sub.status);
   return { statuses: EDITABLE as string[], scoped: false };
 }
@@ -343,7 +354,7 @@ export async function shopDetail(actor: Actor, siteId: string) {
     correction: correctionBlock(sub),
     // Shop contact verification (additive; `editable` keeps its meaning): a shop not started stays locked until the contact is confirmed.
     contact: (await contactBlocks([site as never], new Set(sub ? [String(site._id)] : []))).get(String(site._id)) ?? null,
-    submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || (EDITABLE as string[]).includes(sub.status), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
+    submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || ((EDITABLE as string[]).includes(sub.status) && !scopeLocksShop(sub as never)), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
     // `units` (additive): each physical board's own size / installation / answers, so the phone keeps "Different installations" after a save.
     mediaItems: items.map((i) => ({ ...presentItem(i), ...(i.units?.length ? { units: i.units.map((u) => ({ key: u.key, unitNo: u.unitNo, width: u.width ?? null, height: u.height ?? null, unit: u.unit ?? 'FT', installationType: u.installationType ?? null, answers: u.answers ?? [], notes: u.notes ?? '' })) } : {}), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
     installation: presentInstallation(sub?.installation as never), installationPending: installationPending(sub?.installation as never),
@@ -414,7 +425,7 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   const raw = await RecceSubmission.findById(sub._id).lean();
   const stored = raw ? storedItemsOf(raw) : [];
   const before = { mediaItems: flatItems(stored), notes: sub.notes };
@@ -483,7 +494,7 @@ export async function saveGst(actor: Actor, siteId: string, input: z.infer<typeo
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   const number = input.gstNumber.replace(/\s+/g, '');
   if (number && !isValidGstin(number)) throw AppError.badRequest('Enter a valid GST number (15 characters, correct check character)');
   if (number === (sub.gstNumber ?? '') && (!number || sub.gstCheck?.gstin === number)) return { gstNumber: number, gstCheck: number ? sub.gstCheck ?? null : null };
@@ -556,8 +567,8 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
   // A locked shop accepts only photos that replace a photo a reviewer rejected (every photo of the request must).
   let statuses = EDITABLE as string[];
   let scoped = false;
-  if (!(EDITABLE as string[]).includes(sub.status)) {
-    if (metas.some((m) => !m.replaces)) assertEditable(sub.status);
+  if (!(EDITABLE as string[]).includes(sub.status) || scopeLocksShop(sub as never)) {
+    if (metas.some((m) => !m.replaces)) assertFullyEditable(sub);
     for (const m of metas) ({ statuses, scoped } = editGate(sub, m.replaces));
   }
   const cfg = await getConfig();
@@ -647,7 +658,7 @@ export async function saveBoardRender(actor: Actor, siteId: string, mediaKey: st
   const site = await mySite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   if (!flatItems((await RecceSubmission.findById(sub._id).select('mediaItems.mediaKey mediaItems.key').lean())?.mediaItems).some((i) => i.key === mediaKey)) throw AppError.badRequest('Unknown board');
   validateFiles('RECCE_SHOP_PHOTO', [file]);
   const category = RENDER_OF[kind];
@@ -717,7 +728,7 @@ export async function reorderPhotos(actor: Actor, siteId: string, ids: string[])
   const site = await mySite(actor, siteId);
   const sub = await RecceSubmission.findOne({ site: site._id });
   if (!sub) throw AppError.notFound('Photo not found');
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   const drafts = new Set(sub.photos.filter((p) => p.state === 'DRAFT').map((p) => String(p._id)));
   if (new Set(ids).size !== ids.length || ids.some((id) => !drafts.has(String(id).toLowerCase()))) throw AppError.badRequest('Only draft photos of this shop can be reordered');
   await RecceSubmission.bulkWrite(ids.map((id, i) => ({ updateOne: { filter: { _id: sub._id, status: { $in: EDITABLE } }, update: { $set: { 'photos.$[p].order': i } }, arrayFilters: [{ 'p._id': oid(id), 'p.state': 'DRAFT' }] } })));
@@ -797,7 +808,7 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   const sub = await ensureSubmission(actor, site);
   const again = sub.versions.find((v) => v.idempotencyKey === input.idempotencyKey);
   if (again) return { duplicate: true, version: again.version, detail: await shopDetail(actor, siteId) };
-  assertEditable(sub.status);
+  assertFullyEditable(sub);
   const project = await projectOf(site.project);
   const cfg = await getConfig();
   const notes = input.notes ?? sub.notes;
