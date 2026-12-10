@@ -12,11 +12,25 @@ export const DEFAULT_RATES = {
   stayPerNight: 800,
   stayMaxAmount: 4000,
   stayOrigin: 'OFFICE' as const,
+  /** How the distance and travel-time limits combine. The default is the behaviour claims always had. */
+  stayRule: 'DISTANCE_OR_DURATION' as 'DISTANCE_OR_DURATION' | 'DISTANCE_AND_DURATION' | 'DISTANCE_ONLY' | 'DURATION_ONLY',
   receiptRequiredAbove: 100,
   adminApprovalAbove: 5000,
   maxTripKm: 1000,
 };
 export type Rates = typeof DEFAULT_RATES;
+
+/** Admin policy that is configured with the rates but is not used by the existing claim calculation yet. */
+export const TRANSPORT_MODES = ['OWN_VEHICLE', 'BUS', 'TRAIN', 'AUTO', 'CAB', 'RAPIDO', 'METRO', 'BIKE', 'OTHER'] as const;
+export const LOCAL_ALLOWANCE_UNITS = ['PER_DAY', 'PER_TRIP', 'PER_PERSON'] as const;
+export const DEFAULT_POLICY = {
+  longDistanceWarnKm: 500,
+  transportModes: [...TRANSPORT_MODES] as string[],
+  localAllowance: { amount: 0, unit: 'PER_DAY' as (typeof LOCAL_ALLOWANCE_UNITS)[number] },
+  stayManualOverride: { allowed: true, reasonRequired: true },
+  additional: { tollAllowed: true, parkingAllowed: true, otherAllowed: true, exceptionReasonRequired: true },
+};
+export type RatePolicy = typeof DEFAULT_POLICY;
 
 const IST_MIN = 330;
 const DAY = 24 * 60;
@@ -62,10 +76,13 @@ export function nightsBetween(start: Date, end: Date | undefined): number {
 export function stayEligibility(input: { distanceKm?: number; hours?: number }, rates: Rates) {
   const byDistance = (input.distanceKm ?? 0) >= rates.stayDistanceKm && rates.stayDistanceKm > 0;
   const byDuration = (input.hours ?? 0) >= rates.stayDurationHours && rates.stayDurationHours > 0;
-  const eligible = byDistance || byDuration;
+  const rule = rates.stayRule ?? 'DISTANCE_OR_DURATION';
+  const eligible = rule === 'DISTANCE_ONLY' ? byDistance : rule === 'DURATION_ONLY' ? byDuration : rule === 'DISTANCE_AND_DURATION' ? byDistance && byDuration : byDistance || byDuration;
   const reason = eligible
     ? [byDistance && `Distance ${input.distanceKm} km ≥ ${rates.stayDistanceKm} km`, byDuration && `Travel time ${input.hours} h ≥ ${rates.stayDurationHours} h`].filter(Boolean).join(' and ')
-    : `Below the limits (${rates.stayDistanceKm} km or ${rates.stayDurationHours} h)`;
+    : rule === 'DISTANCE_ONLY' ? `Below the limit (${rates.stayDistanceKm} km)`
+      : rule === 'DURATION_ONLY' ? `Below the limit (${rates.stayDurationHours} h)`
+        : `Below the limits (${rates.stayDistanceKm} km ${rule === 'DISTANCE_AND_DURATION' ? 'and' : 'or'} ${rates.stayDurationHours} h)`;
   return { eligible, reason };
 }
 

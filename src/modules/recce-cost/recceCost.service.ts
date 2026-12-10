@@ -1,4 +1,3 @@
-import { syncAllInhouseSuspense } from '../costing/costing.service'; // used only inside saveRates, so the two files may import each other
 import { type Types } from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
@@ -9,51 +8,14 @@ import { Client } from '../clients/client.model';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
-import { DEFAULT_RATES, calcTrip, calcVendorCost, type Rates } from './recceCost.calc';
-import { LEG_MODES, MISC_TYPES, RecceRateConfig, RecceTrip, STAY_ORIGINS, VEHICLE_TYPES, VendorRecceCost, VendorRecceRateCard } from './recceCost.model';
+import { calcTrip, calcVendorCost, type Rates } from './recceCost.calc';
+import { ratesAt } from './rateConfig.service';
+import { LEG_MODES, MISC_TYPES, RecceTrip, STAY_ORIGINS, VEHICLE_TYPES, VendorRecceCost, VendorRecceRateCard } from './recceCost.model';
 
 const money = z.coerce.number().min(0).max(1_000_000);
-const hhmm = z.string().regex(/^([01]\d|2[0-3]):[0-5]\d$/, 'Use HH:MM');
-const meal = z.object({ from: hhmm, to: hhmm, amount: money }).refine((m) => m.from < m.to, { message: 'Window end must be after start' });
 
-// ---------- Rates (Admin) ----------
-export const rateBody = z.object({
-  effectiveFrom: z.coerce.date(),
-  kmRate: money,
-  breakfast: meal,
-  lunch: meal,
-  dinner: meal,
-  dailyFoodMax: money,
-  mealMinOverlapMinutes: z.coerce.number().int().min(0).max(600),
-  stayDistanceKm: money,
-  stayDurationHours: z.coerce.number().min(0).max(240),
-  stayPerNight: money,
-  stayMaxAmount: money,
-  stayOrigin: z.enum(STAY_ORIGINS).default('OFFICE'),
-  receiptRequiredAbove: money,
-  adminApprovalAbove: money,
-  maxTripKm: z.coerce.number().min(1).max(10_000),
-  note: z.string().trim().max(300).optional(),
-});
-
-const RATE_KEYS = Object.keys(DEFAULT_RATES) as (keyof Rates)[];
-const pickRates = (d: Record<string, any>): Rates => Object.fromEntries(RATE_KEYS.map((k) => [k, d[k] instanceof Object && !(d[k] instanceof Date) ? { from: d[k].from, to: d[k].to, amount: d[k].amount } : d[k]])) as unknown as Rates;
-
-/** The rate version in force at a date (the newest one that started on or before it); company defaults if none was saved. */
-export async function ratesAt(at: Date = new Date()): Promise<{ rates: Rates; version: string | null; effectiveFrom: Date | null }> {
-  const v = await RecceRateConfig.findOne({ effectiveFrom: { $lte: at } }).sort({ effectiveFrom: -1, createdAt: -1 }).lean();
-  return v ? { rates: pickRates(v), version: String(v._id), effectiveFrom: v.effectiveFrom } : { rates: DEFAULT_RATES, version: null, effectiveFrom: null };
-}
-export async function rateHistory() {
-  return RecceRateConfig.find().sort({ effectiveFrom: -1, createdAt: -1 }).populate('createdBy', 'name').lean();
-}
-export async function saveRates(body: z.infer<typeof rateBody>, actor: Actor) {
-  const v = await RecceRateConfig.create({ ...body, createdBy: actor.id });
-  await recordAudit({ actor, action: 'RECCE_RATE_CHANGE', entity: 'RecceRateConfig', entityId: v._id, reason: `Km ₹${body.kmRate}, effective ${body.effectiveFrom.toISOString().slice(0, 10)}` });
-  // The plan screens use this km rate, so every in-house person's suspense is re-worked with it (never fails the save).
-  try { await syncAllInhouseSuspense(actor); } catch (e) { console.error('suspense re-sync after rate change failed', e); }
-  return v.toObject();
-}
+// ---------- Rates (Admin): the central rate configuration service lives in rateConfig.service.ts ----------
+export { ratesAt, rateHistory, saveRates, rateBody, previewImpact } from './rateConfig.service';
 
 // ---------- Trips ----------
 const gpsBody = z.object({ lat: z.coerce.number().min(-90).max(90), lng: z.coerce.number().min(-180).max(180), accuracy: z.coerce.number().min(0).max(100_000).optional(), address: z.string().trim().max(200).optional() });

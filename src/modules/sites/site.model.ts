@@ -85,6 +85,8 @@ const batchSchema = new Schema(
     project: { type: Schema.Types.ObjectId, ref: 'Project', required: true, index: true },
     fileName: String,
     fileSize: Number,
+    /** The project file this was extracted from (empty for a plain upload), so extracting the same file again keeps the edits. */
+    sourceFileId: { type: String, index: true },
     sheetName: String,
     headers: [String],
     mapping: { type: Schema.Types.Mixed, default: {} },
@@ -114,6 +116,10 @@ const rowSchema = new Schema({
   dupKey: String,
   dup: { type: { type: String, enum: ['FILE', 'EXISTING', 'DEALER'] }, ref: String },
   skipped: { type: Boolean, default: false },
+  /** Values typed in the review step (mapped key -> value). Applied over the sheet values every time the rows are evaluated again. */
+  overrides: { type: Schema.Types.Mixed },
+  /** Who changed what, oldest first, shown as the edit history in the review step. */
+  edits: [{ _id: false, field: String, from: String, to: String, at: Date, by: { type: Schema.Types.ObjectId, ref: 'User' } }],
 });
 rowSchema.index({ batch: 1, rowNumber: 1 });
 rowSchema.index({ batch: 1, state: 1 });

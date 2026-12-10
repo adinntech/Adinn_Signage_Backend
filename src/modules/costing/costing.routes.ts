@@ -32,6 +32,7 @@ costRouter.get(`${P}/history`, ...read, asyncHandler(async (req, res) => ok(res,
 costRouter.post(`${P}/edit-shops`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editPlanShops(pid(req), svc.editShopsBody.parse(req.body), actorOf(req)))));
 costRouter.post(`${P}/choose`, ...write, asyncHandler(async (req, res) => ok(res, await svc.chooseArea(pid(req), svc.chooseBody.parse(req.body), actorOf(req)))));
 costRouter.put(P, ...write, asyncHandler(async (req, res) => ok(res, await svc.saveLegs(pid(req), svc.legsBody.parse(req.body), actorOf(req)))));
+costRouter.put(`${P}/legs/:key/trip`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editLegTrip(pid(req), String(req.params.key), svc.tripBody.parse(req.body), actorOf(req)))));
 costRouter.get(`${P}/legs/:key/map-links`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legMapLinks(pid(req), String(req.params.key)))));
 costRouter.post(`${P}/legs/:key/route`, ...write, asyncHandler(async (req, res) => ok(res, await svc.routeLeg(pid(req), String(req.params.key), actorOf(req)))));
 // Send for Approval: every plan now goes to the Operation Head (CMD for in-house amounts above the limit), one version per send.
@@ -44,6 +45,8 @@ costRouter.get(`${P}/vendor-workload`, ...read, asyncHandler(async (req, res) =>
 costRouter.get(`${P}/approval`, ...read, asyncHandler(async (req, res) => ok(res, await approval.getApproval(pid(req)))));
 costRouter.post(`${P}/approval/head`, authenticate, requirePermission('inhouse:approve-head'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.headDecision(pid(req), approval.headBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/approval/cmd`, authenticate, requirePermission('inhouse:approve-cmd'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.cmdDecision(pid(req), approval.cmdBody.parse(req.body ?? {}), actorOf(req)))));
+costRouter.post(`${P}/road-path`, ...read, asyncHandler(async (req, res) => ok(res, await svc.roadPath(pid(req), svc.roadPathBody.parse(req.body)))));
+costRouter.post(`${P}/submit`, ...write, asyncHandler(async (req, res) => ok(res, await svc.submitPlan(pid(req), svc.submitBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/decide`, authenticate, requirePermission('finance:manage'), scopeProj, asyncHandler(async (req, res) => ok(res, await svc.decideApproval(pid(req), svc.decideBody.parse(req.body), actorOf(req)))));
 costRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignPlan(pid(req), actorOf(req)))));
 costRouter.get(`${P}/logins`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legLogins(pid(req)))));

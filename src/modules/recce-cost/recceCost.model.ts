@@ -1,4 +1,5 @@
 import { Schema, model } from 'mongoose';
+import { LOCAL_ALLOWANCE_UNITS } from './recceCost.calc';
 
 /**
  * Recce cost module: INTERNAL cost tracking only. Nothing here feeds client invoices, quotations or receivables.
@@ -11,6 +12,17 @@ export const LEG_MODES = ['BUS', 'TRAIN', 'AUTO', 'CAB', 'RAPIDO', 'METRO', 'BIK
 export const VEHICLE_TYPES = ['BIKE', 'CAR', 'OTHER'] as const;
 export const MISC_TYPES = ['PARKING', 'TOLL', 'LOCAL_TRAVEL', 'LUGGAGE', 'PRINTING', 'PHOTOCOPY', 'SMALL_PURCHASE', 'OTHER'] as const;
 export const STAY_ORIGINS = ['OFFICE', 'CURRENT_LOCATION'] as const;
+export const STAY_RULES = ['DISTANCE_OR_DURATION', 'DISTANCE_AND_DURATION', 'DISTANCE_ONLY', 'DURATION_ONLY'] as const;
+
+
+/** Blocks every update / delete on a schema so its documents form an append-only history. Test clean-up (deleteMany) stays open when NODE_ENV=test. */
+export function immutable(schema: Schema, what: string) {
+  const msg = `A ${what} cannot be changed or deleted; save a new version instead`;
+  const stop = () => { throw new Error(msg); };
+  for (const op of ['updateOne', 'updateMany', 'findOneAndUpdate', 'findOneAndReplace', 'replaceOne', 'findOneAndDelete', 'deleteOne'] as const) schema.pre(op as any, stop);
+  schema.pre('deleteMany' as any, () => { if (process.env.NODE_ENV !== 'test') stop(); });
+  schema.pre('save', function () { if (!this.isNew) throw new Error(msg); });
+}
 
 /** Admin-set rates. Every change is a NEW version (effectiveFrom); old versions stay as the change history. */
 const mealWindow = { from: { type: String, required: true }, to: { type: String, required: true }, amount: { type: Number, required: true, min: 0 } };
@@ -35,11 +47,24 @@ const rateConfigSchema = new Schema(
     adminApprovalAbove: { type: Number, required: true, min: 0 },
     /** Odometer distance above this in one trip is flagged for review. */
     maxTripKm: { type: Number, required: true, min: 1 },
+    stayRule: { type: String, enum: STAY_RULES },
+    // Policy fields (all optional so versions saved before this change stay valid).
+    longDistanceWarnKm: { type: Number, min: 0 },
+    transportModes: [String],
+    localAllowance: { amount: { type: Number, min: 0 }, unit: { type: String, enum: LOCAL_ALLOWANCE_UNITS } },
+    stayManualOverride: { allowed: Boolean, reasonRequired: Boolean },
+    additional: { tollAllowed: Boolean, parkingAllowed: Boolean, otherAllowed: Boolean, exceptionReasonRequired: Boolean },
     note: String,
+    /** Why this version was made (mandatory for versions saved from now on) and what it changed against the previous one. */
+    reason: String,
+    previousVersion: { type: Schema.Types.ObjectId, ref: 'RecceRateConfig' },
+    changes: [new Schema({ field: String, oldValue: Schema.Types.Mixed, newValue: Schema.Types.Mixed }, { _id: false })],
     createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
   },
   { timestamps: true },
 );
+/** A saved version is a permanent record: it is never edited or deleted (a correction is a new version). */
+immutable(rateConfigSchema, 'rate version');
 export const RecceRateConfig = model('RecceRateConfig', rateConfigSchema);
 
 const gps = new Schema({ lat: Number, lng: Number, accuracy: Number, address: String }, { _id: false });
@@ -127,6 +152,35 @@ const tripSchema = new Schema(
 tripSchema.index({ client: 1, startAt: -1 });
 tripSchema.index({ employee: 1, startAt: -1 });
 export const RecceTrip = model('RecceTrip', tripSchema);
+
+/**
+ * City-to-city bus fare master. Every row is one dated fare for one route + service category; a revision is a NEW row with a
+ * later effectiveFrom (older rows stay as the revision history), and deactivating a fare is a new row with active=false.
+ * No fare is ever invented: a route without a row is reported as "Fare not configured".
+ */
+export const BUS_CATEGORIES = ['ORDINARY', 'EXPRESS', 'DELUXE', 'AC', 'SLEEPER', 'OTHER'] as const;
+const busFareSchema = new Schema(
+  {
+    fromCity: { type: String, required: true, trim: true, maxlength: 80 },
+    toCity: { type: String, required: true, trim: true, maxlength: 80 },
+    /** Lower-case route key (from|to|category) for lookups and history. */
+    routeKey: { type: String, required: true, index: true },
+    category: { type: String, enum: BUS_CATEGORIES, required: true },
+    oneWayFare: { type: Number, required: true, min: 0 },
+    effectiveFrom: { type: Date, required: true },
+    source: { type: String, trim: true, maxlength: 200, required: true },
+    lastVerifiedOn: { type: Date, required: true },
+    active: { type: Boolean, default: true },
+    reason: String,
+    previousFare: Number,
+    createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    createdByName: String,
+  },
+  { timestamps: true },
+);
+busFareSchema.index({ routeKey: 1, effectiveFrom: -1, createdAt: -1 });
+immutable(busFareSchema, 'bus fare entry');
+export const BusFare = model('BusFare', busFareSchema);
 
 /** Vendor recce rate card: one active plan per vendor + recce type + date range. */
 const vendorRateSchema = new Schema(

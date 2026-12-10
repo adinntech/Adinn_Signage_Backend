@@ -1,5 +1,5 @@
 import { env } from '../../config/env';
-import { hasCoords, type LatLng } from './allocation.geo';
+import { hasCoords, haversineKm, type LatLng } from './allocation.geo';
 
 // Map lookups for shop allocation. With GOOGLE_MAPS_API_KEY set, Google answers (addresses are found the way a person finds
 // them in Google Maps, and routes are real two-wheeler routes). Without a key the open services (OpenStreetMap Nominatim for
@@ -10,7 +10,7 @@ const TIMEOUT_MS = 9000;
 const googleOn = () => !!env.GOOGLE_MAPS_API_KEY;
 
 export interface GeocodeHit extends LatLng { quality: 'ADDRESS' | 'AREA' | 'PINCODE' }
-export interface GeocodeQuery { address?: string | undefined; area?: string | undefined; district?: string | undefined; pincode?: string | undefined }
+export interface GeocodeQuery { /** The shop's name. With it, Google Places is asked too (the way the Google Maps search box finds a shop by name). */ name?: string | undefined; address?: string | undefined; area?: string | undefined; district?: string | undefined; pincode?: string | undefined }
 
 const clean = (s?: string) => (s ?? '').replace(/\s+/g, ' ').replace(/[,\s]+$/, '').trim();
 // Tamil Nadu and the neighbouring states sit well inside this box; a hit outside India is a wrong match.
@@ -41,8 +41,68 @@ async function googleSearch(q: string): Promise<(LatLng & { exact: boolean; post
   return { ...p, exact: type === 'ROOFTOP' || type === 'RANGE_INTERPOLATED', postal: !!r?.types?.includes('postal_code') };
 }
 
-/** Finds a shop's position. Tries the full address, then the area, then the pincode, and says how exact the match is. */
+/**
+ * The exact spot Google Maps puts its pin on for a written address (rooftop / street-number level when Google knows it).
+ * `exact` is false when Google only matched a street or an area. Null when no Google key is set or nothing matches.
+ */
+export async function googlePin(address: string): Promise<{ lat: number; lng: number; exact: boolean } | null> {
+  if (!googleOn() || !address.trim()) return null;
+  const g = await googleSearch(address.trim());
+  return g ? { lat: g.lat, lng: g.lng, exact: g.exact } : null;
+}
+
+/**
+ * Looks a place up the way the Google Maps search box does (business and building names such as "Adinn Advertising Services
+ * Limited, Factory"), which the address Geocoding API cannot do. Needs Places API (New) on the key. Null when there is no key,
+ * no match, or Google refuses (the caller then falls back to address geocoding).
+ */
+export async function googlePlace(text: string): Promise<{ lat: number; lng: number; name: string; address: string } | null> {
+  if (!googleOn() || !text.trim()) return null;
+  try {
+    const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': env.GOOGLE_MAPS_API_KEY, 'X-Goog-FieldMask': 'places.displayName,places.formattedAddress,places.location' },
+      body: JSON.stringify({ textQuery: text.trim(), regionCode: 'IN', languageCode: 'en', maxResultCount: 1 }),
+      signal: AbortSignal.timeout(TIMEOUT_MS),
+    });
+    if (!res.ok) return null;
+    const body = (await res.json()) as { places?: { displayName?: { text?: string }; formattedAddress?: string; location?: { latitude: number; longitude: number } }[] };
+    const p = body.places?.[0];
+    const at = p?.location ? { lat: p.location.latitude, lng: p.location.longitude } : null;
+    return at && hasCoords(at) && inIndia(at) ? { ...at, name: p?.displayName?.text ?? '', address: p?.formattedAddress ?? '' } : null;
+  } catch {
+    return null;
+  }
+}
+
+/** The address Google Maps shows for a spot (used to tell the person what the start point pin is). Null when there is no key or no match. */
+export async function googleAddressAt(p: LatLng): Promise<string | null> {
+  if (!googleOn()) return null;
+  const url = `https://maps.googleapis.com/maps/api/geocode/json?latlng=${p.lat},${p.lng}&region=in&language=en&key=${encodeURIComponent(env.GOOGLE_MAPS_API_KEY)}`;
+  const res = await fetch(url, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+  if (!res.ok) return null;
+  const body = (await res.json()) as { status?: string; results?: { formatted_address?: string }[] };
+  return body.status === 'OK' ? (body.results?.[0]?.formatted_address ?? null) : null;
+}
+
+/** A Places hit this far (km) from the address lookup is taken for a same-named business in another place and ignored. */
+const PLACE_SAME_AREA_KM = 30;
+
+/**
+ * Finds a shop's position, the way a person finds it in Google Maps: by the shop's name plus address (Google Places), else by
+ * the written address, then the area, then the pincode. Says how exact the match is.
+ */
 export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = async () => undefined): Promise<GeocodeHit | null> {
+  const byAddress = await geocodeByAddress(q, pause);
+  if (!googleOn() || !clean(q.name)) return byAddress;
+  // The address lookup can land on a wrong building that has a similar street number; the shop's own Google listing is the true pin.
+  const place = await googlePlace([clean(q.name), clean(q.address), clean(q.area), clean(q.district), clean(q.pincode), 'India'].filter(Boolean).join(', '));
+  if (!place) return byAddress;
+  if (byAddress && haversineKm(place, byAddress) > PLACE_SAME_AREA_KM) return byAddress;
+  return { lat: place.lat, lng: place.lng, quality: 'ADDRESS' };
+}
+
+async function geocodeByAddress(q: GeocodeQuery, pause: () => Promise<void>): Promise<GeocodeHit | null> {
   if (!googleOn() && !env.geocoderUrl) return null;
   const district = clean(q.district);
   const tries: { text: string; quality: GeocodeHit['quality'] }[] = [];
@@ -65,7 +125,33 @@ export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = asyn
   return null;
 }
 
-export interface RoadTrip { order: number[]; km: number; minutes: number; path: [number, number][] }
+/** One stretch of the route: from one stop to the next (the last leg ends at the end point). */
+export interface TripLeg { km: number; minutes: number; /** Where the road meets the stop this leg ends at (on the road, which can sit a few metres from the building). */ to?: LatLng; /** Where this leg starts on the road. */ from?: LatLng }
+export type TripSource = 'GOOGLE' | 'OSRM';
+export type TravelMode = 'TWO_WHEELER' | 'DRIVE';
+export interface TripOptions {
+  /** Where the trip ends. Blank = back at the start point (round trip) unless `returnTrip` is false (then it ends at the last stop). */
+  end?: LatLng | null | undefined;
+  /** Come back to the start point. Default true. Ignored when `end` is given. */
+  returnTrip?: boolean | undefined;
+  mode?: TravelMode | undefined;
+  /** Visit the stops in the order given instead of letting Google reorder them (the screen already numbered them). */
+  keepOrder?: boolean | undefined;
+}
+/** `km` and `minutes` are the whole trip as the road service measured it, never a sum of start-to-shop distances. */
+export interface RoadTrip { order: number[]; km: number; minutes: number; path: [number, number][]; legs: TripLeg[]; source: TripSource; mode: string }
+
+const meters = (m?: number) => Math.round(((m ?? 0) / 1000) * 10) / 10;
+const secs = (d?: string) => Math.round(parseInt(d ?? '0', 10) / 60);
+/** Splits the points into the start, the stops in between and the end of the trip (the start again for a round trip). */
+function shape(points: TripPoint[], o: TripOptions): { start: TripPoint; stops: TripPoint[]; end: TripPoint; roundTrip: boolean } {
+  const start = points[0]!;
+  const roundTrip = !o.end && o.returnTrip !== false;
+  const lastIsEnd = !o.end && o.returnTrip === false;
+  const stops = lastIsEnd ? points.slice(1, -1) : points.slice(1);
+  const end = o.end ?? (lastIsEnd ? points[points.length - 1]! : start);
+  return { start, stops, end, roundTrip };
+}
 
 /** Decodes Google's encoded polyline into [lat, lng] points. */
 export function decodePolyline(encoded: string): [number, number][] {
@@ -83,72 +169,105 @@ export function decodePolyline(encoded: string): [number, number][] {
   return out;
 }
 
-async function googleTrip(points: LatLng[]): Promise<RoadTrip | null> {
-  const ll = (p: LatLng) => ({ location: { latLng: { latitude: p.lat, longitude: p.lng } } });
-  const mid = points.slice(1);
+/** A stop on a route: its position, plus the written address when known (Google then finds the place itself, as Google Maps does). */
+export type TripPoint = LatLng & { address?: string | undefined };
+
+/** Throws with Google's own reason (quota, key blocked, API not enabled ...) so it can be shown instead of hidden. */
+async function googleTrip(points: TripPoint[], o: TripOptions, useAddress = true): Promise<RoadTrip> {
+  const ll = (p: TripPoint) => (useAddress && p.address?.trim() ? { address: p.address.trim() } : { location: { latLng: { latitude: p.lat, longitude: p.lng } } });
+  const { start, stops, end } = shape(points, o);
+  const mode = o.mode ?? env.GOOGLE_TRAVEL_MODE;
   const res = await fetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
       'X-Goog-Api-Key': env.GOOGLE_MAPS_API_KEY,
-      'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline,routes.optimizedIntermediateWaypointIndex',
+      'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline,routes.optimizedIntermediateWaypointIndex,routes.legs.distanceMeters,routes.legs.duration,routes.legs.startLocation,routes.legs.endLocation',
     },
-    body: JSON.stringify({ origin: ll(points[0]!), destination: ll(points[0]!), intermediates: mid.map(ll), travelMode: env.GOOGLE_TRAVEL_MODE, optimizeWaypointOrder: mid.length > 1, polylineQuality: 'OVERVIEW' }),
+    body: JSON.stringify({ origin: ll(start), destination: ll(end), intermediates: stops.map(ll), travelMode: mode, optimizeWaypointOrder: stops.length > 1 && !o.keepOrder, polylineQuality: 'HIGH_QUALITY' }),
     signal: AbortSignal.timeout(TIMEOUT_MS * 2),
   });
-  if (!res.ok) return null;
-  const body = (await res.json()) as { routes?: { distanceMeters?: number; duration?: string; polyline?: { encodedPolyline?: string }; optimizedIntermediateWaypointIndex?: number[] }[] };
+  if (!res.ok) {
+    const err = (await res.json().catch(() => null)) as { error?: { status?: string; message?: string } } | null;
+    // A written address Google cannot place must not break the whole route: ask again with the stored positions.
+    if (useAddress && res.status === 400 && [...stops, end, start].some((p) => p.address?.trim())) return googleTrip(points, o, false);
+    throw new Error(`Google Routes answered ${res.status}${err?.error?.status ? ` ${err.error.status}` : ''}${err?.error?.message ? `: ${err.error.message}` : ''}`);
+  }
+  const body = (await res.json()) as { routes?: { distanceMeters?: number; duration?: string; polyline?: { encodedPolyline?: string }; optimizedIntermediateWaypointIndex?: number[]; legs?: { distanceMeters?: number; duration?: string; startLocation?: { latLng?: { latitude: number; longitude: number } }; endLocation?: { latLng?: { latitude: number; longitude: number } } }[] }[] };
   const r = body.routes?.[0];
-  if (!r || r.distanceMeters == null) return null;
-  const order = r.optimizedIntermediateWaypointIndex?.length === mid.length ? r.optimizedIntermediateWaypointIndex : mid.map((_, i) => i);
+  if (!r || r.distanceMeters == null) throw new Error('Google Routes found no road route between these places');
+  const order = r.optimizedIntermediateWaypointIndex?.length === stops.length ? r.optimizedIntermediateWaypointIndex : stops.map((_, i) => i);
   return {
     order,
-    km: Math.round((r.distanceMeters / 1000) * 10) / 10,
-    minutes: Math.round(parseInt(r.duration ?? '0', 10) / 60),
+    km: meters(r.distanceMeters),
+    minutes: secs(r.duration),
     path: r.polyline?.encodedPolyline ? decodePolyline(r.polyline.encodedPolyline) : [],
+    legs: (r.legs ?? []).map((l) => ({ km: meters(l.distanceMeters), minutes: secs(l.duration), ...(l.endLocation?.latLng ? { to: { lat: l.endLocation.latLng.latitude, lng: l.endLocation.latLng.longitude } } : {}), ...(l.startLocation?.latLng ? { from: { lat: l.startLocation.latLng.latitude, lng: l.startLocation.latLng.longitude } } : {}) })),
+    source: 'GOOGLE',
+    mode,
   };
 }
 
-async function osrmTrip(points: LatLng[]): Promise<RoadTrip | null> {
-  const coords = points.map((p) => `${p.lng},${p.lat}`).join(';');
-  const url = `${env.routingUrl}/trip/v1/driving/${coords}?roundtrip=true&source=first&geometries=geojson&overview=simplified`;
+async function osrmTrip(points: LatLng[], o: TripOptions): Promise<RoadTrip | null> {
+  const { start, stops, end, roundTrip } = shape(points, o);
+  // A trip that ends somewhere else is solved with the end fixed as the last point.
+  const all = roundTrip ? [start, ...stops] : [start, ...stops, end];
+  const coords = all.map((p) => `${p.lng},${p.lat}`).join(';');
+  const url = `${env.routingUrl}/trip/v1/driving/${coords}?roundtrip=${roundTrip}&source=first${roundTrip ? '' : '&destination=last'}&steps=false&geometries=geojson&overview=simplified`;
   const res = await fetch(url, { headers: osmHeaders(), signal: AbortSignal.timeout(TIMEOUT_MS * 2) });
   if (!res.ok) return null;
-  const body = (await res.json()) as { code?: string; trips?: { distance: number; duration: number; geometry?: { coordinates: [number, number][] } }[]; waypoints?: { waypoint_index: number }[] };
+  const body = (await res.json()) as { code?: string; trips?: { distance: number; duration: number; geometry?: { coordinates: [number, number][] }; legs?: { distance: number; duration: number }[] }[]; waypoints?: { waypoint_index: number }[] };
   const trip = body.trips?.[0];
   if (body.code !== 'Ok' || !trip || !body.waypoints) return null;
   // waypoints[i].waypoint_index is where input point i falls in the trip; sort the inputs by it.
-  const order = body.waypoints.map((w, i) => ({ i, at: w.waypoint_index })).filter((x) => x.i !== 0).sort((a, b) => a.at - b.at).map((x) => x.i - 1);
-  return { order, km: Math.round((trip.distance / 1000) * 10) / 10, minutes: Math.round(trip.duration / 60), path: (trip.geometry?.coordinates ?? []).map(([lng, lat]) => [lat, lng] as [number, number]) };
+  const keep = (i: number) => i !== 0 && (roundTrip || i !== all.length - 1);
+  const order = body.waypoints.map((w, i) => ({ i, at: w.waypoint_index })).filter((x) => keep(x.i)).sort((a, b) => a.at - b.at).map((x) => x.i - 1);
+  return {
+    order,
+    km: meters(trip.distance),
+    minutes: Math.round(trip.duration / 60),
+    path: (trip.geometry?.coordinates ?? []).map(([lng, lat]) => [lat, lng] as [number, number]),
+    legs: (trip.legs ?? []).map((l) => ({ km: meters(l.distance), minutes: Math.round(l.duration / 60) })),
+    source: 'OSRM',
+    mode: 'DRIVE',
+  };
 }
 
 /**
- * Best round trip through the points, starting and ending at the first one, over real roads (like a Google Maps
- * multi-stop route). `order` lists the other points' indexes in visiting order.
+ * Best trip through the points over real roads (like a Google Maps multi-stop route): starts at the first point and, by
+ * default, comes back to it. `order` lists the other points' indexes in visiting order. The total and every leg come from the
+ * road service itself. `issue` says why no road route was found (key, quota, no network ...) so callers can show it; a
+ * straight-line figure is never made up here.
  */
-export async function roadTrip(points: LatLng[]): Promise<RoadTrip | null> {
-  if (points.length < 2) return null;
+export async function roadTripResult(points: TripPoint[], opts: TripOptions = {}): Promise<{ trip: RoadTrip | null; issue: string | null }> {
+  if (points.length < 2) return { trip: null, issue: 'At least a start point and one stop are needed' };
+  let issue: string | null = null;
   if (googleOn()) {
     try {
-      const g = await googleTrip(points);
-      if (g) return g;
-    } catch {
-      /* fall through to the open service */
+      return { trip: await googleTrip(points, opts), issue: null };
+    } catch (e) {
+      issue = e instanceof Error ? e.message : 'Google Routes failed';
     }
   }
-  if (!env.routingUrl) return null;
+  if (!env.routingUrl) return { trip: null, issue: issue ?? 'No road service is configured (set GOOGLE_MAPS_API_KEY)' };
   try {
-    return await osrmTrip(points);
-  } catch {
-    return null;
+    const t = await osrmTrip(points, opts);
+    if (t) return { trip: t, issue: null };
+    return { trip: null, issue: issue ?? 'The open road service found no route' };
+  } catch (e) {
+    return { trip: null, issue: issue ?? (e instanceof Error ? e.message : 'The road service did not answer') };
   }
+}
+
+export async function roadTrip(points: LatLng[], opts: TripOptions = {}): Promise<RoadTrip | null> {
+  return (await roadTripResult(points, opts)).trip;
 }
 
 const pt = (p: LatLng) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`;
 
 /** A Google Maps directions link for a day's round trip using map positions (opens in the browser or the phone's Maps app; no key needed). */
-export function googleMapsUrl(origin: LatLng, stops: LatLng[]) {
-  return `https://www.google.com/maps/dir/${[origin, ...stops, origin].map(pt).join('/')}`;
+export function googleMapsUrl(origin: LatLng, stops: LatLng[], end: LatLng = origin) {
+  return `https://www.google.com/maps/dir/${[origin, ...stops, end].map(pt).join('/')}`;
 }
 
 /**
