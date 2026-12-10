@@ -5,6 +5,7 @@ import { assertNotCancelled } from '../../common/project-access';
 import { escapeRegex, objectId, pageMeta, type Actor } from '../../common/query';
 import { recordAudit } from '../audit/audit.service';
 import { getPolicy, syncInhouseSuspense } from '../costing/costing.service';
+import { CostPlan } from '../costing/costing.model';
 import { User } from '../users/user.model';
 import { Project } from '../projects/project.model';
 import { Site } from '../sites/site.model';
@@ -176,6 +177,8 @@ async function assertActiveVendor(id: string) {
 export async function assign(projectId: string, body: z.infer<typeof assignBody>, actor: Actor) {
   await requireProject(projectId);
   await assertNotCancelled(projectId);
+  // Plans sent to the Operation Head give out shops only through the approved plan (no way around the approval here).
+  if (await CostPlan.exists({ project: projectId, approvalFlow: 'HEAD' })) throw AppError.conflict("This project's shops are given out through the recce plan approved by the Operation Head. Change the plan and send it for approval.");
   const vendor = body.channel === 'VENDOR' ? await assertActiveVendor(body.vendorId as string) : null;
   const filter = { project: projectId, deletedAt: null, _id: { $in: body.siteIds } };
   // Shops that are new to this team or vendor (those already theirs are not news).

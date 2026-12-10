@@ -1,0 +1,93 @@
+import { Schema, model, type InferSchemaType } from 'mongoose';
+
+/**
+ * Recce plan approval (2026-12-09). Every "Send for Approval" saves one version: who does which shops (each in-house person,
+ * each vendor area), the amount the server worked out, and the Operation Head / CMD decisions on each line. Approved lines
+ * that did not change are carried into the next version as they are; changed or new lines need a fresh approval.
+ * Older versions stay read only (SUPERSEDED) as the history.
+ */
+export const ITEM_STATUSES = ['PENDING_HEAD', 'PENDING_CMD', 'APPROVED', 'REJECTED'] as const;
+export type ItemStatus = (typeof ITEM_STATUSES)[number];
+export const ITEM_CHANGES = ['NEW', 'CHANGED', 'SAME'] as const;
+export const DECISIONS = ['APPROVED', 'REJECTED', 'VENDOR_CHANGED'] as const;
+
+const decisionSchema = new Schema(
+  {
+    stage: { type: String, enum: ['HEAD', 'CMD'], required: true },
+    decision: { type: String, enum: DECISIONS, required: true },
+    by: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    byName: String,
+    at: { type: Date, required: true },
+    comment: String,
+    /** VENDOR_CHANGED: the vendor before and after. */
+    fromVendorName: String,
+    toVendorName: String,
+    /** A Head rejection may suggest a vendor; Operations decides. */
+    suggestedVendor: { type: Schema.Types.ObjectId, ref: 'Vendor' },
+    suggestedVendorName: String,
+  },
+  { _id: false },
+);
+
+const itemSchema = new Schema(
+  {
+    /** Stable id of the line across versions: `IN_HOUSE:<area>:<userId>` or `VENDOR:<area>`. */
+    key: { type: String, required: true },
+    kind: { type: String, enum: ['IN_HOUSE', 'VENDOR'], required: true },
+    legKey: { type: String, required: true },
+    legName: String,
+    employee: { type: Schema.Types.ObjectId, ref: 'User' },
+    employeeName: String,
+    vendor: { type: Schema.Types.ObjectId, ref: 'Vendor' },
+    vendorName: String,
+    siteIds: { type: [Schema.Types.ObjectId], default: [] },
+    shops: { type: Number, default: 0 },
+    tripStart: String,
+    tripEnd: String,
+    days: { type: Number, default: 0 },
+    nights: { type: Number, default: 0 },
+    routeKm: { type: Number, default: 0 },
+    travel: { type: Number, default: 0 },
+    food: { type: Number, default: 0 },
+    stay: { type: Number, default: 0 },
+    local: { type: Number, default: 0 },
+    other: { type: Number, default: 0 },
+    /** Worked out by the server, never taken from the client. */
+    amount: { type: Number, required: true },
+    needsCmd: { type: Boolean, default: false },
+    status: { type: String, enum: ITEM_STATUSES, required: true },
+    change: { type: String, enum: ITEM_CHANGES, default: 'NEW' },
+    /** SAME lines: the version whose approval they keep. */
+    carriedFrom: Number,
+    /** Who / which shops / which vendor / how much: a decision is accepted only for the line the approver saw. */
+    fingerprint: { type: String, required: true },
+    decisions: { type: [decisionSchema], default: [] },
+  },
+  { _id: false },
+);
+
+const versionSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    plan: { type: Schema.Types.ObjectId, ref: 'CostPlan', required: true },
+    versionNo: { type: Number, required: true },
+    status: { type: String, enum: ['OPEN', 'SUPERSEDED'], default: 'OPEN' },
+    reason: String,
+    justification: String,
+    submittedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    submittedByName: String,
+    submittedAt: { type: Date, required: true },
+    /** The policy the version was sent under (a later policy change does not move lines already sent). */
+    policy: { limit: Number, mode: String },
+    items: { type: [itemSchema], default: [] },
+    /** Lines of the previous version that are gone in this one. */
+    removed: { type: [{ key: String, label: String, _id: false }], default: [] },
+  },
+  { timestamps: true },
+);
+versionSchema.index({ project: 1, versionNo: -1 }, { unique: true });
+versionSchema.index({ 'items.status': 1, status: 1 });
+
+export type PlanVersionDoc = InferSchemaType<typeof versionSchema>;
+export type PlanItem = PlanVersionDoc['items'][number];
+export const PlanVersion = model('CostPlanVersion', versionSchema);

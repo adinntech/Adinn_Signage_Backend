@@ -62,9 +62,16 @@ async function makeProject(shops: number, channel: 'IN_HOUSE' | 'VENDOR') {
   await api().post(`${cost}/sync`).set(as('OPS'));
   const leg = { key: 'madurai', name: 'Madurai', district: 'Madurai', shops, distanceKm: 140, routeKm: 280, channel, tripStart: '2026-11-05T08:00', tripEnd: '2026-11-06T20:00', ...(channel === 'VENDOR' ? { vendorId: vendor.A, vendorRate: 200 } : {}) };
   await api().put(cost).set(as('OPS')).send({ legs: [leg] });
-  const sub = await api().post(`${cost}/submit`).set(as('OPS')).send({ justification: 'Test plan' });
-  if (sub.body.data.plan.status === 'APPROVAL_PENDING') await api().post(`${cost}/decide`).set(as('ADMIN')).send({ approve: true, remark: 'ok' });
+  // 2026-12-09: plans go to the Operation Head (Admin acts as Head here; HEAD_ONLY so no CMD step).
+  await api().put('/api/v1/inhouse-approval/policy').set(as('ADMIN')).send({ mode: 'HEAD_ONLY' });
+  const sub = await api().post(`${cost}/submit`).set(as('OPS')).send({ justification: 'Test plan', ...(channel === 'IN_HOUSE' ? { inhouse: [{ legKey: 'madurai', userId: uid.EXEC }] } : {}) });
+  expect(sub.status).toBe(200);
+  const v = sub.body.data.versions[0];
+  for (const it of v.items) expect((await api().post(`${cost}/approval/head`).set(as('ADMIN')).send({ itemKey: it.key, versionNo: v.versionNo, fingerprint: it.fingerprint, decision: 'APPROVE' })).status).toBe(200);
   expect((await api().post(`${cost}/assign`).set(as('OPS'))).status).toBe(200);
+  // These checks are about the suspense, not the approval: treat the plan like one sent before the Head approval, so any in-house login may take it.
+  const { CostPlan } = await import('../src/modules/costing/costing.model');
+  await CostPlan.updateOne({ project: projectId }, { $unset: { approvalFlow: 1 } });
   return { projectId, cost };
 }
 

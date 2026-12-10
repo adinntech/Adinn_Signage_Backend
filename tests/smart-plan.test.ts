@@ -26,7 +26,7 @@ beforeAll(async () => {
   const { Site } = await import('../src/modules/sites/site.model');
   const { Vendor } = await import('../src/modules/vendors/vendor.model');
   app = (await import('../src/app')).createApp();
-  for (const [key, role] of [['BD', 'BD'], ['ADMIN', 'SUPER_ADMIN']] as const) {
+  for (const [key, role] of [['BD', 'BD'], ['ADMIN', 'SUPER_ADMIN'], ['EXEC', 'RECCE_EXECUTIVE'], ['HEAD', 'OPERATION_HEAD'], ['CMD', 'CMD']] as const) {
     await User.create({ name: key, email: `${key.toLowerCase()}@t.com`, role, passwordHash: await hashPassword('Passw0rd!x') });
     tokens[key] = (await api().post('/api/v1/auth/login').send({ email: `${key.toLowerCase()}@t.com`, password: 'Passw0rd!x' })).body.data.accessToken;
   }
@@ -124,8 +124,17 @@ describe('smart plan suggestion', () => {
     // Apply, submit, then assign: each area's shops go to its own team
     const ap = await api().post(`/api/v1/projects/${p2._id}/cost/suggest`).set(as('ADMIN')).send({ apply: true });
     expect(ap.body.data.plan.plan.legs.every((l: { clustered: boolean }) => l.clustered)).toBe(true);
-    const sub = await api().post(`/api/v1/projects/${p2._id}/cost/submit`).set(as('ADMIN')).send({ justification: 'test' });
+    // 2026-12-09: in-house areas name their person, and the Operation Head (then CMD above the limit) approves before assigning.
+    const exec = String((await (await import('../src/modules/users/user.model')).User.findOne({ role: 'RECCE_EXECUTIVE' }).select('_id').lean())!._id);
+    const inLegs = ap.body.data.plan.plan.legs.filter((l: { channel: string }) => l.channel === 'IN_HOUSE');
+    const sub = await api().post(`/api/v1/projects/${p2._id}/cost/submit`).set(as('ADMIN')).send({ justification: 'test', inhouse: inLegs.map((l: { key: string }) => ({ legKey: l.key, userId: exec })) });
     expect(sub.status).toBe(200);
+    for (const [who, wait, path] of [['HEAD', 'PENDING_HEAD', 'head'], ['CMD', 'PENDING_CMD', 'cmd']] as const) {
+      const v = (await api().get(`/api/v1/projects/${p2._id}/cost/approval`).set(as('ADMIN'))).body.data.versions[0];
+      for (const it of v.items.filter((x: { status: string }) => x.status === wait)) {
+        expect((await api().post(`/api/v1/projects/${p2._id}/cost/approval/${path}`).set(as(who)).send({ itemKey: it.key, versionNo: v.versionNo, fingerprint: it.fingerprint, decision: 'APPROVE' })).status).toBe(200);
+      }
+    }
     const as2 = await api().post(`/api/v1/projects/${p2._id}/cost/assign`).set(as('ADMIN'));
     expect(as2.status).toBe(200);
     // Vendors that got shops but have no mobile login are listed, and the project moves on to the recce.

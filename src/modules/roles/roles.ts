@@ -8,6 +8,9 @@ export const ROLES = [
   'OPERATIONS',
   'FINANCE',
   'MANAGEMENT',
+  // In-house recce amount approval (2026-12-09): Operation Head approves every allocation; CMD approves in-house amounts above the limit.
+  'OPERATION_HEAD',
+  'CMD',
 ] as const;
 export type Role = (typeof ROLES)[number];
 
@@ -55,6 +58,10 @@ export const PERMISSIONS = [
   'recce:review-cs',
   // Media catalog: add, edit and delete media types, installation types and the site questions (SUPER_ADMIN only; web and phone).
   'catalog:manage',
+  // In-house recce amount approval: Admin sets the limit and mode; Operation Head and CMD decide.
+  'inhouse:policy',
+  'inhouse:approve-head',
+  'inhouse:approve-cmd',
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -74,6 +81,9 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
   OPERATIONS: ['dashboard:view', 'projects:read', 'clients:read', 'communications:read', 'communications:write', 'sites:read', 'sites:write', 'verification:manage', 'vendors:manage', 'reports:read', 'connect:use', 'recce-cost:submit', 'recce-cost:review'],
   FINANCE: ['dashboard:view', 'projects:read', 'clients:read', 'communications:read', 'finance:manage', 'reports:read', 'connect:use', 'recce-cost:review'],
   MANAGEMENT: ['dashboard:view', 'projects:read', 'clients:read', 'communications:read', 'sites:read', 'reports:read', 'connect:use'],
+  // Both see every project (read only) and decide only at their own approval stage.
+  OPERATION_HEAD: ['dashboard:view', 'projects:read', 'clients:read', 'sites:read', 'reports:read', 'connect:use', 'inhouse:approve-head'],
+  CMD: ['dashboard:view', 'projects:read', 'clients:read', 'sites:read', 'reports:read', 'connect:use', 'inhouse:approve-cmd'],
 };
 
 export const permissionsFor = (role: Role): readonly Permission[] => ROLE_PERMISSIONS[role];
@@ -90,6 +100,8 @@ export const ROLE_HOME: Record<Role, string> = {
   OPERATIONS: '/operations/dashboard',
   FINANCE: '/finance/dashboard',
   MANAGEMENT: '/admin/dashboard',
+  OPERATION_HEAD: '/operation-head/dashboard',
+  CMD: '/cmd/dashboard',
 };
 
 
@@ -106,17 +118,19 @@ export const ROLE_PLATFORMS: Record<Role, readonly Platform[]> = {
   OPERATIONS: ['web'],
   FINANCE: ['web'],
   MANAGEMENT: ['web'],
+  OPERATION_HEAD: ['web'],
+  CMD: ['web'],
 };
 
 // Roles a person may pick when self-registering, per app. Management/coordinator accounts are created by an admin.
 // SUPER_ADMIN is only accepted while no active super admin exists (first-run bootstrap); see auth.service register().
 export const SELF_REGISTER_ROLES: Record<Platform, readonly Role[]> = {
-  web: ['BD', 'CLIENT_SERVICING', 'OPERATIONS', 'SUPER_ADMIN'],
+  web: ['BD', 'CLIENT_SERVICING', 'OPERATIONS', 'SUPER_ADMIN', 'OPERATION_HEAD', 'CMD'],
   mobile: ['RECCE_EXECUTIVE', 'VENDOR'],
 };
 
 // The role cards on the sign-in screens. The card a person picks must match the role their account was registered with.
-export const LOGIN_ROLE_KEYS = ['BD', 'CLIENT_SERVICING', 'RECCE', 'VENDOR', 'OPERATIONS', 'ADMIN'] as const;
+export const LOGIN_ROLE_KEYS = ['BD', 'CLIENT_SERVICING', 'RECCE', 'VENDOR', 'OPERATIONS', 'ADMIN', 'OPERATION_HEAD', 'CMD'] as const;
 export type LoginRoleKey = (typeof LOGIN_ROLE_KEYS)[number];
 export const LOGIN_ROLE_GROUPS: Record<LoginRoleKey, readonly Role[]> = {
   BD: ['BD'],
@@ -125,6 +139,8 @@ export const LOGIN_ROLE_GROUPS: Record<LoginRoleKey, readonly Role[]> = {
   OPERATIONS: ['OPERATIONS', 'RECCE_COORDINATOR'],
   CLIENT_SERVICING: ['CLIENT_SERVICING'],
   ADMIN: ['SUPER_ADMIN', 'MANAGEMENT'],
+  OPERATION_HEAD: ['OPERATION_HEAD'],
+  CMD: ['CMD'],
 };
 
 // Numeric user type shown to clients, derived from the role (never stored): 0 Admin, 1 Operations / Recce operations,
@@ -139,5 +155,7 @@ export const USER_TYPE_BY_ROLE: Record<Role, 0 | 1 | 2 | 3 | 4 | null> = {
   RECCE_EXECUTIVE: 4,
   VENDOR: 4,
   FINANCE: null,
+  OPERATION_HEAD: 1,
+  CMD: 0,
 };
 export const userTypeOf = (role: Role) => USER_TYPE_BY_ROLE[role];

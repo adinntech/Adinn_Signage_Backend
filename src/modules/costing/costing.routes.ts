@@ -4,6 +4,7 @@ import { asyncHandler, ok } from '../../common/http';
 import { assertProjectAccess } from '../../common/project-access';
 import { actorOf } from '../../common/query';
 import * as svc from './costing.service';
+import * as approval from './planApproval.service';
 
 const pid = (r: { params: Record<string, unknown> }) => String(r.params.projectId);
 const scopeProj = asyncHandler(async (req, _res, next) => {
@@ -33,7 +34,16 @@ costRouter.post(`${P}/choose`, ...write, asyncHandler(async (req, res) => ok(res
 costRouter.put(P, ...write, asyncHandler(async (req, res) => ok(res, await svc.saveLegs(pid(req), svc.legsBody.parse(req.body), actorOf(req)))));
 costRouter.get(`${P}/legs/:key/map-links`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legMapLinks(pid(req), String(req.params.key)))));
 costRouter.post(`${P}/legs/:key/route`, ...write, asyncHandler(async (req, res) => ok(res, await svc.routeLeg(pid(req), String(req.params.key), actorOf(req)))));
-costRouter.post(`${P}/submit`, ...write, asyncHandler(async (req, res) => ok(res, await svc.submitPlan(pid(req), svc.submitBody.parse(req.body ?? {}), actorOf(req)))));
+// Send for Approval: every plan now goes to the Operation Head (CMD for in-house amounts above the limit), one version per send.
+costRouter.post(`${P}/submit`, ...write, asyncHandler(async (req, res) => ok(res, await approval.submitForApproval(pid(req), approval.submitBody.parse(req.body ?? {}), actorOf(req)))));
+// Approver queues across every project (Operation Head and CMD see all projects).
+const approver = [authenticate, requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd')];
+costRouter.get('/plan-approvals', ...approver, asyncHandler(async (req, res) => ok(res, await approval.approvalQueue(approval.queueQuery.parse(req.query)))));
+costRouter.get('/plan-approvals/summary', ...approver, asyncHandler(async (_req, res) => ok(res, await approval.approvalSummary())));
+costRouter.get(`${P}/vendor-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.vendorWorkload(pid(req)))));
+costRouter.get(`${P}/approval`, ...read, asyncHandler(async (req, res) => ok(res, await approval.getApproval(pid(req)))));
+costRouter.post(`${P}/approval/head`, authenticate, requirePermission('inhouse:approve-head'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.headDecision(pid(req), approval.headBody.parse(req.body ?? {}), actorOf(req)))));
+costRouter.post(`${P}/approval/cmd`, authenticate, requirePermission('inhouse:approve-cmd'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.cmdDecision(pid(req), approval.cmdBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/decide`, authenticate, requirePermission('finance:manage'), scopeProj, asyncHandler(async (req, res) => ok(res, await svc.decideApproval(pid(req), svc.decideBody.parse(req.body), actorOf(req)))));
 costRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignPlan(pid(req), actorOf(req)))));
 costRouter.get(`${P}/logins`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legLogins(pid(req)))));

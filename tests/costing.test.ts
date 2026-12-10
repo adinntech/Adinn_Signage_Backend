@@ -100,7 +100,7 @@ beforeAll(async () => {
   const { User } = await import('../src/modules/users/user.model');
   const { hashPassword } = await import('../src/modules/auth/auth.service');
   app = (await import('../src/app')).createApp();
-  for (const [key, role] of [['BD', 'BD'], ['OPS', 'OPERATIONS'], ['EXEC', 'RECCE_EXECUTIVE'], ['FIN', 'FINANCE'], ['ADMIN', 'SUPER_ADMIN']] as const) {
+  for (const [key, role] of [['BD', 'BD'], ['OPS', 'OPERATIONS'], ['EXEC', 'RECCE_EXECUTIVE'], ['FIN', 'FINANCE'], ['ADMIN', 'SUPER_ADMIN'], ['HEAD', 'OPERATION_HEAD'], ['CMD', 'CMD']] as const) {
     const u = await User.create({ name: key, email: `${key.toLowerCase()}@t.com`, role, passwordHash: await hashPassword('Passw0rd!x') });
     uid[key] = String(u._id);
     tokens[key] = (await api().post('/api/v1/auth/login').send({ email: `${key.toLowerCase()}@t.com`, password: 'Passw0rd!x' })).body.data.accessToken;
@@ -182,22 +182,34 @@ describe('recce plan for a project with shops in three districts', () => {
     expect((await api().put(cost()).set(as('OPS')).send(body([{ key: 'x', name: 'X', shops: 3, tripStart: '2026-11-06T09:00', tripEnd: '2026-11-05T09:00' }]))).status).toBe(422);
   });
 
-  it('sends a plan that breaks a limit to admin, and nothing is assigned until it is approved', async () => {
-    // restore the three-area plan (the previous test used throw-away bodies that failed validation, so it is unchanged)
-    const noWhy = await api().post(`${cost()}/submit`).set(as('OPS')).send({});
-    expect(noWhy.status).toBe(422);
-    const sub = await api().post(`${cost()}/submit`).set(as('OPS')).send({ justification: 'Only this vendor covers Coimbatore' });
+  // 2026-12-09: the Finance special approval is replaced by the Operation Head (and CMD above the in-house limit).
+  const headAll = async (role = 'HEAD') => {
+    const v = (await api().get(`${cost()}/approval`).set(as('OPS'))).body.data.versions[0];
+    for (const it of v.items.filter((x: { status: string }) => x.status === (role === 'HEAD' ? 'PENDING_HEAD' : 'PENDING_CMD'))) {
+      expect((await api().post(`${cost()}/approval/${role === 'HEAD' ? 'head' : 'cmd'}`).set(as(role)).send({ itemKey: it.key, versionNo: v.versionNo, fingerprint: it.fingerprint, decision: 'APPROVE' })).status).toBe(200);
+    }
+  };
+
+  it('sends the plan to the Operation Head, and nothing is assigned until it is approved', async () => {
+    const noWho = await api().post(`${cost()}/submit`).set(as('OPS')).send({});
+    expect(noWho.status).toBe(422); // the in-house area needs its person
+    const sub = await api().post(`${cost()}/submit`).set(as('OPS')).send({ justification: 'Only this vendor covers Coimbatore', inhouse: [{ legKey: 'madurai', userId: uid.EXEC }] });
+    expect(sub.status).toBe(200);
     expect(sub.body.data.plan.status).toBe('APPROVAL_PENDING');
+    expect(sub.body.data.versions[0]).toMatchObject({ versionNo: 1 });
+    expect(sub.body.data.versions[0].items).toHaveLength(3);
     const { Notification } = await import('../src/modules/notifications/notification.model');
-    expect(await Notification.countDocuments({ project: projectId, kind: 'COST_APPROVAL', recipient: uid.ADMIN })).toBeGreaterThan(0);
+    expect(await Notification.countDocuments({ project: projectId, kind: 'COST_APPROVAL', recipient: uid.HEAD })).toBeGreaterThan(0);
+    expect((await api().post(`${cost()}/submit`).set(as('OPS')).send({ inhouse: [{ legKey: 'madurai', userId: uid.EXEC }] })).status).toBe(409); // already waiting
     expect((await api().post(`${cost()}/assign`).set(as('OPS'))).status).toBe(409);
     expect((await api().post(`${cost()}/decide`).set(as('OPS')).send({ approve: true })).status).toBe(403);
-    expect((await api().post(`${cost()}/decide`).set(as('ADMIN')).send({ approve: false })).status).toBe(422);
+    expect((await api().post(`${cost()}/decide`).set(as('ADMIN')).send({ approve: true, remark: 'x' })).status).toBe(409); // Finance no longer decides
   });
 
-  it('assigns each district\'s shops to its in-house team or vendor after approval', async () => {
-    const ok = await api().post(`${cost()}/decide`).set(as('ADMIN')).send({ approve: true, remark: 'Fine for Coimbatore' });
-    expect(ok.body.data.plan.status).toBe('APPROVED');
+  it("assigns each district's shops to its in-house team or vendor after approval", async () => {
+    await headAll('HEAD');
+    await headAll('CMD'); // only if the in-house amount is above the limit
+    expect((await api().get(`${cost()}/approval`).set(as('OPS'))).body.data.plan.status).toBe('APPROVED');
     const done = await api().post(`${cost()}/assign`).set(as('OPS'));
     expect(done.status).toBe(200);
     expect(done.body.data.assigned).toBe(30);
@@ -208,14 +220,20 @@ describe('recce plan for a project with shops in three districts', () => {
     expect(names).toEqual(['Coimbatore Signs:10', 'In-house team:10', 'Trichy Boards:10']);
   });
 
-  it('confirms straight away when everything is within the limits, and re-opens on any edit', async () => {
+  it('re-opens on any edit; sending again keeps the unchanged approved lines', async () => {
     const cur = legsOf(await api().get(cost()).set(as('OPS')));
-    const fix = cur.map((l) => ({ key: l.key, name: l.name, district: l.name, shops: l.shops, distanceKm: l.distanceKm, channel: l.channel, vendorId: (l as unknown as { vendor?: string }).vendor ?? undefined, vendorRate: l.key === 'coimbatore' ? 380 : undefined, routeKm: l.key === 'madurai' ? 280 : undefined, tripStart: l.key === 'madurai' ? '2026-11-05T08:00' : undefined, tripEnd: l.key === 'madurai' ? '2026-11-06T20:00' : undefined }));
+    const fix = cur.map((l) => ({ key: l.key, name: l.name, district: l.name, shops: l.shops, distanceKm: l.distanceKm, channel: l.channel, vendorId: (l as unknown as { vendor?: string }).vendor ?? undefined, vendorRate: l.key === 'coimbatore' ? 380 : (l as unknown as { vendorRate?: number }).vendorRate ?? undefined, routeKm: (l as unknown as { routeKm?: number }).routeKm ?? undefined, tripStart: (l as unknown as { tripStart?: string }).tripStart ?? undefined, tripEnd: (l as unknown as { tripEnd?: string }).tripEnd ?? undefined }));
     const r = await api().put(cost()).set(as('OPS')).send(body(fix));
     expect(r.body.data.plan.status).toBe('DRAFT');
-    expect(r.body.data.totals.needsApproval).toBe(false);
-    const sub = await api().post(`${cost()}/submit`).set(as('OPS')).send({});
-    expect(sub.body.data.plan.status).toBe('CONFIRMED');
+    const sub = await api().post(`${cost()}/submit`).set(as('OPS')).send({ inhouse: [{ legKey: 'madurai', userId: uid.EXEC }] });
+    expect(sub.status).toBe(200);
+    const v2 = sub.body.data.versions[0];
+    expect(v2.versionNo).toBe(2);
+    const line = (k: string) => v2.items.find((x: { key: string }) => x.key === k);
+    expect(line('VENDOR:coimbatore')).toMatchObject({ change: 'CHANGED', status: 'PENDING_HEAD' });
+    expect(line('VENDOR:trichy')).toMatchObject({ change: 'SAME', status: 'APPROVED', carriedFrom: 1 });
+    expect(sub.body.data.versions[1].status).toBe('SUPERSEDED');
+    await headAll('HEAD');
     expect((await api().post(`${cost()}/assign`).set(as('OPS'))).body.data.plan.status).toBe('ASSIGNED');
   });
 

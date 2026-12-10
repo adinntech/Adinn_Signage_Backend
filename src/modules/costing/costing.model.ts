@@ -55,6 +55,8 @@ const planSchema = new Schema(
     rates: ratesShape,
     legs: { type: [legSchema], default: [] },
     status: { type: String, enum: PLAN_STATUSES, default: 'DRAFT' },
+    /** HEAD: sent through the Operation Head / CMD approval (CostPlanVersion). Unset: an older plan with the Finance special approval. */
+    approvalFlow: { type: String, enum: ['HEAD'] },
     justification: String,
     requestedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     requestedAt: Date,

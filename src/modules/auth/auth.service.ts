@@ -183,10 +183,17 @@ export interface RegisterInput {
  */
 /** The first super admin may register themselves; after that admin accounts are created by an existing admin. */
 export const adminRegistrationOpen = async () => (await User.countDocuments({ role: 'SUPER_ADMIN', isActive: true, deletedAt: null })) === 0;
+/** Operation Head and CMD may self-register only until the first account of that role exists; more are added by an admin. */
+export const ONE_TIME_ROLES = ['OPERATION_HEAD', 'CMD'] as const;
+const isOneTime = (r: string): r is (typeof ONE_TIME_ROLES)[number] => (ONE_TIME_ROLES as readonly string[]).includes(r);
+export const roleRegistrationOpen = async (role: (typeof ONE_TIME_ROLES)[number]) => (await User.countDocuments({ role, deletedAt: null })) === 0;
 
 export async function register(input: RegisterInput, meta: ClientMeta) {
   if (input.role === 'SUPER_ADMIN' && !(await adminRegistrationOpen())) {
     throw new AppError(403, 'ADMIN_EXISTS', 'An admin already exists. Ask them to create your account.');
+  }
+  if (isOneTime(input.role) && !(await roleRegistrationOpen(input.role))) {
+    throw new AppError(403, 'ROLE_EXISTS', 'This role already has an account. Ask the admin to create yours.');
   }
   const clash = await User.findOne({
     deletedAt: null,

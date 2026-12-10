@@ -78,7 +78,8 @@ export const forgotConfirm = asyncHandler(async (req, res) => {
   ok(res, await service.confirmCredentialReset(body.identifier, body.code, body.newSecret, body.authMethod, body.confirmReuse));
 });
 
-/** Public: lets the register screen disable the Admin option once an admin exists. */
+/** Public: lets the register screen disable the Admin option once an admin exists, and hide Operation Head / CMD once taken. */
 export const registerOptions = asyncHandler(async (_req, res) => {
-  ok(res, { adminAvailable: await service.adminRegistrationOpen() });
+  const [adminAvailable, ...open] = await Promise.all([service.adminRegistrationOpen(), ...service.ONE_TIME_ROLES.map((r) => service.roleRegistrationOpen(r))]);
+  ok(res, { adminAvailable, openRoles: service.ONE_TIME_ROLES.filter((_r, i) => open[i]) });
 });

@@ -171,6 +171,22 @@ describe('admin bootstrap', () => {
   });
 });
 
+describe('Operation Head / CMD bootstrap', () => {
+  it('lets the first Operation Head and the first CMD register, then hides and refuses that role', async () => {
+    expect((await request(app).get(API + '/register-options')).body.data.openRoles).toEqual(['OPERATION_HEAD', 'CMD']);
+    const head = await post('/register', { ...web, role: 'OPERATION_HEAD', email: 'head@adinn.test', phone: '9000000200', employeeId: 'OH1' });
+    expect(head.status).toBe(201);
+    expect(head.body.data.user.role).toBe('OPERATION_HEAD');
+    expect((await request(app).get(API + '/register-options')).body.data.openRoles).toEqual(['CMD']);
+    const again = await post('/register', { ...web, role: 'OPERATION_HEAD', email: 'head2@adinn.test', phone: '9000000201', employeeId: 'OH2' });
+    expect(again.status).toBe(403);
+    expect(again.body.error.code).toBe('ROLE_EXISTS');
+    expect((await post('/register', { ...web, role: 'CMD', email: 'cmd@adinn.test', phone: '9000000202', employeeId: 'CMD1' })).status).toBe(201);
+    expect((await request(app).get(API + '/register-options')).body.data.openRoles).toEqual([]);
+    expect((await post('/register', { ...field, role: 'CMD', email: 'cmd2@adinn.test' })).status).toBe(422);
+  });
+});
+
 describe('platform separation', () => {
   it('recce and vendor accounts cannot sign in on web; web roles cannot sign in on mobile', async () => {
     await post('/register', field);

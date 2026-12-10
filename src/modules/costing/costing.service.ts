@@ -26,6 +26,7 @@ import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
 import { calculateLeg, DEFAULT_RATES, estimateTrip, PLANNING, totalsOf, type Channel, type CostRates, type LegInput } from './costing.calc';
 import { BaseLocation } from './baseLocation.model';
 import { CHANNELS, CostPlan, CostPolicy } from './costing.model';
+import { PlanVersion, type PlanItem } from './planVersion.model';
 import { ratesAt } from '../recce-cost/recceCost.service';
 import { syncLegSuspense, createAllocation, discardAllocation, idempotencyKey, prepareAllocation, suspenseInput } from '../suspense/suspense.service';
 
@@ -74,13 +75,13 @@ export const clientBody = z
 export const policyBody = z.object(Object.fromEntries(Object.keys(DEFAULT_RATES).map((k) => [k, money])) as Record<keyof CostRates, z.ZodNumber>).partial();
 
 const RATE_KEYS = Object.keys(DEFAULT_RATES) as (keyof CostRates)[];
-const ratesOf = (d: Record<string, unknown> | null | undefined): CostRates => Object.fromEntries(RATE_KEYS.map((k) => [k, Number(d?.[k] ?? DEFAULT_RATES[k])])) as unknown as CostRates;
+export const ratesOf = (d: Record<string, unknown> | null | undefined): CostRates => Object.fromEntries(RATE_KEYS.map((k) => [k, Number(d?.[k] ?? DEFAULT_RATES[k])])) as unknown as CostRates;
 
 /**
  * Travel (fuel) rate per km comes from Recce cost > rates (the km rate Admin set there) once a version was saved; before that, the
  * Admin cost rates value is used. Applied to every plan, old or new, so the label and the amount always follow the live rate.
  */
-async function withLiveTravel(r: CostRates): Promise<CostRates> {
+export async function withLiveTravel(r: CostRates): Promise<CostRates> {
   const live = await ratesAt();
   return live.version ? { ...r, fuelRatePerKm: live.rates.kmRate } : r;
 }
@@ -97,7 +98,7 @@ export async function updatePolicy(body: z.infer<typeof policyBody>, actor: Acto
 }
 
 const PROJECT_FIELDS = 'code client clientDetails siteCount status targetDate owner createdBy assignedTo originName originLat originLng requirementType';
-async function requireProject(projectId: string) {
+export async function requireProject(projectId: string) {
   const p = await Project.findOne({ _id: projectId, deletedAt: null }).select(PROJECT_FIELDS).lean();
   if (!p) throw AppError.notFound('Project not found');
   return p;
@@ -108,15 +109,15 @@ const MAX_OFFERED = 10;
 const isoDay = (d?: Date | null) => (d ? d.toISOString().slice(0, 10) : undefined);
 const districtRe = (name: string) => new RegExp(`^\\s*${escapeRegex(name.trim())}\\s*$`, 'i');
 /** The shops of one plan area: its cluster key, else its district. */
-const legShopFilter = (projectId: string, leg: { key: string; district?: string | null; clustered?: boolean | null }) =>
+export const legShopFilter = (projectId: string, leg: { key: string; district?: string | null; clustered?: boolean | null }) =>
   ({ project: projectId, deletedAt: null, ...(leg.clustered ? { planArea: leg.key } : { district: districtRe(leg.district ?? '') }) });
 
-type LegDoc = {
+export type LegDoc = {
   key: string; name: string; district?: string | null; shops: number; distanceKm?: number | null; routeKm?: number | null; deadline?: string | null;
   channel?: Channel | null; vendor?: Types.ObjectId | null; vendorName?: string | null; vendorRate?: number | null; cardRate?: number | null; cardFarRate?: number | null;
   vendorOther?: number | null; tripStart?: string | null; tripEnd?: string | null; clientsShared?: number | null; otherAmount?: number | null; clustered?: boolean | null; autoSelected?: boolean | null;
 };
-const legInput = (l: LegDoc): LegInput => ({
+export const legInput = (l: LegDoc): LegInput => ({
   shops: l.shops, distanceKm: l.distanceKm ?? 0, routeKm: l.routeKm, tripStart: l.tripStart, tripEnd: l.tripEnd, clientsShared: l.clientsShared ?? 1,
   otherAmount: l.otherAmount ?? 0, vendorRate: l.vendorRate, vendorOther: l.vendorOther ?? 0, cardRate: l.cardRate, cardFarRate: l.cardFarRate,
 });
@@ -186,7 +187,9 @@ export async function getPlan(projectId: string) {
 /** Any edit to the numbers voids a confirmation or approval: the plan must be submitted again. */
 function reopen(plan: InstanceType<typeof CostPlan>) {
   if (plan.status === 'DRAFT') return;
-  plan.set({ status: 'DRAFT', justification: undefined, reviewRemark: undefined, reviewedBy: undefined, reviewedAt: undefined, requestedBy: undefined, requestedAt: undefined, assignedAt: undefined, assignedBy: undefined });
+  // Head approval flow: shops already given out stay given (assignedAt kept); only the changed lines need a new approval.
+  const keep = plan.approvalFlow === 'HEAD';
+  plan.set({ status: 'DRAFT', justification: undefined, reviewRemark: undefined, reviewedBy: undefined, reviewedAt: undefined, requestedBy: undefined, requestedAt: undefined, ...(keep ? {} : { assignedAt: undefined, assignedBy: undefined }) });
 }
 async function loadEditable(projectId: string, actor: Actor, create = true) {
   await requireProject(projectId);
@@ -320,6 +323,7 @@ export async function decideApproval(projectId: string, body: z.infer<typeof dec
   const project = await requireProject(projectId);
   const plan = await CostPlan.findOne({ project: projectId });
   if (!plan || plan.status !== 'APPROVAL_PENDING') throw AppError.conflict('There is no special approval waiting for this project');
+  if (plan.approvalFlow === 'HEAD') throw AppError.conflict('This plan is approved by the Operation Head, not here');
   plan.set({ status: body.approve ? 'APPROVED' : 'REJECTED', reviewRemark: body.remark, reviewedBy: actor.id, reviewedAt: new Date(), updatedBy: actor.id });
   await plan.save();
   await recordAudit({ actor, action: 'COST_APPROVAL', entity: 'CostPlan', entityId: plan._id, project: projectId, changes: [{ field: 'status', oldValue: 'APPROVAL_PENDING', newValue: plan.status }], reason: body.remark });
@@ -333,24 +337,52 @@ export async function decideApproval(projectId: string, body: z.infer<typeof dec
   return getPlan(projectId);
 }
 
+/** Head approval flow: the lines of the latest version; null for an older plan (Finance special approval, no gate here). */
+export async function headLines(plan: { project: unknown; approvalFlow?: string | null }): Promise<PlanItem[] | null> {
+  if (plan.approvalFlow !== 'HEAD') return null;
+  const v = await PlanVersion.findOne({ project: plan.project }).sort({ versionNo: -1 }).lean();
+  return (v?.items as PlanItem[] | undefined) ?? [];
+}
+/** An approved line still describes the area as the plan has it now (same channel, same vendor). */
+const lineMatchesLeg = (i: PlanItem, leg: { channel?: string | null; vendor?: unknown }) =>
+  i.status === 'APPROVED' && i.kind === leg.channel && (i.kind !== 'VENDOR' || String(i.vendor) === String(leg.vendor));
+/** Plan is live for the logins / suspense: assigned (older plans), or Head flow with shops given out. */
+const isLive = (plan: { status?: string | null; approvalFlow?: string | null; assignedAt?: Date | null }) => plan.status === 'ASSIGNED' || (plan.approvalFlow === 'HEAD' && !!plan.assignedAt);
+
 /** The final step: gives every area's shops to the chosen in-house team or vendor (what Shop Allocation then shows). */
 export async function assignPlan(projectId: string, actor: Actor) {
   await requireProject(projectId);
   await assertNotCancelled(projectId);
   const plan = await CostPlan.findOne({ project: projectId });
   if (!plan) throw AppError.conflict('There is no plan yet');
-  if (!['CONFIRMED', 'APPROVED', 'ASSIGNED'].includes(plan.status)) throw AppError.conflict('Submit the plan, and get any special approval, before assigning the shops');
+  // Head approval flow: only areas whose every line is finally approved go out; the rest wait (or were rejected).
+  const lines = await headLines(plan);
+  if (lines) {
+    if (plan.status === 'DRAFT') throw AppError.conflict('The plan was changed after it was sent. Send it for approval again');
+    if (!lines.some((i) => i.status === 'APPROVED')) throw AppError.conflict('Nothing in this plan is approved by the Operation Head yet');
+  } else if (!['CONFIRMED', 'APPROVED', 'ASSIGNED'].includes(plan.status)) throw AppError.conflict('Submit the plan, and get any special approval, before assigning the shops');
   let assigned = 0;
   const skipped: string[] = [];
   for (const leg of plan.legs) {
     if (!leg.channel || !leg.district) { skipped.push(leg.name); continue; }
+    const mine = lines?.filter((i) => i.legKey === leg.key) ?? null;
+    if (mine && !(mine.length && mine.every((i) => lineMatchesLeg(i, leg)))) { skipped.push(`${leg.name} (not approved)`); continue; }
     if (leg.channel === 'VENDOR') {
       const v = leg.vendor ? await Vendor.findOne({ _id: leg.vendor, deletedAt: null }).select('name status').lean() : null;
       if (!v || v.status !== 'ACTIVE') throw AppError.conflict(`${leg.vendorName ?? 'The vendor'} for ${leg.name} is no longer active`);
     }
     const now = new Date();
+    // Head flow: only the approved shops, and only those not already with the approved person / vendor (a later
+    // "assign" for newly approved areas must not take back the shops already given out).
+    const filters = mine
+      ? mine.map((i) => ({
+          project: projectId, deletedAt: null, _id: { $in: i.siteIds },
+          $or: i.kind === 'VENDOR' ? [{ channel: { $ne: 'VENDOR' } }, { vendor: { $ne: i.vendor } }] : [{ channel: { $ne: 'IN_HOUSE' } }, { assignedTo: { $nin: [null, i.employee] } }],
+        }))
+      : [legShopFilter(projectId, leg)];
+    for (const filter of filters) {
     const r = await Site.updateMany(
-      legShopFilter(projectId, leg),
+      filter,
       // A fresh allocation clears any earlier login assignment: Operations picks the login again afterwards.
       leg.channel === 'VENDOR'
         ? { $set: { channel: 'VENDOR', vendor: leg.vendor, allocatedAt: now, allocatedBy: actor.id, status: 'PENDING' }, $unset: { assignedTo: 1, assignedToAt: 1, assignedToBy: 1 } }
@@ -358,8 +390,10 @@ export async function assignPlan(projectId: string, actor: Actor) {
     );
     assigned += r.modifiedCount;
     if (r.modifiedCount > 0) await notifyNewShops(projectId, leg.channel === 'VENDOR' ? { kind: 'VENDOR', vendorId: String(leg.vendor) } : { kind: 'IN_HOUSE' }, r.modifiedCount, actor);
+    }
   }
-  plan.set({ status: 'ASSIGNED', assignedAt: new Date(), assignedBy: actor.id, updatedBy: actor.id });
+  // Head flow: the plan is ASSIGNED only when every line is approved; until then it keeps its approval status.
+  plan.set({ status: !lines || lines.every((i) => i.status === 'APPROVED') ? 'ASSIGNED' : plan.status, assignedAt: new Date(), assignedBy: actor.id, updatedBy: actor.id });
   await plan.save();
   await recordAudit({ actor, action: 'COST_ASSIGN', entity: 'CostPlan', entityId: plan._id, project: projectId, reason: `${assigned} shop(s) assigned${skipped.length ? `; not matched: ${skipped.join(', ')}` : ''}` });
 
@@ -405,13 +439,19 @@ async function loginsFor(leg: { channel?: string | null; vendor?: unknown }) {
 export async function legLogins(projectId: string) {
   await requireProject(projectId);
   const plan = await CostPlan.findOne({ project: projectId });
-  if (!plan || plan.status !== 'ASSIGNED') throw AppError.conflict('Assign the shops to the in-house team or vendors first');
+  if (!plan || !isLive(plan)) throw AppError.conflict('Assign the shops to the in-house team or vendors first');
+  const lines = await headLines(plan);
   const out = [];
   for (const leg of plan.legs) {
     if (!leg.channel || !leg.district) continue;
+    // Head flow: an area shows only when it is approved; in-house areas offer only the approved people (with their shops).
+    // (the same rule as assignPlan: every line of the area approved)
+    const mine = lines?.filter((i) => i.legKey === leg.key) ?? null;
+    if (mine && !(mine.length && mine.every((i) => lineMatchesLeg(i, leg)))) continue;
+    const approvedIds = mine && leg.channel === 'IN_HOUSE' ? new Set(mine.map((i) => String(i.employee))) : null;
     const filter = legShopFilter(projectId, leg);
     const [logins, holders] = await Promise.all([
-      loginsFor(leg),
+      loginsFor(leg).then((l) => (approvedIds ? l.filter((u) => approvedIds.has(u.id)) : l)),
       Site.aggregate<{ _id: Types.ObjectId | null; shops: number; at: Date | null; by: Types.ObjectId | null }>([
         { $match: { ...filter, project: new Types.ObjectId(projectId) } },
         { $group: { _id: '$assignedTo', shops: { $sum: 1 }, at: { $max: '$assignedToAt' }, by: { $last: '$assignedToBy' } } },
@@ -423,6 +463,7 @@ export async function legLogins(projectId: string) {
       key: leg.key, name: leg.name, channel: leg.channel, vendorName: leg.vendorName ?? null, vendorId: leg.vendor ? String(leg.vendor) : null, shops: holders.reduce((n, h) => n + h.shops, 0), logins,
       holders: holders.filter((h) => h._id).map((h) => ({ userId: String(h._id), shops: h.shops, assignedAt: h.at, assignedBy: h.by ? (names.get(String(h.by)) ?? null) : null })),
       unassigned: holders.find((h) => !h._id)?.shops ?? 0,
+      ...(mine ? { approved: mine.map((i) => ({ userId: i.employee ? String(i.employee) : null, name: i.employeeName ?? i.vendorName ?? null, shops: i.shops, amount: i.amount })) } : {}),
     });
   }
   return out;
@@ -435,7 +476,7 @@ export async function legLogins(projectId: string) {
 export async function syncInhouseSuspense(projectId: string, actor: Actor) {
   try {
     const plan = await CostPlan.findOne({ project: projectId });
-    if (!plan || plan.status !== 'ASSIGNED') return;
+    if (!plan || !isLive(plan)) return;
     const rates = plan.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
     // Every area is checked, whatever the plan says for it: shops moved to an in-house login on the allocation screen
     // (e.g. out of a vendor's area) are costed at the area's in-house estimate, shared by the shops that moved.
@@ -455,7 +496,7 @@ export async function syncInhouseSuspense(projectId: string, actor: Actor) {
 
 /** After a rate change: re-works the suspense of every project whose plan is assigned, so each person shows the new cost. */
 export async function syncAllInhouseSuspense(actor: Actor) {
-  const plans = await CostPlan.find({ status: 'ASSIGNED' }).select('project').lean();
+  const plans = await CostPlan.find({ $or: [{ status: 'ASSIGNED' }, { approvalFlow: 'HEAD', assignedAt: { $ne: null } }] }).select('project').lean();
   for (const p of plans) await syncInhouseSuspense(String(p.project), actor);
   return { projects: plans.length };
 }
@@ -482,14 +523,25 @@ export async function assignLogins(projectId: string, body: z.infer<typeof login
     suspenseIsNew = !check.existing;
     suspense = await createAllocation({ projectId, userId: pick.userId, legKey: s.legKey, legName: view.name, shops: view.shops, estimatedRupees: estimated, input: s, key: body.idempotencyKey, check, actor });
   }
+  const lines = plan ? await headLines(plan) : null;
   try {
   for (const pick of body.legs) {
     const view = legs.find((l) => l.key === pick.key);
     const leg = plan?.legs.find((l) => l.key === pick.key);
-    if (!view || !leg) throw AppError.conflict('That area is not part of the plan');
+    if (!view || !leg) throw AppError.conflict('That area is not part of the plan or is not approved yet');
+    // Head flow (checked here, not only in the screen): an in-house login takes only the shops approved for that person.
+    let only: Types.ObjectId[] | null = null;
+    if (lines) {
+      const mine = lines.filter((i) => i.legKey === leg.key && lineMatchesLeg(i, leg));
+      if (leg.channel === 'IN_HOUSE') {
+        const line = mine.find((i) => String(i.employee) === pick.userId);
+        if (!line) throw AppError.conflict(`That person is not approved for ${view.name}. Only the person the Operation Head approved can take these shops.`);
+        only = line.siteIds as Types.ObjectId[];
+      } else if (!mine.length) throw AppError.conflict(`${view.name} is not approved yet`);
+    }
     if (!view.logins.some((u) => u.id === pick.userId)) throw AppError.conflict(`That login cannot take ${view.name}. Pick one of the ${view.channel === 'VENDOR' ? 'vendor' : 'in-house'} logins.`);
     const now = new Date();
-    const r = await Site.updateMany({ ...legShopFilter(projectId, leg), channel: leg.channel }, { $set: { assignedTo: pick.userId, assignedToAt: now, assignedToBy: actor.id, status: 'IN_PROGRESS' } });
+    const r = await Site.updateMany({ ...legShopFilter(projectId, leg), channel: leg.channel, ...(only ? { _id: { $in: only } } : {}) }, { $set: { assignedTo: pick.userId, assignedToAt: now, assignedToBy: actor.id, status: 'IN_PROGRESS' } });
     given += r.modifiedCount;
     if (r.modifiedCount > 0) {
       await notify({
