@@ -44,6 +44,17 @@ const legSchema = new Schema(
     autoSelected: { type: Boolean, default: false },
     clientsShared: { type: Number, default: 1 },
     otherAmount: { type: Number, default: 0 },
+    /** Blank = the suggestion (bike up to the bike limit, bus beyond it). A different choice carries its reason. */
+    transport: { type: String, enum: ['BIKE', 'BUS'] },
+    busClass: { type: String, enum: ['NORMAL', 'DELUXE', 'SUPERFAST'] },
+    transportReason: String,
+    /** true = stay allowed although the shop count is below the rule, false = stay refused although allowed; blank = follow the rule. */
+    stayOverride: Boolean,
+    stayReason: String,
+    /** Stay amount fixed by a person for the whole trip (with stayReason). */
+    stayAmountOverride: Number,
+    /** The trip dates were given by Operations (the recce schedule or an edit): food and stay follow the Recce cost rate settings. */
+    scheduled: { type: Boolean, default: false },
   },
   { _id: false },
 );
@@ -54,6 +65,8 @@ const planSchema = new Schema(
     project: { type: Schema.Types.ObjectId, ref: 'Project', required: true, unique: true },
     rates: ratesShape,
     legs: { type: [legSchema], default: [] },
+    /** The recce window Operations entered (wall-clock yyyy-mm-ddThh:mm, India time). */
+    schedule: { start: String, end: String },
     status: { type: String, enum: PLAN_STATUSES, default: 'DRAFT' },
     justification: String,
     requestedBy: { type: Schema.Types.ObjectId, ref: 'User' },

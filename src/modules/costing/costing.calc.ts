@@ -21,6 +21,23 @@ export interface CostRates {
   worstCasePerShop: number;
   /** In-house costing more than this % above the vendor cost needs special approval. */
   overVendorPercent: number;
+  /** Bike is allowed up to this ONE-WAY distance (km); beyond it the bus is suggested (a person may override, with a reason). */
+  bikeMaxKm: number;
+  /** Stay is allowed only for an area with at least this many shops; fewer shops: no stay (compare with a vendor, or override with a reason). */
+  stayMinShops: number;
+  /** Lunch counts only when the trip is still running this many minutes after 13:00 (back by 13:00 = no lunch). */
+  lunchGraceMinutes: number;
+  /** By bus: local expenses at the shop area per field day (auto / Rapido / bike taxi), and once per trip at the home end (bike parking, local bus to the bus stand). */
+  localBusPerDay: number;
+  busHomeLocalPerTrip: number;
+  /**
+   * Bus fare table by ONE-WAY distance, per seat: a tier covers up to its km; the last tier covers everything above.
+   * Normal / Deluxe / Superfast fares differ, e.g. Madurai to Coimbatore ₹150 to ₹160+.
+   */
+  busTier1Km: number; busTier1Normal: number; busTier1Deluxe: number; busTier1Super: number;
+  busTier2Km: number; busTier2Normal: number; busTier2Deluxe: number; busTier2Super: number;
+  busTier3Km: number; busTier3Normal: number; busTier3Deluxe: number; busTier3Super: number;
+  busTier4Normal: number; busTier4Deluxe: number; busTier4Super: number;
 }
 
 export const DEFAULT_RATES: CostRates = {
@@ -34,7 +51,29 @@ export const DEFAULT_RATES: CostRates = {
   thresholdPerShop: 400,
   worstCasePerShop: 450,
   overVendorPercent: 25,
+  bikeMaxKm: 150,
+  stayMinShops: 3,
+  lunchGraceMinutes: 60,
+  localBusPerDay: 250,
+  busHomeLocalPerTrip: 150,
+  // Sample fares: Admin edits them in Cost rates.
+  busTier1Km: 200, busTier1Normal: 150, busTier1Deluxe: 160, busTier1Super: 180,
+  busTier2Km: 300, busTier2Normal: 220, busTier2Deluxe: 240, busTier2Super: 270,
+  busTier3Km: 400, busTier3Normal: 300, busTier3Deluxe: 330, busTier3Super: 370,
+  busTier4Normal: 400, busTier4Deluxe: 440, busTier4Super: 500,
 };
+
+export type Transport = 'BIKE' | 'BUS';
+export type BusClass = 'NORMAL' | 'DELUXE' | 'SUPERFAST';
+export const BUS_CLASSES: readonly BusClass[] = ['NORMAL', 'DELUXE', 'SUPERFAST'];
+
+/** One-way bus fare per seat for the distance and class, from the tier table. */
+export function busFare(oneWayKm: number, cls: BusClass, r: CostRates): number {
+  const col = cls === 'DELUXE' ? 'Deluxe' : cls === 'SUPERFAST' ? 'Super' : 'Normal';
+  const km = Math.max(0, oneWayKm);
+  const tier = km <= r.busTier1Km ? 1 : km <= r.busTier2Km ? 2 : km <= r.busTier3Km ? 3 : 4;
+  return (r as unknown as Record<string, number>)[`busTier${tier}${col}`] ?? 0;
+}
 
 export type Channel = 'VENDOR' | 'IN_HOUSE';
 
@@ -56,14 +95,21 @@ export interface TripSpan { valid: boolean; meals: number; days: number; nights:
  * What a trip needs: meals eaten between start and end (breakfast 8:00, lunch 13:00, dinner 20:00), calendar days touched,
  * and nights away (midnights crossed). A missing or reversed time counts as one ordinary day (3 meals, no stay).
  */
-export function tripSpan(start?: string | null, end?: string | null): TripSpan {
+export function tripSpan(start?: string | null, end?: string | null, lunchGraceMinutes = 0): TripSpan {
   const a = wall(start);
   const b = wall(end);
   if (a === null || b === null || b < a) return { valid: false, meals: 3, days: 1, nights: 0 };
   const firstDay = Math.floor(a / DAY);
   const lastDay = Math.floor(b / DAY);
   let meals = 0;
-  for (let d = firstDay; d <= lastDay; d++) for (const h of MEAL_HOURS) { const t = d * DAY + h * 3_600_000; if (t >= a && t <= b) meals++; }
+  for (const [i, h] of MEAL_HOURS.entries()) {
+    for (let d = firstDay; d <= lastDay; d++) {
+      const t = d * DAY + h * 3_600_000;
+      // Leaving after the meal time loses that meal; lunch also needs the trip to run a little past 13:00 (back early = no lunch).
+      const grace = i === 1 ? Math.max(0, lunchGraceMinutes) * 60_000 : 0;
+      if (t >= a && t + grace <= b) meals++;
+    }
+  }
   return { valid: true, meals, days: lastDay - firstDay + 1, nights: lastDay - firstDay };
 }
 
@@ -84,11 +130,34 @@ export interface LegInput {
   /** The chosen vendor's own rate card, when they have one. */
   cardRate?: number | null | undefined;
   cardFarRate?: number | null | undefined;
+  /** How the team travels. Blank = the suggestion (bike up to the bike limit, bus beyond it). Choosing the other one needs a reason. */
+  transport?: Transport | null | undefined;
+  busClass?: BusClass | null | undefined;
+  transportReason?: string | null | undefined;
+  /** Stay was allowed (or refused) by a person against the shop-count rule; needs a reason. */
+  stayOverride?: boolean | null | undefined;
+  stayReason?: string | null | undefined;
+  /** A person fixed the stay amount for the whole trip (needs a reason). Wins over nights x rate. */
+  stayAmountOverride?: number | null | undefined;
+  /** Set when Operations gave the trip dates: food and stay then follow the Recce cost rate settings (meal windows, night rate and cap). */
+  foodAmount?: number | undefined;
+  foodMeals?: number | undefined;
+  stayRate?: number | undefined;
+  stayCap?: number | undefined;
 }
 
 export interface LegResult {
   vendor: { perShopRate: number; far: boolean; negotiated: boolean; shopCost: number; other: number; total: number; perShop: number };
-  inHouse: { meals: number; days: number; nights: number; datesAssumed: boolean; routeKm: number; food: number; stay: number; fuel: number; local: number; other: number; subtotal: number; total: number; perShop: number };
+  inHouse: {
+    meals: number; days: number; nights: number; datesAssumed: boolean; routeKm: number; food: number; stay: number; fuel: number; local: number; other: number; subtotal: number; total: number; perShop: number;
+    /** Bus fare for the whole team trip (there and back), 0 when going by bike. */
+    bus: number;
+    transport: Transport; suggestedTransport: Transport; busClass: BusClass; busFarePerSeat: number;
+    /** Nights away that the shop-count rule did not allow (stay counted 0 unless overridden). */
+    stayBlockedNights: number;
+  };
+  /** Things a person must fix before saving: an override with no reason. */
+  missing: string[];
   comparison: { difference: number; inHouseSavingPercent: number; inHouseOverVendorPercent: number; cheaper: Channel };
   flags: { inHouseOverThreshold: boolean; inHouseWorstCase: boolean; inHouseOverVendor: boolean; vendorOverThreshold: boolean };
   /** Whether choosing this channel for this area needs a special approval from admin. */
@@ -112,14 +181,36 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   const vOther = r2(nn(input.vendorOther));
   const vTotal = r2(vShop + vOther);
 
-  const trip = tripSpan(input.tripStart, input.tripEnd);
+  const trip = tripSpan(input.tripStart, input.tripEnd, rates.lunchGraceMinutes);
   const routeKm = nn(input.routeKm) || 2 * nn(input.distanceKm);
-  const food = r2(trip.meals * (rates.foodPerDay / 3));
-  const stay = r2(trip.nights * rates.stayPerNight);
-  const fuel = r2(routeKm * rates.fuelRatePerKm);
-  const local = r2(trip.days * nn(rates.localPerDay));
+  const missing: string[] = [];
+  const reasons: string[] = [];
+
+  // Transport: judged on the ONE-WAY distance. Suggested by the bike limit; a person may choose the other, with a reason.
+  const suggestedTransport: Transport = nn(input.distanceKm) > rates.bikeMaxKm ? 'BUS' : 'BIKE';
+  const transport: Transport = input.transport ?? suggestedTransport;
+  if (transport !== suggestedTransport && !input.transportReason?.trim()) missing.push(`Give the reason for going by ${transport === 'BUS' ? 'bus' : 'bike'} (the suggestion is ${suggestedTransport === 'BUS' ? 'bus' : 'bike'})`);
+  const busClass: BusClass = input.busClass ?? 'NORMAL';
+  const busFarePerSeat = busFare(nn(input.distanceKm), busClass, rates);
+
+  // Stay: only for an area with enough shops. Below that the nights are not paid (compare with a vendor) unless overridden.
+  const stayAllowed = shops >= rates.stayMinShops;
+  const stayOn = input.stayOverride === true || (input.stayOverride !== false && stayAllowed);
+  if (input.stayOverride === true && !stayAllowed && !input.stayReason?.trim()) missing.push(`Give the reason for allowing stay with only ${shops} shop(s) (rule: ${rates.stayMinShops}+ shops)`);
+  if (input.stayOverride === false && stayAllowed && trip.nights > 0 && !input.stayReason?.trim()) missing.push('Give the reason for not allowing stay');
+  const stayBlockedNights = !stayOn ? trip.nights : 0;
+  if (stayBlockedNights > 0) reasons.push(`In-house: stay is not allowed for ${shops} shop(s) (needs ${rates.stayMinShops}+). Compare with a vendor, or allow stay with a reason.`);
+
+  if (input.stayAmountOverride != null && stayOn && !input.stayReason?.trim()) missing.push('Give the reason for changing the stay amount');
+  const meals = input.foodMeals ?? trip.meals;
+  const food = input.foodAmount != null ? r2(input.foodAmount) : r2(trip.meals * (rates.foodPerDay / 3));
+  const byNights = (stayOn ? trip.nights : 0) * (input.stayRate ?? rates.stayPerNight);
+  const stay = r2(!stayOn ? 0 : input.stayAmountOverride != null ? nn(input.stayAmountOverride) : input.stayCap != null ? Math.min(byNights, input.stayCap) : byNights);
+  const bus = transport === 'BUS' ? r2(2 * busFarePerSeat) : 0;
+  const fuel = transport === 'BIKE' ? r2(routeKm * rates.fuelRatePerKm) : 0;
+  const local = r2(transport === 'BUS' ? trip.days * nn(rates.localBusPerDay) + nn(rates.busHomeLocalPerTrip) : trip.days * nn(rates.localPerDay));
   const other = r2(nn(input.otherAmount));
-  const subtotal = r2(food + stay + fuel + local + other);
+  const subtotal = r2(food + stay + fuel + bus + local + other);
   const hTotal = r2(subtotal / shared);
 
   const vendorPerShop = r2(vTotal / shops);
@@ -141,7 +232,6 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   // A channel that needs special approval is only recommended when the other one needs it too.
   const recommended: Channel = needsApproval[cheaper] && !needsApproval[other_] ? other_ : cheaper;
 
-  const reasons: string[] = [];
   if (flags.inHouseWorstCase) reasons.push(`In-house cost per shop (₹${hPerShop}) is at or above the worst-case limit of ₹${rates.worstCasePerShop}.`);
   else if (flags.inHouseOverThreshold) reasons.push(`In-house cost per shop (₹${hPerShop}) is above the ₹${rates.thresholdPerShop} limit.`);
   if (flags.inHouseOverVendor) reasons.push(`In-house costs ${overVendorPct}% more than the vendor (limit ${rates.overVendorPercent}%).`);
@@ -149,7 +239,8 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
 
   return {
     vendor: { perShopRate, far, negotiated, shopCost: vShop, other: vOther, total: vTotal, perShop: vendorPerShop },
-    inHouse: { meals: trip.meals, days: trip.days, nights: trip.nights, datesAssumed: !trip.valid, routeKm: r2(routeKm), food, stay, fuel, local, other, subtotal, total: hTotal, perShop: hPerShop },
+    inHouse: { meals, days: trip.days, nights: trip.nights, datesAssumed: !trip.valid, routeKm: r2(routeKm), food, stay, fuel, local, other, subtotal, total: hTotal, perShop: hPerShop, bus, transport, suggestedTransport, busClass, busFarePerSeat, stayBlockedNights },
+    missing,
     comparison: { difference, inHouseSavingPercent: vTotal > 0 ? r2((difference / vTotal) * 100) : 0, inHouseOverVendorPercent: overVendorPct, cheaper },
     flags,
     needsApproval,
