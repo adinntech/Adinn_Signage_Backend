@@ -16,7 +16,7 @@ import { assertCanSeeProject, assertProjectOpen, nameMap, oid, shopDisplayName, 
 import { mySite } from '../recce-review/recceReview.field';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
-import { HOLD_REASON_CODES, HOLD_REASONS, ShopContact, ShopContactAttempt, type ContactStatus } from './shopContact.model';
+import { ACTIVE_HOLD_REASONS, HOLD_REASON_CODES, ShopContact, ShopContactAttempt, type ContactStatus } from './shopContact.model';
 
 /* ------------------------------------------------------------------ input rules */
 
@@ -125,7 +125,7 @@ const historyOf = (siteId: Types.ObjectId) => ShopContactAttempt.find({ site: si
 
 async function view(site: SiteLike) {
   const [state, started, attempts] = await Promise.all([ShopContact.findOne({ site: site._id }).lean<StateLean>(), RecceSubmission.exists({ site: site._id }), historyOf(site._id)]);
-  return { contact: contactBlock(site, state, !!started), reasons: HOLD_REASONS, history: await presentHistory(attempts) };
+  return { contact: contactBlock(site, state, !!started), reasons: ACTIVE_HOLD_REASONS, history: await presentHistory(attempts) };
 }
 
 /* ------------------------------------------------------------------ field (vendor / in-house) */
@@ -169,7 +169,7 @@ export async function submitAttempt(actor: Actor, siteId: string, meta: AttemptM
   // A confirmed shop never goes back on hold (an old "No" screen must not overwrite a newer confirmation).
   if (previous === 'CONTACT_CONFIRMED') throw new AppError(409, 'CONTACT_ALREADY_CONFIRMED', 'The contact of this shop is already confirmed.');
   const next: ContactStatus = meta.attended ? 'CONTACT_CONFIRMED' : 'ON_HOLD';
-  const reason = meta.attended ? null : HOLD_REASONS.find((r) => r.code === meta.reasonCode)!;
+  const reason = meta.attended ? null : ACTIVE_HOLD_REASONS.find((r) => r.code === meta.reasonCode)!;
 
   const project = await Project.findById(site.project).select('code name client clientDetails').lean();
   if (!project) throw AppError.notFound('Project not found');

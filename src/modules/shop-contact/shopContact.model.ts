@@ -19,7 +19,11 @@ export const HOLD_REASONS = [
   { code: 'LATER_VISIT', label: 'Shop owner requested a later visit' },
   { code: 'OTHER', label: 'Other' },
 ] as const;
-export const HOLD_REASON_CODES = HOLD_REASONS.map((r) => r.code) as [string, ...string[]];
+/** Reasons no longer offered for NEW attempts; stored attempts / latestHoldReason keep them (history stays readable, nothing is migrated). */
+export const RETIRED_HOLD_REASON_CODES: readonly string[] = ['BOARD_NOT_NEEDED', 'LATER_VISIT'];
+/** Active reasons: what the phone shows and what new attempts are validated against (same order as HOLD_REASONS). */
+export const ACTIVE_HOLD_REASONS = HOLD_REASONS.filter((r) => !RETIRED_HOLD_REASON_CODES.includes(r.code));
+export const HOLD_REASON_CODES = ACTIVE_HOLD_REASONS.map((r) => r.code) as [string, ...string[]];
 
 /** Current contact state of one shop (one document per shop). `attemptCount` is the compare-and-set counter for new attempts. */
 const shopContactSchema = new Schema(

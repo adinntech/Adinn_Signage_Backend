@@ -1,3 +1,4 @@
+import { Types } from 'mongoose';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -87,6 +88,36 @@ const notes = async (user: string, title: string) => {
   const { Notification } = await import('../src/modules/notifications/notification.model');
   return Notification.countDocuments({ recipient: uid[user], title });
 };
+
+describe('shop contact verification: retired hold reasons', () => {
+  it('offers six reasons; the two retired codes are refused for new attempts (direct API too) and nothing is written', async () => {
+    const { ids } = await makeShops(1, 'IN_HOUSE');
+    const view = await contactOf('EXEC', ids[0]!);
+    expect(view.reasons.map((r: { code: string }) => r.code)).toEqual(['NO_ANSWER', 'OWNER_NOT_AVAILABLE', 'SHOP_CLOSED', 'UNREACHABLE', 'WRONG_NUMBER', 'OTHER']);
+    for (const code of ['BOARD_NOT_NEEDED', 'LATER_VISIT']) {
+      const r = await attempt('EXEC', ids[0]!, { attended: false, reasonCode: code, expectedAttemptCount: 0 });
+      expect(r.status).toBe(422);
+    }
+    expect((await contactOf('EXEC', ids[0]!)).contact).toMatchObject({ status: 'CONTACT_PENDING', attemptCount: 0 });
+    for (const code of ['NO_ANSWER', 'OWNER_NOT_AVAILABLE', 'SHOP_CLOSED', 'UNREACHABLE', 'WRONG_NUMBER']) {
+      const s = await makeShops(1, 'IN_HOUSE');
+      expect((await attempt('EXEC', s.ids[0]!, { attended: false, reasonCode: code, expectedAttemptCount: 0 })).status).toBe(201);
+    }
+  });
+
+  it('an older attempt saved with a retired reason stays readable and on hold', async () => {
+    const { ids } = await makeShops(1, 'IN_HOUSE');
+    const { ShopContactAttempt, ShopContact } = await import('../src/modules/shop-contact/shopContact.model');
+    const site = (await import('../src/modules/sites/site.model')).Site;
+    const s = await site.findById(ids[0]!).lean();
+    await ShopContactAttempt.collection.insertOne({ project: s!.project, site: s!._id, attemptNo: 1, attended: false, reasonCode: 'LATER_VISIT', reasonLabel: 'Shop owner requested a later visit', remarks: 'old', voice: [], userType: 'IN_HOUSE', assignmentKey: `IN_HOUSE:${uid.EXEC}`, assignment: new Types.ObjectId(uid.EXEC), createdBy: new Types.ObjectId(uid.EXEC), idempotencyKey: 'legacy-key-1', previousStatus: 'CONTACT_PENDING', newStatus: 'ON_HOLD', createdAt: new Date() });
+    await ShopContact.collection.insertOne({ project: s!.project, site: s!._id, status: 'ON_HOLD', assignmentKey: `IN_HOUSE:${uid.EXEC}`, attemptCount: 1, heldAt: new Date(), latestHoldReason: { code: 'LATER_VISIT', label: 'Shop owner requested a later visit' } });
+    const v = await contactOf('EXEC', ids[0]!);
+    expect(v.contact).toMatchObject({ status: 'ON_HOLD', latestHoldReason: { code: 'LATER_VISIT' } });
+    expect(v.history[0]).toMatchObject({ reasonCode: 'LATER_VISIT', reasonLabel: 'Shop owner requested a later visit' });
+    expect(v.reasons.some((r: { code: string }) => r.code === 'LATER_VISIT')).toBe(false);
+  });
+});
 
 describe('shop contact verification: gate', () => {
   it('a new shop is locked until the contact is confirmed; every shop-level write is refused by the server', async () => {
@@ -274,8 +305,8 @@ describe('shop contact verification: vendors, reassignment, security', () => {
     const other = await makeShops(1, 'IN_HOUSE');
     const holdBefore = await notes('OPS', 'Shop placed on hold');
     const k = key();
-    await attempt('EXEC', ids[0]!, { attended: false, reasonCode: 'LATER_VISIT', remarks: 'Come on Monday', expectedAttemptCount: 0, idempotencyKey: k }, [[M4A, 'n.m4a']]);
-    await attempt('EXEC', ids[0]!, { attended: false, reasonCode: 'LATER_VISIT', remarks: 'Come on Monday', expectedAttemptCount: 0, idempotencyKey: k }, [[M4A, 'n.m4a']]); // retry
+    await attempt('EXEC', ids[0]!, { attended: false, reasonCode: 'OWNER_NOT_AVAILABLE', remarks: 'Come on Monday', expectedAttemptCount: 0, idempotencyKey: k }, [[M4A, 'n.m4a']]);
+    await attempt('EXEC', ids[0]!, { attended: false, reasonCode: 'OWNER_NOT_AVAILABLE', remarks: 'Come on Monday', expectedAttemptCount: 0, idempotencyKey: k }, [[M4A, 'n.m4a']]); // retry
     expect(await notes('OPS', 'Shop placed on hold')).toBe(holdBefore + 1);
     expect(await notes('CS', 'Shop placed on hold')).toBeGreaterThanOrEqual(1);
     expect(await notes('EXEC', 'Shop placed on hold')).toBe(0); // never the person who did it
@@ -291,7 +322,7 @@ describe('shop contact verification: vendors, reassignment, security', () => {
       const r = await api().get(`/api/v1/recce-review/shops/${ids[0]!}/contact`).set(as(u));
       expect(r.status).toBe(200);
       expect(r.body.data).toMatchObject({ project: { id: projectId }, shop: { id: ids[0]! }, assigned: { name: 'EXEC', userType: 'IN_HOUSE' }, contact: { status: 'CONTACT_CONFIRMED', attemptCount: 3 } });
-      expect(r.body.data.history[0]).toMatchObject({ reasonCode: 'LATER_VISIT', remarks: 'Come on Monday', by: 'EXEC' });
+      expect(r.body.data.history[0]).toMatchObject({ reasonCode: 'OWNER_NOT_AVAILABLE', remarks: 'Come on Monday', by: 'EXEC' });
     }
     const h0 = (await api().get(`/api/v1/recce-review/shops/${ids[0]!}/contact`).set(as('OPS'))).body.data.history[0];
     const voiceUrl = `/api/v1/recce-review/shops/${ids[0]!}/contact-attempts/${h0.id}/voice/${h0.voice[0].id}`;
