@@ -28,6 +28,8 @@ import { afterDecision, notifyFinalApproval, workspace } from './recceReview.rev
 type Row = any;
 
 const OPEN = ['SUBMITTED', 'UNDER_REVIEW'];
+/** Statuses in which the derived correction scope applies: the open review round, and the round that ended with boards sent back. */
+const SCOPE_STATUSES = [...OPEN, 'REWORK_REQUIRED'];
 const unitLabel = (m: Row, u: Row) => `${m.name ?? m.mediaType ?? m.mediaKey} · ${u.unitId}`;
 const clone = <T>(x: T): T => JSON.parse(JSON.stringify(x ?? null));
 const unitsOf = (items: Row[]) => (items ?? []).flatMap((m: Row) => (m.units ?? []).map((u: Row) => ({ m, u })));
@@ -228,7 +230,7 @@ export type CorrectionTarget = { mediaKey: string; unitId: string; unitKey: stri
  */
 export function correctionScope(sub0: Row): { targets: CorrectionTarget[]; photoIds: Set<string> } | null {
   const sub = typeof sub0?.toObject === 'function' ? sub0.toObject() : sub0;
-  if (!sub || !OPEN.includes(sub.status) || !hasUnits(sub)) return null;
+  if (!sub || !SCOPE_STATUSES.includes(sub.status) || !hasUnits(sub)) return null;
   const targets: CorrectionTarget[] = [];
   const photoIds = new Set<string>();
   for (const { m, u } of unitsOf(itemsOf(sub))) {
@@ -244,6 +246,13 @@ export function correctionScope(sub0: Row): { targets: CorrectionTarget[]; photo
   }
   return targets.length ? { targets, photoIds } : null;
 }
+
+/**
+ * True when the shop is in REWORK_REQUIRED and the reviewers named exactly what to fix (photos / measurements of boards in REWORK).
+ * Such a shop is NOT freely editable: only the named items may be corrected (field app + every write endpoint). A rework given without
+ * any named item (comment only) has no scope and keeps the older, fully editable behaviour so nobody gets stuck.
+ */
+export const scopeLocksShop = (sub: Row): boolean => sub?.status === 'REWORK_REQUIRED' && !!correctionScope(sub);
 
 /** Counts kept apart: affected boards (units), correction items (rejected photos). One shop is one shop however many boards it has. */
 export function correctionCounts(sub: Row): { boards: number; items: number } {
@@ -322,7 +331,15 @@ export async function resubmitCorrection(actor: Actor, submissionId: Types.Objec
       set[`photos.$[o${k}].supersededBy`] = s.newId;
       set[`photos.$[n${k}].state`] = 'SUBMITTED';
     });
-    const r = await RecceSubmission.updateOne({ _id: sub._id, rev: sub.rev, status: { $in: OPEN as never } }, { $set: set, $unset: { boards: 1 }, $inc: { rev: 1 } }, { runValidators: false, strict: false, arrayFilters });
+    // A round that ended in REWORK_REQUIRED and goes back to review: the shop-level rework entry is answered now (history is kept).
+    if (sub.status === 'REWORK_REQUIRED' && roll.status !== 'REWORK_REQUIRED' && (sub.reworks ?? []).some((w: Row) => w.status === 'OPEN')) {
+      arrayFilters.push({ 'w.status': 'OPEN' });
+      set['reworks.$[w].status'] = 'RESOLVED';
+      set['reworks.$[w].resolvedAt'] = now;
+      set['reworks.$[w].items.$[].resolved'] = true;
+      set['reworks.$[w].items.$[].resolvedInVersion'] = sub.currentVersion;
+    }
+    const r = await RecceSubmission.updateOne({ _id: sub._id, rev: sub.rev, status: { $in: SCOPE_STATUSES as never } }, { $set: set, $unset: { boards: 1 }, $inc: { rev: 1 } }, { runValidators: false, strict: false, arrayFilters });
     if (!r.modifiedCount) continue; // another write landed first: read again
     return { sub, sentBack, version: sentBack.map(({ u }) => u.currentVersion) };
   }
@@ -862,7 +879,7 @@ export async function saveCorrectionMeasurement(actor: Actor, submissionId: Type
     if (!found) throw AppError.conflict('Board not found. Reload the shop.');
     const base = found.u.correctionDraft?.measurement ?? found.u.measurement ?? {};
     found.u.correctionDraft = { measurement: { width: base.width, height: base.height, unit: base.unit ?? 'FT', ...Object.fromEntries(asked.map((k) => [k, body[k]])) }, savedAt: new Date(), savedBy: new Types.ObjectId(actor.id) };
-    const r = await RecceSubmission.updateOne({ _id: sub._id, rev: sub.rev, status: { $in: OPEN as never } }, { $set: { mediaItems: items }, $inc: { rev: 1 } }, { runValidators: false, strict: false });
+    const r = await RecceSubmission.updateOne({ _id: sub._id, rev: sub.rev, status: { $in: SCOPE_STATUSES as never } }, { $set: { mediaItems: items }, $inc: { rev: 1 } }, { runValidators: false, strict: false });
     if (r.modifiedCount) return found.u.correctionDraft;
   }
   throw AppError.conflict('The shop was changed at the same time. Reload and try again.');

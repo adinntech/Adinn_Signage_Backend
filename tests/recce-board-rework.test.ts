@@ -176,3 +176,50 @@ describe('board-wise rework: photo-only and measurement-only corrections', () =>
     expect((await RecceSubmission.findById(subId).lean())!.currentVersion).toBe(1);
   });
 });
+
+describe('combined photo + measurement rework on ONE board (2026-12-08, Case B)', () => {
+  let RecceSubmission: typeof import('../src/modules/recce-review/recceReview.model').RecceSubmission;
+  type Unit = U & { fieldKey?: string; reworks?: { status: string }[] };
+  const b2u1 = async () => ((await RecceSubmission.findById(subId).lean())!.mediaItems as never as { mediaKey: string; units: Unit[] }[]).find((m) => m.mediaKey === 'b2')!.units[0]!;
+  beforeAll(async () => { ({ RecceSubmission } = await import('../src/modules/recce-review/recceReview.model')); });
+
+  it('one target carries both kinds; nothing is sent until the photo is replaced AND the measurement saved; drafts make no version', async () => {
+    const u = await b2u1();
+    const r = await api().post(`/api/v1/recce-review/submissions/${subId}/units/decision`).set(auth(tokens.ops)).send({
+      decision: 'REJECT', units: [{ boardKey: 'b2', unitKey: u.unitId, versionNo: 1 }],
+      items: [{ boardKey: 'b2', unitKey: u.unitId, kind: 'PHOTO', ref: photoOf['b2-u1'], reason: 'Blurred' }, { boardKey: 'b2', unitKey: u.unitId, kind: 'MEASUREMENT', field: 'height', reason: 'Height is wrong' }],
+      comment: 'Fix photo and height',
+    });
+    expect(r.status, JSON.stringify(r.body.error)).toBe(200);
+    const t = (await detail()).correction.targets.filter((x: { unitKey: string }) => x.unitKey === 'b2-u1');
+    expect(t).toHaveLength(1);
+    expect(t[0].photos).toHaveLength(1);
+    expect(t[0].fields).toEqual([{ field: 'height', reason: 'Height is wrong' }]);
+    expect((await send(tokens.va, 'b2-u1')).status).toBe(400); // nothing answered yet
+    expect((await measure(tokens.va, { unitKey: 'b2-u1', width: 5 })).status).toBe(403); // only the named field
+    expect((await measure(tokens.va, { unitKey: 'b2-u1', height: 3.5 })).status).toBe(200);
+    expect((await measure(tokens.va, { unitKey: 'b2-u1', height: 3.5 })).status).toBe(200); // a repeated save is harmless
+    expect((await b2u1()).currentVersion).toBe(1); // a draft is never a version
+    const s1 = await send(tokens.va, 'b2-u1');
+    expect(s1.status).toBe(400);
+    expect(s1.body.error.message).toContain('Replace every rejected photo');
+    expect((await detail()).correction.targets.some((x: { unitKey: string }) => x.unitKey === 'b2-u1')).toBe(true); // still in rework
+  });
+
+  it('after the marked replacement the board is sent alone (V2, new height); a repeat and a late save are refused', async () => {
+    const up = await upRep(tokens.va, photoOf['b2-u1']!, 'b2', 'b2-u1');
+    expect(up.status).toBe(201);
+    const id = (up.body.data.photos as { id: string; replaces?: string }[]).find((p) => p.replaces === photoOf['b2-u1'])!.id;
+    const rect = JSON.stringify([{ id: 'r1', type: 'rectangle', x: 1, y: 2, w: 50, h: 30, color: 4294901760, itemId: 'b2-u1' }]);
+    expect((await api().put(`/api/v1/recce/shops/${siteId}/photos/${id}/annotation`).set(auth(tokens.va)).attach('edited', png(), 'm.png').field('annotations', rect)).status).toBe(200);
+    const s = await send(tokens.va, 'b2-u1');
+    expect(s.status, JSON.stringify(s.body.error)).toBe(200);
+    const u = await b2u1();
+    expect(u.currentVersion).toBe(2);
+    expect(u.measurement?.height).toBe(3.5);
+    expect(u.correctionDraft).toBeUndefined();
+    expect((await send(tokens.va, 'b2-u1')).status).toBe(409);
+    expect((await measure(tokens.va, { unitKey: 'b2-u1', height: 4 })).status).toBe(409); // the scope closed with the send
+    expect((await b2u1()).measurement?.height).toBe(3.5);
+  });
+});

@@ -105,13 +105,13 @@ describe('optional by design', () => {
       const body: Record<string, string> = {};
       if (mask & 1) body.name = 'Arun K';
       if (mask & 2) body.email = 'Arun@Example.com';
-      if (mask & 4) body.phone = '+91 98765 43210';
+      if (mask & 4) body.phone = '0987654321';
       if (Object.keys(body).length) await putText(sites.a1, tokens.va, body).expect(200);
       if (mask & 8) await putCard(sites.a1, tokens.va, png()).expect(200);
       const got = (await api().get(base(sites.a1)).set(auth(tokens.va))).body.data;
       expect(got.name).toBe(mask & 1 ? 'Arun K' : '');
       expect(got.email).toBe(mask & 2 ? 'arun@example.com' : '');
-      expect(got.phone).toBe(mask & 4 ? '9876543210' : '');
+      expect(got.phone).toBe(mask & 4 ? '0987654321' : '');
       expect(got.card !== null).toBe(!!(mask & 8));
       const now = await detail(sites.a1);
       expect(now.progress).toEqual(before.progress);
@@ -156,6 +156,33 @@ describe('validation and mass assignment', () => {
     for (const b of bad) expect((await putText(sites.a1, tokens.va, b)).status, JSON.stringify(b)).toBe(422);
     expect((await putText(sites.a1, tokens.va, { name: '<script>alert(1)</script>' })).status).toBe(400);
     expect((await api().get(base(sites.a1)).set(auth(tokens.va))).body.data).toEqual(was);
+  });
+});
+
+describe('phone rule (2026-12-08): exactly ten ASCII digits, stored as typed', () => {
+  it('accepts ten digits with leading zeros and blank; rejects every other form with a field error; nothing is stored or cut', async () => {
+    await putText(sites.a1, tokens.va, { phone: '0012345678' }).expect(200);
+    expect((await api().get(base(sites.a1)).set(auth(tokens.va))).body.data.phone).toBe('0012345678');
+    const bad = ['+91 98765 43210', '+919876543210', '919876543210', '09876543210', '98765 43210', '98765-43210', '987654321', '98765432100', '98765abcde', ' 9876543210', '9876543210 ', '٩٨٧٦٥٤٣٢١٠', '９８７６５４３２１０', '(987)654321'];
+    for (const phone of bad) {
+      const r = await putText(sites.a1, tokens.va, { phone });
+      expect(r.status, phone).toBe(422);
+      expect(r.body.error.code).toBe('VALIDATION_ERROR');
+      expect(JSON.stringify(r.body.error.details), phone).toContain('phone');
+      expect(r.body.error.message + JSON.stringify(r.body.error.details)).toContain('Phone number must be exactly 10 digits (0-9)');
+    }
+    expect((await api().get(base(sites.a1)).set(auth(tokens.va))).body.data.phone).toBe('0012345678');
+    await putText(sites.a1, tokens.va, { phone: '' }).expect(200);
+    expect((await api().get(base(sites.a1)).set(auth(tokens.va))).body.data.phone).toBe('');
+  });
+
+  it('an older stored value is read unchanged and survives a save of another field', async () => {
+    const { RecceSubmission } = await import('../src/modules/recce-review/recceReview.model');
+    await RecceSubmission.updateOne({ site: sites.a1 }, { $set: { 'salesManager.phone': '+9198765' } });
+    expect((await api().get(base(sites.a1)).set(auth(tokens.va))).body.data.phone).toBe('+9198765');
+    await putText(sites.a1, tokens.va, { name: 'Arun' }).expect(200);
+    expect((await api().get(base(sites.a1)).set(auth(tokens.va))).body.data).toMatchObject({ name: 'Arun', phone: '+9198765' });
+    await putText(sites.a1, tokens.va, { phone: '' }).expect(200);
   });
 });
 
