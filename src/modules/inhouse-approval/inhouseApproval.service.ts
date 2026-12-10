@@ -5,16 +5,11 @@ import { APPROVAL_MODES, DEFAULT_LIMIT, InhouseApprovalPolicy, type ApprovalMode
 
 export interface ApprovalPolicy { limit: number; mode: ApprovalMode; updatedAt: Date | null; updatedBy: string | null }
 
-export const policyBody = z
-  .object({
-    limit: z.coerce.number().finite().min(0, 'The limit cannot be negative').max(10_000_000, 'The limit is too large'),
-    mode: z.enum(APPROVAL_MODES),
-  })
-  .partial()
-  .refine((v) => v.limit !== undefined || v.mode !== undefined, { message: 'Nothing to change' });
+// 2026-12-10: the limit is no longer used; only the mode decides. The stored limit stays for old versions and history.
+export const policyBody = z.object({ mode: z.enum(APPROVAL_MODES) });
 
-/** CMD is needed only for an in-house amount strictly above the limit, and only in HEAD_CMD mode. */
-export const needsCmd = (amount: number, p: Pick<ApprovalPolicy, 'limit' | 'mode'>) => p.mode === 'HEAD_CMD' && amount > p.limit;
+/** HEAD_CMD: every line (in-house and vendor) needs CMD after the Operation Head. HEAD_ONLY: the Head is final. */
+export const needsCmd = (p: Pick<ApprovalPolicy, 'mode'>) => p.mode === 'HEAD_CMD';
 
 const view = (d: { limit?: number | null; mode?: string | null; updatedAt?: Date | null; updatedBy?: unknown } | null): ApprovalPolicy => ({
   limit: Number(d?.limit ?? DEFAULT_LIMIT),
@@ -31,9 +26,7 @@ export async function getPolicy() {
 export async function updatePolicy(body: z.infer<typeof policyBody>, actor: Actor) {
   const before = await getPolicy();
   const d = await InhouseApprovalPolicy.findOneAndUpdate({ key: 'default' }, { $set: { ...body, updatedBy: actor.id } }, { returnDocument: 'after' }).lean();
-  const changes = (['limit', 'mode'] as const)
-    .filter((f) => body[f] !== undefined && body[f] !== before[f])
-    .map((f) => ({ field: f, oldValue: before[f], newValue: body[f] }));
+  const changes = body.mode !== before.mode ? [{ field: 'mode', oldValue: before.mode, newValue: body.mode }] : [];
   if (changes.length) await recordAudit({ actor, action: 'UPDATE', entity: 'InhouseApprovalPolicy', entityId: d!._id, changes, reason: 'In-house approval policy changed' });
   return view(d);
 }

@@ -72,6 +72,9 @@ async function makeProject(shops: number, channel: 'IN_HOUSE' | 'VENDOR') {
   // These checks are about the suspense, not the approval: treat the plan like one sent before the Head approval, so any in-house login may take it.
   const { CostPlan } = await import('../src/modules/costing/costing.model');
   await CostPlan.updateOne({ project: projectId }, { $unset: { approvalFlow: 1 } });
+  // 2026-12-10: the final approval now gives the shops to the phone by itself; undo it so the test gives them by hand.
+  await (await import('../src/modules/sites/site.model')).Site.updateMany({ project: projectId }, { $unset: { assignedTo: 1, assignedToAt: 1, assignedToBy: 1 }, $set: { status: 'PENDING' } });
+  await (await import('../src/modules/suspense/suspense.model')).Suspense.deleteMany({ project: projectId });
   return { projectId, cost };
 }
 

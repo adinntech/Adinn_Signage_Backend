@@ -473,6 +473,12 @@ export async function headLines(plan: { project: unknown; approvalFlow?: string 
 /** An approved line still describes the area as the plan has it now (same channel, same vendor). */
 const lineMatchesLeg = (i: PlanItem, leg: { channel?: string | null; vendor?: unknown }) =>
   i.status === 'APPROVED' && i.kind === leg.channel && (i.kind !== 'VENDOR' || String(i.vendor) === String(leg.vendor));
+/**
+ * Lines of an area that may go out now. A vendor area: only when its line is approved. An in-house area goes person by
+ * person (2026-12-10): each finally approved person takes their own shops, while a rejected or waiting person's shops wait.
+ */
+const goLines = (mine: PlanItem[], leg: { channel?: string | null; vendor?: unknown }) =>
+  leg.channel === 'IN_HOUSE' ? mine.filter((i) => lineMatchesLeg(i, leg)) : mine.length && mine.every((i) => lineMatchesLeg(i, leg)) ? mine : [];
 /** Plan is live for the logins / suspense: assigned (older plans), or Head flow with shops given out. */
 const isLive = (plan: { status?: string | null; approvalFlow?: string | null; assignedAt?: Date | null }) => plan.status === 'ASSIGNED' || (plan.approvalFlow === 'HEAD' && !!plan.assignedAt);
 
@@ -482,7 +488,7 @@ export async function assignPlan(projectId: string, actor: Actor) {
   await assertNotCancelled(projectId);
   const plan = await CostPlan.findOne({ project: projectId });
   if (!plan) throw AppError.conflict('There is no plan yet');
-  // Head approval flow: only areas whose every line is finally approved go out; the rest wait (or were rejected).
+  // Head approval flow: only finally approved lines go out (vendor: the whole area; in-house: each approved person's shops).
   const lines = await headLines(plan);
   if (lines) {
     if (plan.status === 'DRAFT') throw AppError.conflict('The plan was changed after it was sent. Send it for approval again');
@@ -492,8 +498,10 @@ export async function assignPlan(projectId: string, actor: Actor) {
   const skipped: string[] = [];
   for (const leg of plan.legs) {
     if (!leg.channel || !leg.district) { skipped.push(leg.name); continue; }
-    const mine = lines?.filter((i) => i.legKey === leg.key) ?? null;
-    if (mine && !(mine.length && mine.every((i) => lineMatchesLeg(i, leg)))) { skipped.push(`${leg.name} (not approved)`); continue; }
+    const all = lines?.filter((i) => i.legKey === leg.key) ?? null;
+    const mine = all ? goLines(all, leg) : null;
+    if (all && mine && !mine.length) { skipped.push(`${leg.name} (not approved)`); continue; }
+    if (all && mine && mine.length < all.length) skipped.push(`${leg.name}: ${all.length - mine.length} person(s) not approved yet`);
     if (leg.channel === 'VENDOR') {
       const v = leg.vendor ? await Vendor.findOne({ _id: leg.vendor, deletedAt: null }).select('name status').lean() : null;
       if (!v || v.status !== 'ACTIVE') throw AppError.conflict(`${leg.vendorName ?? 'The vendor'} for ${leg.name} is no longer active`);
@@ -572,11 +580,13 @@ export async function legLogins(projectId: string) {
   for (const leg of plan.legs) {
     if (!leg.channel || !leg.district) continue;
     // Head flow: an area shows only when it is approved; in-house areas offer only the approved people (with their shops).
-    // (the same rule as assignPlan: every line of the area approved)
-    const mine = lines?.filter((i) => i.legKey === leg.key) ?? null;
-    if (mine && !(mine.length && mine.every((i) => lineMatchesLeg(i, leg)))) continue;
+    // (the same rule as assignPlan: a vendor area when its line is approved; an in-house area person by person)
+    const all = lines?.filter((i) => i.legKey === leg.key) ?? null;
+    const mine = all ? goLines(all, leg) : null;
+    if (mine && !mine.length) continue;
     const approvedIds = mine && leg.channel === 'IN_HOUSE' ? new Set(mine.map((i) => String(i.employee))) : null;
-    const filter = legShopFilter(projectId, leg);
+    // In-house: only the approved people's shops count here; the others wait for their approval.
+    const filter = { ...legShopFilter(projectId, leg), ...(approvedIds && mine ? { _id: { $in: mine.flatMap((i) => i.siteIds) } } : {}) };
     const [logins, holders] = await Promise.all([
       loginsFor(leg).then((l) => (approvedIds ? l.filter((u) => approvedIds.has(u.id)) : l)),
       Site.aggregate<{ _id: Types.ObjectId | null; shops: number; at: Date | null; by: Types.ObjectId | null }>([
@@ -591,6 +601,8 @@ export async function legLogins(projectId: string) {
       holders: holders.filter((h) => h._id).map((h) => ({ userId: String(h._id), shops: h.shops, assignedAt: h.at, assignedBy: h.by ? (names.get(String(h.by)) ?? null) : null })),
       unassigned: holders.find((h) => !h._id)?.shops ?? 0,
       ...(mine ? { approved: mine.map((i) => ({ userId: i.employee ? String(i.employee) : null, name: i.employeeName ?? i.vendorName ?? null, shops: i.shops, amount: i.amount })) } : {}),
+      // People of the area not approved yet (waiting or rejected): shown so Operations knows why their shops are not out.
+      ...(all && mine ? { notReady: all.filter((i) => !mine.includes(i)).map((i) => ({ name: i.employeeName ?? i.vendorName ?? null, shops: i.shops, status: i.status })) } : {}),
     });
   }
   return out;
@@ -605,6 +617,9 @@ export async function syncInhouseSuspense(projectId: string, actor: Actor) {
     const plan = await CostPlan.findOne({ project: projectId });
     if (!plan || !isLive(plan)) return;
     const rates = plan.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
+    // Head flow: a person holding exactly the shops of their approved line gets that line's own amount (split areas are
+    // costed person by person); anyone else gets the area's estimate shared by shops, as before.
+    const lines = (await headLines(plan))?.filter((i) => i.status === 'APPROVED' && i.kind === 'IN_HOUSE') ?? [];
     // Every area is checked, whatever the plan says for it: shops moved to an in-house login on the allocation screen
     // (e.g. out of a vendor's area) are costed at the area's in-house estimate, shared by the shops that moved.
     for (const leg of plan.legs) {
@@ -615,7 +630,10 @@ export async function syncInhouseSuspense(projectId: string, actor: Actor) {
       await syncLegSuspense({
         projectId, legKey: leg.key, legName: leg.name, legShops: leg.shops, actor,
         estimatedRupees: calculateLeg(await legCalcInput(leg as unknown as LegDoc), rates).inHouse.total,
-        holders: holders.map((h) => ({ userId: String(h._id), shops: h.n })),
+        holders: holders.map((h) => {
+          const line = lines.find((i) => i.legKey === leg.key && String(i.employee) === String(h._id) && i.shops === h.n);
+          return { userId: String(h._id), shops: h.n, ...(line ? { amount: line.amount } : {}) };
+        }),
       });
     }
   } catch (e) { console.error('suspense sync failed', e); }
@@ -689,6 +707,51 @@ export async function assignLogins(projectId: string, body: z.infer<typeof login
     given, legs: await legLogins(projectId),
     ...(suspense ? { suspense: { id: String(suspense._id), amount: suspense.amountPaise / 100, estimated: suspense.estimatedPaise / 100, status: suspense.status } } : {}),
   };
+}
+
+/**
+ * 2026-12-10: after the final approval (Head only mode: the Head; Head + CMD mode: CMD) the approved areas go to the phone
+ * by themselves: the shops go to the in-house team / vendor (assignPlan), then to each approved person's login (their own
+ * shops) or the vendor's login. Vendor areas when approved; in-house areas person by person (each approved person's own shops). Never fails the decision: a problem is told to
+ * Operations, who can still use the Assign buttons.
+ */
+export async function autoAssignApproved(projectId: string, actor: Actor) {
+  const project = await requireProject(projectId);
+  const plan = await CostPlan.findOne({ project: projectId }).select('project legs status approvalFlow requestedBy').lean();
+  if (!plan || plan.approvalFlow !== 'HEAD' || plan.status === 'DRAFT' || project.status === 'CANCELLED') return null;
+  const lines = (await headLines(plan)) ?? [];
+  const ready = plan.legs.filter((leg) => !!leg.channel && !!leg.district && goLines(lines.filter((i) => i.legKey === leg.key), leg).length > 0);
+  if (!ready.length) return null;
+  const tell = (title: string, body: string) => notify({
+    kind: 'COST_APPROVAL', recipients: [plan.requestedBy, project.assignedTo].filter(Boolean) as never[], actorId: actor.id,
+    title, body, project: { _id: project._id, code: project.code }, dedupe: (r) => `plan-auto:${projectId}:${Date.now()}:${r}`,
+  });
+  try {
+    await assignPlan(projectId, actor);
+    const picks: { key: string; userId: string }[] = [];
+    const noLogin: string[] = [];
+    for (const leg of ready) {
+      if (leg.channel === 'IN_HOUSE') {
+        for (const i of goLines(lines.filter((x) => x.legKey === leg.key), leg).filter((x) => x.employee)) {
+          const waiting = await Site.exists({ _id: { $in: i.siteIds }, project: projectId, deletedAt: null, channel: 'IN_HOUSE', assignedTo: { $ne: i.employee } });
+          if (waiting) picks.push({ key: leg.key, userId: String(i.employee) });
+        }
+      } else {
+        // A vendor has one mobile login.
+        const login = await User.findOne({ role: 'VENDOR', vendorId: leg.vendor, isActive: true, deletedAt: null }).sort({ createdAt: 1 }).select('_id').lean();
+        if (!login) { noLogin.push(leg.vendorName ?? leg.name); continue; }
+        if (await Site.exists({ ...legShopFilter(projectId, leg as unknown as LegDoc), channel: 'VENDOR', assignedTo: { $ne: login._id } })) picks.push({ key: leg.key, userId: String(login._id) });
+      }
+    }
+    const r = picks.length ? await assignLogins(projectId, { legs: picks }, actor) : { given: 0 };
+    if (r.given) await tell(`Approved shops sent to the mobile app: ${project.code}`, `${r.given} shop(s) of ${ready.map((l) => l.name).join(', ')} are now on the recce phones.`);
+    if (noLogin.length) await tell(`Vendor has no mobile login: ${project.code}`, `${noLogin.join(', ')} has no active mobile login, so the approved shops are not on a phone yet. Create the login, then use Give to recce login.`);
+    return { given: r.given, noLogin };
+  } catch (e) {
+    console.error('auto assign after approval failed', e instanceof Error ? e.message : e);
+    await tell(`Approved, but not sent to the mobile app: ${project.code}`, `${e instanceof Error ? e.message : 'Something went wrong'}. Use Confirm & assign shops on the recce plan.`);
+    return null;
+  }
 }
 
 /** The client's answer to the cost. A rejected cost closes the project as LOSS, with the reason. */
@@ -951,6 +1014,10 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
   const slim = proposals.map(({ tripStart: _a, tripEnd: _b, ...rest }) => rest);
   if (!body.apply) return { applied: false, schedule: body.schedule ?? null, groupBy: body.groupBy, proposals: slim, totals, verification: readiness, base, unlocated };
 
+  // Operation Head flow: a new engine plan would replace areas that are approved or waiting. Change only the rejected ones (step 4).
+  const locked = await lockedLines(projectId);
+  if (locked.size) throw AppError.conflict('This plan was already sent for approval and some areas are approved or waiting. Change only the rejected areas with "Reassign" in step 4.');
+
   const plan = await loadEditable(projectId, actor);
   if (!own) await Project.updateOne({ _id: projectId }, { originName: base.name, originLat: origin.lat, originLng: origin.lng });
   // One CRM record per Zoho vendor, even when several routes pick the same vendor (created once, one after the other).
@@ -1143,6 +1210,8 @@ export async function chooseArea(projectId: string, body: z.infer<typeof chooseB
   const plan = await loadEditable(projectId, actor, false);
   const leg = plan.legs.find((l) => l.key === body.areaKey);
   if (!leg) throw AppError.notFound('That area is not in the plan');
+  const locked = (await lockedLines(projectId)).get(leg.key);
+  if (locked) throw AppError.conflict(`${leg.name} is ${locked}. Only a rejected area can be given to someone else.`);
   const was = leg.channel === 'VENDOR' ? `Vendor: ${leg.vendorName ?? '-'}` : leg.channel === 'IN_HOUSE' ? 'In-house' : 'Not chosen';
   if (body.channel === 'VENDOR') {
     if (!body.vendorId) throw AppError.badRequest('Pick the vendor');
@@ -1162,6 +1231,111 @@ export async function chooseArea(projectId: string, body: z.infer<typeof chooseB
   await plan.save();
   await recordAudit({ actor, action: 'PLAN_CHOOSE', entity: 'CostPlan', entityId: plan._id, project: projectId, changes: [{ field: `${leg.name}: who does it`, oldValue: was, newValue: now }], reason: 'Chosen by Operations' });
   return getPlan(projectId);
+}
+
+/**
+ * Operation Head flow: areas of the latest sent version that still have a line approved or waiting (area key -> why it is
+ * locked). Such an area cannot be given to someone else or re-planned; only fully rejected areas can.
+ */
+export async function lockedLines(projectId: string) {
+  const out = new Map<string, string>();
+  const plan = await CostPlan.findOne({ project: projectId }).select('approvalFlow').lean();
+  if (plan?.approvalFlow !== 'HEAD') return out;
+  const v = await PlanVersion.findOne({ project: projectId }).sort({ versionNo: -1 }).select('items.legKey items.status').lean();
+  for (const i of (v?.items ?? []) as { legKey: string; status: string }[]) {
+    if (i.status === 'REJECTED') continue;
+    if (i.status === 'APPROVED' || !out.has(i.legKey)) out.set(i.legKey, i.status === 'APPROVED' ? 'already approved' : 'waiting for approval');
+  }
+  return out;
+}
+
+/**
+ * The recce engine's list for one area, for reassigning a rejected line: the in-house cost and every active vendor with a
+ * price, priced the same way the plan prices them. Vendors that work in the area first, then the nearest, then the cheapest.
+ */
+export async function legOptions(projectId: string, legKey: string) {
+  await requireProject(projectId);
+  const plan = await CostPlan.findOne({ project: projectId }).lean();
+  const leg = plan?.legs.find((l) => l.key === legKey) as LegDoc | undefined;
+  if (!plan || !leg) throw AppError.notFound('That area is not in the plan');
+  const rates = plan.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
+  const inHouse = calculateLeg(await legCalcInput({ ...leg, channel: 'IN_HOUSE' }), rates).inHouse;
+  const sites = await Site.find(legShopFilter(projectId, leg)).select('lat lng district location').lean();
+  const placed = sites.filter(hasCoords) as unknown as LatLng[];
+  const centre = placed.length ? { lat: placed.reduce((a, p) => a + p.lat, 0) / placed.length, lng: placed.reduce((a, p) => a + p.lng, 0) / placed.length } : null;
+  const towns = [leg.district, leg.name, ...sites.map((s) => s.district), ...sites.map((s) => s.location)].filter((x): x is string => !!x);
+  const vendors = (await Vendor.find({ status: 'ACTIVE', deletedAt: null }).select('name district serviceAreas address ratePerShop farRatePerShop availability zohoContactId lat lng').lean());
+  await withOwnPrices(vendors);
+  const list = [];
+  for (const v of vendors.filter((x) => !!x.zohoContactId && x.ratePerShop != null)) {
+    const c = calculateLeg(await legCalcInput({ ...leg, channel: 'VENDOR', vendorRate: null, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null }), rates).vendor;
+    const local = towns.some((t) => sameName(v.district, t));
+    const covers = local || (v.serviceAreas ?? []).some((a) => towns.some((t) => sameName(a, t)));
+    const nearKm = centre && hasCoords(v) ? Math.round(haversineKm(centre, { lat: v.lat as number, lng: v.lng as number }) * ROAD_FACTOR) : null;
+    list.push({ vendorId: String(v._id), name: v.name, place: v.district ?? null, covers, nearKm, busy: v.availability === 'BUSY', perShopRate: c.perShopRate, total: c.total, perShop: c.perShop });
+  }
+  list.sort((a, b) => Number(b.covers) - Number(a.covers) || (a.nearKm ?? 1e9) - (b.nearKm ?? 1e9) || a.total - b.total);
+  const lowest = [...list].sort((a, b) => a.total - b.total)[0]?.vendorId;
+  const nearest = [...list].filter((o) => o.nearKm != null).sort((a, b) => a.nearKm! - b.nearKm!)[0]?.vendorId;
+  const best = list[0];
+  return {
+    key: leg.key, name: leg.name, shops: leg.shops, channel: leg.channel ?? null, vendorId: leg.vendor ? String(leg.vendor) : null,
+    inHouse: { total: inHouse.total, perShop: inHouse.perShop, days: inHouse.days, nights: inHouse.nights },
+    // Same rule as the engine: the cheaper of the in-house team and the best vendor.
+    recommended: best && best.total < inHouse.total ? { channel: 'VENDOR' as const, vendorId: best.vendorId } : { channel: 'IN_HOUSE' as const, vendorId: null },
+    vendors: list.slice(0, 40).map((o) => ({ ...o, tags: [o.covers ? 'Works in this area' : '', o.vendorId === nearest ? 'Nearest' : '', o.vendorId === lowest ? 'Lowest cost' : '', o.busy ? 'Busy' : ''].filter(Boolean) })),
+  };
+}
+
+/**
+ * One person's own trip when an in-house area is split (2026-12-10): the same rules as the recce engine, on that person's
+ * shops only. Road km from the start point through their shops (nearest next) and back; days from that km and their shop
+ * count; the trip starts with the recce window (or the area's start) and never ends after it; then travel, food and stay.
+ */
+export async function personTrip(projectId: string, leg: LegDoc, siteIds: string[], ctx?: { rates: CostRates; window: { start: string; end: string } | null; origin: LatLng }) {
+  const c = ctx ?? (await tripContext(projectId, leg));
+  const sites = await Site.find({ _id: { $in: siteIds }, project: projectId, deletedAt: null }).select('lat lng').lean();
+  const count = sites.length || siteIds.length;
+  const share = leg.shops > 0 ? count / leg.shops : 1;
+  const pts = sites.filter(hasCoords).map((s) => ({ lat: s.lat as number, lng: s.lng as number })) as TripPoint[];
+  let routeKm = rnd2((leg.routeKm ?? 0) * share);
+  if (pts.length) {
+    const r = await cachedRoadPath([c.origin, ...nearestOrder(c.origin, pts)]);
+    if (r.ok) routeKm = r.km;
+  }
+  const startDay = (c.window?.start ?? leg.tripStart ?? new Date(Date.now() + 86_400_000).toISOString()).slice(0, 10);
+  const est = estimateTrip(count, leg.distanceKm ?? 0, routeKm || undefined, startDay);
+  const w = c.window ? areaWindow(c.window, est.days) : { start: est.tripStart, end: est.tripEnd };
+  const calc = calculateLeg(await legCalcInput({ ...leg, shops: count, routeKm: est.routeKm, tripStart: w.start, tripEnd: w.end, stayAmountOverride: null, otherAmount: rnd2((leg.otherAmount ?? 0) * share) }), c.rates).inHouse;
+  const per = (n: number) => rnd2(n / Math.max(1, leg.clientsShared ?? 1));
+  return {
+    shops: count, routeKm: calc.routeKm, days: calc.days, nights: calc.nights, tripStart: w.start, tripEnd: w.end,
+    travel: per(calc.fuel + calc.bus), food: per(calc.food), stay: per(calc.stay), local: per(calc.local), other: per(calc.other), total: calc.total,
+  };
+}
+const rnd2 = (n: number) => Math.round(n * 100) / 100;
+
+/** Rates, recce window (the plan's schedule, else the area's own trip dates) and start point used for a person's trip. */
+export async function tripContext(projectId: string, leg: LegDoc) {
+  const project = await requireProject(projectId);
+  const plan = await CostPlan.findOne({ project: projectId }).select('rates schedule').lean();
+  const rates = plan?.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
+  const s = (plan as { schedule?: { start?: string; end?: string } | null } | null)?.schedule;
+  const window = s?.start && s?.end ? { start: s.start, end: s.end } : leg.tripStart && leg.tripEnd ? { start: leg.tripStart, end: leg.tripEnd } : null;
+  const origin: LatLng = originOf(project) ?? { lat: env.DEFAULT_BASE_LAT, lng: env.DEFAULT_BASE_LNG };
+  return { rates, window, origin };
+}
+
+export const splitPreviewBody = z.object({ parts: z.array(z.object({ userId: objectId.optional(), siteIds: z.array(objectId).min(1).max(3000) })).min(1).max(20) });
+/** Operations' live preview while splitting an in-house area: each person's own days, km, travel, food, stay and total. */
+export async function splitPreview(projectId: string, legKey: string, body: z.infer<typeof splitPreviewBody>) {
+  const plan = await CostPlan.findOne({ project: projectId }).lean();
+  const leg = plan?.legs.find((l) => l.key === legKey) as LegDoc | undefined;
+  if (!leg) throw AppError.notFound('That area is not in the plan');
+  const ctx = await tripContext(projectId, leg);
+  const parts = [];
+  for (const p of body.parts) parts.push({ userId: p.userId ?? null, ...(await personTrip(projectId, leg, p.siteIds, ctx)) });
+  return { key: leg.key, parts, total: rnd2(parts.reduce((a, p) => a + p.total, 0)) };
 }
 
 /** Everything done to the plan (suggestions, shop changes, who does which area), newest first. */

@@ -7,7 +7,8 @@ export const DEFAULT_LIMIT = 5000;
 /**
  * In-house recce amount approval policy (one document, set by Admin).
  * HEAD_ONLY: Operation Head's approval is final for any amount.
- * HEAD_CMD: an in-house employee's amount ABOVE the limit also needs CMD after the Head (exactly the limit = Head only).
+ * HEAD_CMD: every line (in-house and vendor) needs CMD after the Head. HEAD_ONLY: the Head is final.
+ * `limit` is no longer used (2026-12-10); it stays only for old versions and the change history.
  * Vendor allocations never go to CMD.
  */
 const policySchema = new Schema(

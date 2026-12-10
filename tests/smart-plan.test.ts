@@ -124,7 +124,7 @@ describe('smart plan suggestion', () => {
     // Apply, submit, then assign: each area's shops go to its own team
     const ap = await api().post(`/api/v1/projects/${p2._id}/cost/suggest`).set(as('ADMIN')).send({ apply: true });
     expect(ap.body.data.plan.plan.legs.every((l: { clustered: boolean }) => l.clustered)).toBe(true);
-    // 2026-12-09: in-house areas name their person, and the Operation Head (then CMD above the limit) approves before assigning.
+    // 2026-12-09: in-house areas name their person, and the Operation Head (then CMD in Head + CMD mode) approves before assigning.
     const exec = String((await (await import('../src/modules/users/user.model')).User.findOne({ role: 'RECCE_EXECUTIVE' }).select('_id').lean())!._id);
     const inLegs = ap.body.data.plan.plan.legs.filter((l: { channel: string }) => l.channel === 'IN_HOUSE');
     const sub = await api().post(`/api/v1/projects/${p2._id}/cost/submit`).set(as('ADMIN')).send({ justification: 'test', inhouse: inLegs.map((l: { key: string }) => ({ legKey: l.key, userId: exec })) });

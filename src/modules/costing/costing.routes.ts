@@ -33,6 +33,8 @@ costRouter.post(`${P}/edit-shops`, ...write, asyncHandler(async (req, res) => ok
 costRouter.post(`${P}/choose`, ...write, asyncHandler(async (req, res) => ok(res, await svc.chooseArea(pid(req), svc.chooseBody.parse(req.body), actorOf(req)))));
 costRouter.put(P, ...write, asyncHandler(async (req, res) => ok(res, await svc.saveLegs(pid(req), svc.legsBody.parse(req.body), actorOf(req)))));
 costRouter.put(`${P}/legs/:key/trip`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editLegTrip(pid(req), String(req.params.key), svc.tripBody.parse(req.body), actorOf(req)))));
+costRouter.post(`${P}/legs/:key/split-preview`, ...write, asyncHandler(async (req, res) => ok(res, await svc.splitPreview(pid(req), String(req.params.key), svc.splitPreviewBody.parse(req.body)))));
+costRouter.get(`${P}/legs/:key/options`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legOptions(pid(req), String(req.params.key)))));
 costRouter.get(`${P}/legs/:key/map-links`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legMapLinks(pid(req), String(req.params.key)))));
 costRouter.post(`${P}/legs/:key/route`, ...write, asyncHandler(async (req, res) => ok(res, await svc.routeLeg(pid(req), String(req.params.key), actorOf(req)))));
 // Send for Approval: every plan now goes to the Operation Head (CMD for in-house amounts above the limit), one version per send.
@@ -42,13 +44,21 @@ const approver = [authenticate, requireAnyPermission('inhouse:approve-head', 'in
 costRouter.get('/plan-approvals', ...approver, asyncHandler(async (req, res) => ok(res, await approval.approvalQueue(approval.queueQuery.parse(req.query)))));
 costRouter.get('/plan-approvals/summary', ...approver, asyncHandler(async (_req, res) => ok(res, await approval.approvalSummary())));
 costRouter.get(`${P}/vendor-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.vendorWorkload(pid(req)))));
+costRouter.get(`${P}/inhouse-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.inhouseWorkload(pid(req)))));
 costRouter.get(`${P}/approval`, ...read, asyncHandler(async (req, res) => ok(res, await approval.getApproval(pid(req)))));
 costRouter.post(`${P}/approval/head`, authenticate, requirePermission('inhouse:approve-head'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.headDecision(pid(req), approval.headBody.parse(req.body ?? {}), actorOf(req)))));
+costRouter.post(`${P}/approval/head/bulk`, authenticate, requirePermission('inhouse:approve-head'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.headBulk(pid(req), approval.bulkBody.parse(req.body ?? {}), actorOf(req)))));
+costRouter.post(`${P}/approval/cmd/bulk`, authenticate, requirePermission('inhouse:approve-cmd'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.cmdBulk(pid(req), approval.bulkBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/approval/cmd`, authenticate, requirePermission('inhouse:approve-cmd'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.cmdDecision(pid(req), approval.cmdBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/road-path`, ...read, asyncHandler(async (req, res) => ok(res, await svc.roadPath(pid(req), svc.roadPathBody.parse(req.body)))));
 costRouter.post(`${P}/submit`, ...write, asyncHandler(async (req, res) => ok(res, await svc.submitPlan(pid(req), svc.submitBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/decide`, authenticate, requirePermission('finance:manage'), scopeProj, asyncHandler(async (req, res) => ok(res, await svc.decideApproval(pid(req), svc.decideBody.parse(req.body), actorOf(req)))));
-costRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignPlan(pid(req), actorOf(req)))));
+costRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => {
+  const r = await svc.assignPlan(pid(req), actorOf(req));
+  // Operation Head flow: the same click also puts the approved shops on the approved person's / vendor's phone.
+  const auto = await svc.autoAssignApproved(pid(req), actorOf(req));
+  ok(res, auto?.given ? { ...r, ...(await svc.getPlan(pid(req))) } : r);
+}));
 costRouter.get(`${P}/logins`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legLogins(pid(req)))));
 costRouter.post(`${P}/assign-logins`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignLogins(pid(req), svc.loginsBody.parse(req.body), actorOf(req)))));
 // Re-works each in-house person's suspense from the shops they hold now (same thing that runs after every allocation).

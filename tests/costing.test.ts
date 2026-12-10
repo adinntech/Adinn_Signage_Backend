@@ -182,7 +182,7 @@ describe('recce plan for a project with shops in three districts', () => {
     expect((await api().put(cost()).set(as('OPS')).send(body([{ key: 'x', name: 'X', shops: 3, tripStart: '2026-11-06T09:00', tripEnd: '2026-11-05T09:00' }]))).status).toBe(422);
   });
 
-  // 2026-12-09: the Finance special approval is replaced by the Operation Head (and CMD above the in-house limit).
+  // 2026-12-09: the Finance special approval is replaced by the Operation Head (then CMD in Head + CMD mode).
   const headAll = async (role = 'HEAD') => {
     const v = (await api().get(`${cost()}/approval`).set(as('OPS'))).body.data.versions[0];
     for (const it of v.items.filter((x: { status: string }) => x.status === (role === 'HEAD' ? 'PENDING_HEAD' : 'PENDING_CMD'))) {
@@ -208,11 +208,12 @@ describe('recce plan for a project with shops in three districts', () => {
 
   it("assigns each district's shops to its in-house team or vendor after approval", async () => {
     await headAll('HEAD');
-    await headAll('CMD'); // only if the in-house amount is above the limit
-    expect((await api().get(`${cost()}/approval`).set(as('OPS'))).body.data.plan.status).toBe('APPROVED');
+    await headAll('CMD'); // Head + CMD mode: every line
+    // 2026-12-10: the final (CMD) approval gives the shops out by itself; the Assign button then finds nothing new.
+    expect((await api().get(`${cost()}/approval`).set(as('OPS'))).body.data.plan.status).toBe('ASSIGNED');
     const done = await api().post(`${cost()}/assign`).set(as('OPS'));
     expect(done.status).toBe(200);
-    expect(done.body.data.assigned).toBe(30);
+    expect(done.body.data.assigned).toBe(0);
     expect(done.body.data.plan.status).toBe('ASSIGNED');
     const ov = (await api().get(`/api/v1/projects/${projectId}/allocation`).set(as('OPS'))).body.data;
     expect(ov.unassigned).toBe(0);
@@ -234,6 +235,7 @@ describe('recce plan for a project with shops in three districts', () => {
     expect(line('VENDOR:trichy')).toMatchObject({ change: 'SAME', status: 'APPROVED', carriedFrom: 1 });
     expect(sub.body.data.versions[1].status).toBe('SUPERSEDED');
     await headAll('HEAD');
+    await headAll('CMD'); // Head + CMD: the changed vendor line also needs CMD
     expect((await api().post(`${cost()}/assign`).set(as('OPS'))).body.data.plan.status).toBe('ASSIGNED');
   });
 
