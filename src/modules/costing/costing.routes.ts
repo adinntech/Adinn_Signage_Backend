@@ -5,6 +5,7 @@ import { assertProjectAccess } from '../../common/project-access';
 import { actorOf } from '../../common/query';
 import * as svc from './costing.service';
 import * as approval from './planApproval.service';
+import * as tracking from './approverTracking.service';
 
 const pid = (r: { params: Record<string, unknown> }) => String(r.params.projectId);
 const scopeProj = asyncHandler(async (req, _res, next) => {
@@ -43,6 +44,9 @@ costRouter.post(`${P}/submit`, ...write, asyncHandler(async (req, res) => ok(res
 const approver = [authenticate, requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd')];
 costRouter.get('/plan-approvals', ...approver, asyncHandler(async (req, res) => ok(res, await approval.approvalQueue(approval.queueQuery.parse(req.query)))));
 costRouter.get('/plan-approvals/summary', ...approver, asyncHandler(async (_req, res) => ok(res, await approval.approvalSummary())));
+// Project Tracking (Operation Head / CMD, read only): every project's latest plan, money, bills and progress.
+costRouter.get('/approver-tracking', ...approver, asyncHandler(async (_req, res) => ok(res, await tracking.trackingOverview())));
+costRouter.get('/approver-tracking/projects/:projectId', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingProject(pid(req)))));
 costRouter.get(`${P}/vendor-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.vendorWorkload(pid(req)))));
 costRouter.get(`${P}/inhouse-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.inhouseWorkload(pid(req)))));
 costRouter.get(`${P}/approval`, ...read, asyncHandler(async (req, res) => ok(res, await approval.getApproval(pid(req)))));
