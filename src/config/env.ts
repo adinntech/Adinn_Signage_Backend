@@ -157,6 +157,21 @@ const schema = z
     ZOHO_API_ENABLED: z.enum(['true', 'false']).default('false'),
     /** Shop contact verification before a recce starts (on by default; only the test config switches it off for the older suites). */
     SHOP_CONTACT_VERIFICATION: z.enum(['true', 'false']).default('true'),
+    /** Shop call sessions + call recordings / voice summaries (additive; false = the endpoints answer 403 and the phone just dials). */
+    CALL_RECORDING_ENABLED: z.enum(['true', 'false']).default('true'),
+    /** Days a call recording / voice summary is kept before the cleanup job erases it (legal hold / extension keeps it longer). */
+    CALL_RECORDING_RETENTION_DAYS: z.coerce.number().int().min(1).max(3650).default(90),
+    CALL_RECORDING_CLEANUP_INTERVAL_HOURS: z.coerce.number().min(0.01).max(168).default(6),
+    /** Longest voice summary the phone may record / the server accepts (seconds). */
+    CALL_VOICE_SUMMARY_MAX_SECONDS: z.coerce.number().int().min(10).max(1800).default(300),
+    /** Automatic upload of the phone's native call recording. OFF until a real-device test passes (the server then refuses `native_call_recording`). */
+    CALL_NATIVE_DETECTION_ENABLED: z.enum(['true', 'false']).default('false'),
+    /** Client Servicing may list / play the recordings of projects they can see (no client login role exists). Off by default. */
+    CALL_RECORDING_CLIENT_ACCESS: z.enum(['true', 'false']).default('false'),
+    /** Consent notice shown before the call; the version is stored with each acknowledgement. Final wording: pending business / legal approval. */
+    CALL_CONSENT_VERSION: z.string().trim().min(1).max(40).default('draft-1'),
+    CALL_CONSENT_TEXT_EN: z.string().trim().min(1).max(1000).default("This call may be recorded using the phone's native call-recording feature for Recce verification and service-quality purposes. Recording availability depends on the device and applicable permissions."),
+    CALL_CONSENT_TEXT_TA: z.string().trim().min(1).max(1000).default('இந்த call Recce verification மற்றும் service quality purpose-க்கு phone-இன் native recording feature மூலமாக record ஆகலாம். Recording availability device மற்றும் permission-ஐ பொறுத்தது.'),
     /** When true, a plan the client accepted can no longer be edited (the original rule). Off for now so shops can be moved to another login. */
     PLAN_LOCK_AFTER_CLIENT_ACCEPT: z.enum(['true', 'false']).default('false'),
     /** How often the background sync re-reads Zoho while the switch is on (minutes). Each run is only list pages: details are re-read weekly. */
@@ -220,6 +235,9 @@ export const env = {
   /** The ZOHO_API_ENABLED master switch alone (keys may or may not be there). */
   zohoApiOn: parsed.data.ZOHO_API_ENABLED === 'true',
   shopContactVerification: parsed.data.SHOP_CONTACT_VERIFICATION !== 'false',
+  callRecordingEnabled: parsed.data.CALL_RECORDING_ENABLED !== 'false',
+  callNativeDetection: parsed.data.CALL_NATIVE_DETECTION_ENABLED === 'true',
+  callRecordingClientAccess: parsed.data.CALL_RECORDING_CLIENT_ACCESS === 'true',
   /** Zoho keys are in the environment (whatever the switch says). */
   zohoConfigured: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
   /** CRM customers: keys present AND the switch on. */

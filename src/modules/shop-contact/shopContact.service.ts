@@ -14,6 +14,7 @@ import { Project } from '../projects/project.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { assertCanSeeProject, assertProjectOpen, nameMap, oid, shopDisplayName, siteLabel, stageRecipients } from '../recce-review/recceReview.common';
 import { mySite } from '../recce-review/recceReview.field';
+import { linkContactAttempt } from '../call-sessions/callSession.service';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
 import { ACTIVE_HOLD_REASONS, HOLD_REASON_CODES, ShopContact, ShopContactAttempt, type ContactStatus } from './shopContact.model';
@@ -32,6 +33,8 @@ export const attemptMeta = z
     expectedAttemptCount: z.number().int().min(0).max(10_000),
     reasonCode: z.enum(HOLD_REASON_CODES).optional(),
     remarks: z.string().trim().max(1000, 'Remarks are too long').default(''),
+    /** The call session this attempt belongs to (optional; the link is made only when it is the caller's own session for this shop). */
+    callSessionId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
   })
   .strict();
 export type AttemptMeta = z.infer<typeof attemptMeta>;
@@ -191,6 +194,7 @@ export async function submitAttempt(actor: Actor, siteId: string, meta: AttemptM
       userType: site.channel === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE', vendor: site.channel === 'VENDOR' ? (site.vendor ?? null) : null,
       attemptNo: count + 1, attended: meta.attended, reasonCode: reason?.code ?? null, reasonLabel: reason?.label ?? null, remarks: meta.remarks, voice: stored,
       previousStatus: previous, newStatus: next, idempotencyKey: meta.idempotencyKey, createdBy: oid(actor.id),
+      ...(meta.callSessionId ? { callSessionId: oid(meta.callSessionId) } : {}),
     });
   } catch (e) {
     await discardStoredFiles(stored);
@@ -216,6 +220,7 @@ export async function submitAttempt(actor: Actor, siteId: string, meta: AttemptM
     throw staleError();
   }
 
+  if (meta.callSessionId) await linkContactAttempt(actor, meta.callSessionId, site._id, attemptId).catch(() => undefined);
   await recordAudit({ actor, action: next === 'ON_HOLD' ? 'SHOP_CONTACT_HOLD' : 'SHOP_CONTACT_CONFIRMED', entity: 'ShopContactAttempt', entityId: attemptId, project: site.project, reason: reason?.label ?? 'Owner attended the call' }).catch(() => undefined);
   await announce(actor, site, project, { attemptId, attemptNo: count + 1, previous, next, reason: reason?.label ?? null }).catch(() => undefined);
   return { ...(await view(site)), replayed: false };

@@ -65,6 +65,8 @@ const attemptSchema = new Schema(
     previousStatus: { type: String, enum: CONTACT_STATUSES, required: true },
     newStatus: { type: String, enum: CONTACT_STATUSES, required: true },
     idempotencyKey: { type: String, required: true },
+    /** The call session (call-sessions module) this attempt was made from; absent on older attempts and on attempts without a session. */
+    callSessionId: { type: Schema.Types.ObjectId, ref: 'CallSession', default: null },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   },
   { timestamps: { createdAt: true, updatedAt: false } },

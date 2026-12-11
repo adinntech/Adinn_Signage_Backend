@@ -40,6 +40,8 @@ export const FILE_CATEGORIES = [
   'RECCE_CONTACT_VOICE_NOTE',
   'RECCE_RETURN_PROOF',
   'RECCE_RETURN_VOICE_NOTE',
+  'RECCE_CALL_RECORDING',
+  'RECCE_CALL_VOICE_SUMMARY',
 ] as const;
 export type FileCategory = (typeof FILE_CATEGORIES)[number];
 
@@ -119,6 +121,9 @@ export const CATEGORY_RULES: Record<FileCategory, CategoryRule> = {
   // In-house recce cash returns: payment screenshot(s) (pictures only) and optional voice notes. Kept on the RecceReturn versions; never erased.
   RECCE_RETURN_PROOF: { folder: (c, p) => `Recce/${c}/${p}/Returns`, write: 'field:execute', read: ['sites:read'], kinds: IMAGES, evidence: true, standalone: true },
   RECCE_RETURN_VOICE_NOTE: { folder: (c, p) => `Recce/${c}/${p}/Returns/Voice_Notes`, write: 'field:execute', read: ['sites:read'], kinds: ['audio'], evidence: true, standalone: true },
+  // Call recordings of a shop call: the phone's own native call recording, and the caller's own voice summary (never the same thing). Private; erased only by retention / authorised delete.
+  RECCE_CALL_RECORDING: { folder: (c, p) => `Recce/${c}/${p}/Call_Recordings/Native`, write: 'field:execute', read: ['sites:read'], kinds: ['audio'], evidence: true, standalone: true },
+  RECCE_CALL_VOICE_SUMMARY: { folder: (c, p) => `Recce/${c}/${p}/Call_Recordings/Voice_Summary`, write: 'field:execute', read: ['sites:read'], kinds: ['audio'], evidence: true, standalone: true },
   TEMPLATE_COMPANY_PROFILE: { folder: () => 'BD/Templates/Company_Profile', write: 'templates:manage', read: ['sales:read', 'templates:manage'], kinds: ['document'], evidence: false, standalone: true },
 };
 
@@ -154,6 +159,8 @@ export const SECTION_LABEL: Record<FileCategory, string> = {
   RECCE_CONTACT_VOICE_NOTE: 'Recce - Shop Contact Voice Notes',
   RECCE_RETURN_PROOF: 'Recce - Cash Return Proofs',
   RECCE_RETURN_VOICE_NOTE: 'Recce - Cash Return Voice Notes',
+  RECCE_CALL_RECORDING: 'Recce - Call Recordings',
+  RECCE_CALL_VOICE_SUMMARY: 'Recce - Call Voice Summaries',
 };
 
 const EXT_KIND: Record<string, FileKind> = {

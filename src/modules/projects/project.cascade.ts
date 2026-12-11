@@ -12,6 +12,7 @@ import { Suspense } from '../suspense/suspense.model';
 import { RecceBill } from '../recce-bills/recceBill.model';
 import { RecceReturn } from '../recce-returns/recceReturn.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
+import { CallRecording, CallSession } from '../call-sessions/callSession.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
 import { ConnectChannel, ConnectMessage } from '../connect/connect.model';
@@ -39,6 +40,8 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'In-house cash returns', model: RecceReturn, field: 'project' },
   { name: 'Shop contact states', model: ShopContact, field: 'project' },
   { name: 'Shop contact attempts', model: ShopContactAttempt, field: 'project' },
+  { name: 'Call sessions', model: CallSession, field: 'project' },
+  { name: 'Call recordings', model: CallRecording, field: 'project' },
   { name: 'Recce trip claims', model: RecceTrip, field: 'project' },
   { name: 'Vendor recce costs', model: VendorRecceCost, field: 'project' },
   { name: 'Requirements', model: Requirement, field: 'project' },
