@@ -15,7 +15,7 @@ import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
 import { calculateLeg } from './costing.calc';
 import { CostPlan } from './costing.model';
-import { getPlan, getPolicy, legInput, legShopFilter, ratesOf, requireProject, syncInhouseSuspense, withLiveTravel, type LegDoc } from './costing.service';
+import { getPlan, getPolicy, legInput, legShopFilter, ratesOf, requireProject, syncInhouseSuspense, vendorKmForLeg, withLiveTravel, type LegDoc } from './costing.service';
 import { PlanVersion, type ItemStatus, type PlanItem } from './planVersion.model';
 
 /**
@@ -285,9 +285,10 @@ export async function headDecision(projectId: string, b: z.infer<typeof headBody
     const leg = (plan.legs as unknown as LegDoc[]).find((l) => l.key === item.legKey);
     if (!leg) throw AppError.conflict('That area is no longer in the plan');
     const rates = plan.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
-    const moved = { ...leg, vendor: nv._id, vendorName: nv.name, vendorRate: null, cardRate: nv.ratePerShop ?? null, cardFarRate: nv.farRatePerShop ?? null };
+    const vendorKm = await vendorKmForLeg(String(nv._id), leg, projectId);
+    const moved = { ...leg, vendor: nv._id, vendorKm, vendorName: nv.name, vendorRate: null, cardRate: nv.ratePerShop ?? null, cardFarRate: nv.farRatePerShop ?? null };
     const amount = r2(calculateLeg(legInput(moved), rates).vendor.total);
-    await CostPlan.updateOne({ project: projectId, 'legs.key': leg.key }, { $set: { 'legs.$.vendor': nv._id, 'legs.$.vendorName': nv.name, 'legs.$.vendorRate': null, 'legs.$.cardRate': moved.cardRate, 'legs.$.cardFarRate': moved.cardFarRate, 'legs.$.autoSelected': false } });
+    await CostPlan.updateOne({ project: projectId, 'legs.key': leg.key }, { $set: { 'legs.$.vendor': nv._id, 'legs.$.vendorKm': vendorKm, 'legs.$.vendorName': nv.name, 'legs.$.vendorRate': null, 'legs.$.cardRate': moved.cardRate, 'legs.$.cardFarRate': moved.cardFarRate, 'legs.$.autoSelected': false } });
     set = { status: 'APPROVED', vendor: nv._id, vendorName: nv.name, amount, fingerprint: fingerprintOf({ ...item, vendor: nv._id, amount }) };
     Object.assign(decision, { decision: 'VENDOR_CHANGED', fromVendorName: item.vendorName, toVendorName: nv.name });
   }

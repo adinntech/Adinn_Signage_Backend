@@ -8,7 +8,7 @@ import { Client } from '../clients/client.model';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
-import { calcTrip, calcVendorCost, type Rates } from './recceCost.calc';
+import { bikeLimitKm, calcTrip, calcVendorCost, receiptNeeded, type RatePolicy, type Rates } from './recceCost.calc';
 import { ratesAt } from './rateConfig.service';
 import { LEG_MODES, MISC_TYPES, RecceTrip, STAY_ORIGINS, VEHICLE_TYPES, VendorRecceCost, VendorRecceRateCard } from './recceCost.model';
 
@@ -75,7 +75,7 @@ function recompute(t: any, rates: Rates) {
     {
       transportType: t.transportType, startAt: t.startAt, endAt: t.endAt, legs: t.legs, odoStart: t.odoStart, odoEnd: t.odoEnd, misc: t.misc,
       manualDistanceKm: t.manualDistanceKm, estimatedTravelHours: t.estimatedTravelHours, stayNights: t.stayNights || undefined,
-      stayClaimed: t.stayClaimed, stayException: !!t.stayException?.approved, foodClaimed: t.foodClaimed,
+      stayClaimed: t.stayClaimed, stayException: !!t.stayException?.approved, foodClaimed: t.foodClaimed, vehicleType: t.vehicle?.type,
     },
     rates,
   );
@@ -126,7 +126,7 @@ export async function saveTrip(id: string | null, body: TripBody, actor: Actor) 
 }
 
 /** Blocks anything the submission must not carry: missing photos / bills, impossible odometer values, duplicates. */
-async function assertSubmittable(t: any, rates: Rates) {
+async function assertSubmittable(t: any, rates: Rates, policy: RatePolicy) {
   const issues: { path: string; message: string }[] = [];
   const c = t.calc as ReturnType<typeof calcTrip>;
   if (!t.endAt) issues.push({ path: 'endAt', message: 'Enter the trip end time' });
@@ -136,10 +136,11 @@ async function assertSubmittable(t: any, rates: Rates) {
     if (t.odoEnd?.reading === undefined || !t.odoEnd.photoFileId) issues.push({ path: 'odoEnd', message: 'Ending odometer reading and photo are required' });
     if (!t.odoStart?.gps?.lat) issues.push({ path: 'odoStart.gps', message: 'Starting GPS location is required' });
     if (!t.odoEnd?.gps?.lat) issues.push({ path: 'odoEnd.gps', message: 'Ending GPS location is required' });
+    if (c.flags.includes('BIKE_ABOVE_LIMIT')) issues.push({ path: 'vehicle', message: `A bike can be claimed only up to ${bikeLimitKm(rates)} km in one trip (rule: ${rates.bikeMaxKm} km ${rates.bikeKmBasis === "ONE_WAY" ? "one way" : "a day"}). Use Bus / Train legs for this trip` });
     if (c.flags.includes('END_BELOW_START')) issues.push({ path: 'odoEnd.reading', message: 'Ending reading cannot be below the starting reading' });
     if (c.flags.includes('END_BEFORE_START_TIME')) issues.push({ path: 'odoEnd.capturedAt', message: 'Ending photo time is before the starting photo time' });
   } else if (!t.legs.length) issues.push({ path: 'legs', message: 'Add at least one travel leg' });
-  for (const [i, l] of t.legs.entries()) if (l.amount > rates.receiptRequiredAbove && !l.receiptFileId) issues.push({ path: `legs.${i}.receiptFileId`, message: `Bill is required above ₹${rates.receiptRequiredAbove}` });
+  for (const [i, l] of t.legs.entries()) if (receiptNeeded(l.mode, l.amount, rates, policy) && !l.receiptFileId) issues.push({ path: `legs.${i}.receiptFileId`, message: l.amount > rates.receiptRequiredAbove ? `Bill is required above ₹${rates.receiptRequiredAbove}` : `A bill is always required for ${String(l.mode).toLowerCase()}` });
   for (const [i, m] of t.misc.entries()) if (m.amount > rates.receiptRequiredAbove && !m.receiptFileId) issues.push({ path: `misc.${i}.receiptFileId`, message: `Bill is required above ₹${rates.receiptRequiredAbove}` });
   if (c.stay.claimed > 0 && !t.stayBillFileId) issues.push({ path: 'stayBillFileId', message: 'Upload the hotel bill' });
   if (!t.calc || c.total <= 0) issues.push({ path: 'total', message: 'Nothing to claim' });
@@ -157,9 +158,9 @@ export async function submitTrip(id: string, actor: Actor) {
   if (!t) throw AppError.notFound('Trip not found');
   if (String(t.employee) !== actor.id) throw AppError.forbidden('Only the employee who made this claim can submit it');
   if (!isEditable(t.status)) throw AppError.conflict('This claim is already submitted');
-  const { rates, version } = await ratesAt(t.startAt);
+  const { rates, policy, version } = await ratesAt(t.startAt);
   recompute(t, rates);
-  await assertSubmittable(t, rates);
+  await assertSubmittable(t, rates, policy);
   const from = t.status;
   t.status = 'SUBMITTED';
   t.rateSnapshot = { rates, version }; // frozen: later Admin rate changes never touch this claim

@@ -17,6 +17,22 @@ export const DEFAULT_RATES = {
   receiptRequiredAbove: 100,
   adminApprovalAbove: 5000,
   maxTripKm: 1000,
+  /** Bike is allowed up to this distance (see bikeKmBasis); beyond it the claim is flagged and Bus / Train is expected. */
+  bikeMaxKm: 150,
+  bikeKmBasis: 'ONE_WAY' as 'ONE_WAY' | 'DAY_TOTAL',
+  /** MEAL_WINDOWS = meals counted from the time windows (the behaviour claims always had). DAILY_FLAT = one fixed amount for every recce day. */
+  foodMode: 'MEAL_WINDOWS' as 'MEAL_WINDOWS' | 'DAILY_FLAT',
+  foodFlatPerDay: 300,
+  /** The recce day: the team works between these two times (India time). */
+  workStart: '06:00',
+  workEnd: '18:00',
+  /** Least time one shop takes (measuring, photos, dealer talk, moving between nearby shops). */
+  minutesPerShop: 90,
+  /** Average road speed used to turn km into travel time. */
+  avgSpeedKmph: 40,
+  /** By bus: local travel (auto / bike taxi / local bus) at the shop area per field day, and once per trip between the office (start location) and the bus stand. Approximate. */
+  localBusPerDay: 250,
+  busHomeLocalPerTrip: 150,
 };
 export type Rates = typeof DEFAULT_RATES;
 
@@ -28,9 +44,43 @@ export const DEFAULT_POLICY = {
   transportModes: [...TRANSPORT_MODES] as string[],
   localAllowance: { amount: 0, unit: 'PER_DAY' as (typeof LOCAL_ALLOWANCE_UNITS)[number] },
   stayManualOverride: { allowed: true, reasonRequired: true },
+  /** Travel modes that always need a bill, whatever the amount (empty = only the amount rule applies). */
+  receiptRequiredModes: [] as string[],
   additional: { tollAllowed: true, parkingAllowed: true, otherAllowed: true, exceptionReasonRequired: true },
 };
 export type RatePolicy = typeof DEFAULT_POLICY;
+
+/**
+ * How many field days an area needs. The working window (workStart to workEnd) holds shops of `minutesPerShop` each.
+ * - Same day return: the window must also hold the drive there and back, so it fits only a few shops.
+ * - With a stay: the first day loses the drive out, the last day loses the drive back, the days between are full.
+ * `stay: true` forces an overnight trip even when one day would do. Returns the shops per day so the plan can be explained.
+ */
+export function fieldDays(shops: number, oneWayKm: number, rates: Pick<Rates, 'workStart' | 'workEnd' | 'minutesPerShop' | 'avgSpeedKmph'>, opts: { stay?: boolean } = {}) {
+  const toMinutes = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
+  const window = Math.max(60, toMinutes(rates.workEnd) - toMinutes(rates.workStart));
+  const per = Math.max(15, rates.minutesPerShop);
+  const drive = Math.round((Math.max(0, oneWayKm) / Math.max(5, rates.avgSpeedKmph)) * 60);
+  const fit = (minutes: number) => Math.max(0, Math.floor(minutes / per));
+  const total = Math.max(1, Math.floor(shops));
+  const shopsPerFullDay = fit(window);
+  const sameDayCapacity = fit(window - 2 * drive);
+  if (!opts.stay && sameDayCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+  const perDay: number[] = [];
+  let left = total;
+  for (let d = 1; left > 0 && d <= 25; d++) {
+    // Every overnight trip loses the drive out on day 1; the drive back is taken from the last day, so it is settled after the loop.
+    const cap = fit(window - (d === 1 ? drive : 0));
+    const take = Math.min(left, Math.max(0, cap));
+    perDay.push(take);
+    left -= take;
+  }
+  // The last day also has to hold the drive back: move shops forward one day when it does not fit.
+  const lastCap = fit(window - drive);
+  while (perDay.length > 1 && perDay[perDay.length - 1]! > lastCap) { const over = perDay[perDay.length - 1]! - lastCap; perDay[perDay.length - 1] = lastCap; perDay.push(over); }
+  if (perDay.length < 2) perDay.push(0); // a forced stay still spends the night away and comes back the next day
+  return { days: perDay.length, nights: perDay.length - 1, stay: true, perDay, shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+}
 
 const IST_MIN = 330;
 const DAY = 24 * 60;
@@ -55,6 +105,11 @@ export function foodSuggestion(start: Date, end: Date | undefined, rates: Rates)
   const e = istMinutes(end);
   const days: MealDay[] = [];
   for (let dayStart = Math.floor(s / DAY) * DAY; dayStart < e; dayStart += DAY) {
+    if (rates.foodMode === 'DAILY_FLAT') {
+      // One fixed amount for every calendar day the trip touches.
+      days.push({ date: new Date(dayStart * 60000).toISOString().slice(0, 10), meals: [], suggested: Math.min(rates.dailyFoodMax, rates.foodFlatPerDay) });
+      continue;
+    }
     const meals: MealDay['meals'] = [];
     for (const meal of ['breakfast', 'lunch', 'dinner'] as const) {
       const w = rates[meal];
@@ -86,6 +141,13 @@ export function stayEligibility(input: { distanceKm?: number; hours?: number }, 
   return { eligible, reason };
 }
 
+/** The longest bike trip allowed, in the unit of the odometer distance of one claim (a round trip when the limit is counted one-way). */
+export const bikeLimitKm = (rates: Rates) => (rates.bikeKmBasis === 'DAY_TOTAL' ? rates.bikeMaxKm : rates.bikeMaxKm * 2);
+export const bikeAllowed = (distanceKm: number, rates: Rates) => distanceKm <= bikeLimitKm(rates);
+/** A bill is mandatory when the amount is above the limit, or the travel mode is one the Admin always wants a bill for. */
+export const receiptNeeded = (mode: string | undefined, amount: number, rates: Rates, policy: RatePolicy) =>
+  amount > rates.receiptRequiredAbove || (!!mode && policy.receiptRequiredModes.includes(mode) && amount > 0);
+
 export const suggestedStay = (nights: number, rates: Rates) => r2(Math.min(nights * rates.stayPerNight, rates.stayMaxAmount));
 
 /** Haversine distance in km. */
@@ -113,6 +175,7 @@ export interface TripCalcInput {
   stayClaimed?: number;
   stayException?: boolean;
   foodClaimed?: number;
+  vehicleType?: string;
 }
 
 export function calcTrip(t: TripCalcInput, rates: Rates) {
@@ -126,6 +189,7 @@ export function calcTrip(t: TripCalcInput, rates: Rates) {
       else distanceKm = r2(b - a);
     }
     if (distanceKm !== undefined && distanceKm > rates.maxTripKm) flags.push('DISTANCE_ABOVE_LIMIT');
+    if (distanceKm !== undefined && t.vehicleType === 'BIKE' && !bikeAllowed(distanceKm, rates)) flags.push('BIKE_ABOVE_LIMIT');
     if (t.odoStart && !t.odoStart.gps?.lat) flags.push('START_GPS_MISSING');
     if (t.odoEnd && !t.odoEnd.gps?.lat) flags.push('END_GPS_MISSING');
     for (const g of [t.odoStart?.gps, t.odoEnd?.gps]) if (g?.accuracy && g.accuracy > 100) { flags.push('GPS_LOW_ACCURACY'); break; }

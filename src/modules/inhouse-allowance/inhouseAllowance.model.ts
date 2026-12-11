@@ -1,0 +1,71 @@
+import { Schema, model } from 'mongoose';
+
+/** Bank details of the person who is paid the allowance (the in-house recce person or the labour they hired). One per in-house login. */
+const bankSchema = new Schema(
+  {
+    name: { type: String, trim: true },
+    mobile: { type: String, trim: true },
+    accountHolderName: { type: String, trim: true },
+    accountNumber: { type: String, trim: true },
+    ifsc: { type: String, trim: true, uppercase: true },
+    bankName: { type: String, trim: true },
+  },
+  { _id: false },
+);
+
+const profileSchema = new Schema(
+  {
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true, unique: true },
+    bank: { type: bankSchema, default: () => ({}) },
+    updatedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+  },
+  { timestamps: true },
+);
+export const InhouseProfile = model('InhouseProfile', profileSchema);
+
+export const ALLOWANCE_STATUSES = ['SENT', 'FAILED'] as const;
+
+/** One line of the "Labour Food Allowance & Transport Expenses Request" table. Amount = days x allowance per day. */
+const rowSchema = new Schema(
+  {
+    fromDate: { type: String, required: true }, // YYYY-MM-DD
+    toDate: { type: String, required: true },
+    description: { type: String, required: true, trim: true },
+    days: { type: Number, required: true, min: 1 },
+    perDay: { type: Number, required: true, min: 0 },
+    amount: { type: Number, required: true, min: 0 },
+  },
+  { _id: false },
+);
+
+/** The request is a record of what was mailed to Accounts: account details are copied in so later edits never change an old mail. */
+const requestSchema = new Schema(
+  {
+    requestId: { type: String, required: true, unique: true },
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true, index: true },
+    projectCode: String,
+    projectName: String,
+    shopCount: { type: Number, min: 0 },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    userName: String,
+    employeeId: String,
+    rows: { type: [rowSchema], default: [] },
+    totalAmount: { type: Number, required: true, min: 0 },
+    account: { type: bankSchema, default: () => ({}) },
+    status: { type: String, enum: ALLOWANCE_STATUSES, required: true },
+    to: [String],
+    cc: [String],
+    bcc: [String],
+    subject: String,
+    body: String,
+    attachmentNames: [String],
+    sentAt: Date,
+    error: String,
+    sentBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    idempotencyKey: String,
+  },
+  { timestamps: true },
+);
+requestSchema.index({ createdAt: -1 });
+requestSchema.index({ idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
+export const InhouseAllowanceRequest = model('InhouseAllowanceRequest', requestSchema);

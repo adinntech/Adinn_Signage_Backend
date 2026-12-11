@@ -12,7 +12,7 @@ import { notifyProjectParty } from '../notifications/notification.service';
 import { Project, Requirement } from '../projects/project.model';
 import { parseWorkbook } from './excel.service';
 import {
-  autoMap, dupKeysOf, normalise, sqftOf, validateMapping,
+  autoMap, dupKeysOf, normalise, refineByContent, sqftOf, validateMapping,
   type MapTarget, type MappableField, type RowIssue, type Scenario, type Unit,
 } from './site.fields';
 import { ImportBatch, ImportRow, Site } from './site.model';
@@ -40,7 +40,7 @@ export async function uploadSheet(projectId: string, file: { buffer: Buffer; ori
   await assertNotCancelled(projectId);
   const parsed = await parseWorkbook(file.buffer, file.originalname);
   const scenario = await defaultScenario(projectId);
-  const mapping = autoMap(parsed.headers);
+  const mapping = refineByContent(autoMap(parsed.headers), parsed.headers, parsed.rows.map((r) => r.raw));
   const batch = await ImportBatch.create({
     project: projectId, fileName: file.originalname.slice(0, 200), fileSize: file.size, sheetName: parsed.sheetName,
     headers: parsed.headers, mapping, scenario, totalRows: parsed.rows.length, createdBy: actor.id, sourceFileId,

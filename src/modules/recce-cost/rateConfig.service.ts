@@ -33,6 +33,17 @@ export const rateBody = z.object({
   receiptRequiredAbove: money,
   adminApprovalAbove: money,
   maxTripKm: z.coerce.number().min(1).max(10_000),
+  workStart: hhmm.default(DEFAULT_RATES.workStart),
+  workEnd: hhmm.default(DEFAULT_RATES.workEnd),
+  minutesPerShop: z.coerce.number().int().min(15).max(480).default(DEFAULT_RATES.minutesPerShop),
+  avgSpeedKmph: z.coerce.number().min(5).max(120).default(DEFAULT_RATES.avgSpeedKmph),
+  localBusPerDay: money.default(DEFAULT_RATES.localBusPerDay),
+  busHomeLocalPerTrip: money.default(DEFAULT_RATES.busHomeLocalPerTrip),
+  bikeMaxKm: z.coerce.number().min(1).max(5_000).default(DEFAULT_RATES.bikeMaxKm),
+  bikeKmBasis: z.enum(['ONE_WAY', 'DAY_TOTAL']).default(DEFAULT_RATES.bikeKmBasis),
+  foodMode: z.enum(['MEAL_WINDOWS', 'DAILY_FLAT']).default(DEFAULT_RATES.foodMode),
+  foodFlatPerDay: money.default(DEFAULT_RATES.foodFlatPerDay),
+  receiptRequiredModes: z.array(z.enum(TRANSPORT_MODES)).max(TRANSPORT_MODES.length).default([]),
   longDistanceWarnKm: z.coerce.number().min(0).max(10_000).default(DEFAULT_POLICY.longDistanceWarnKm),
   transportModes: z.array(z.enum(TRANSPORT_MODES)).min(1, 'Allow at least one transport mode').max(TRANSPORT_MODES.length).default(DEFAULT_POLICY.transportModes as (typeof TRANSPORT_MODES)[number][]),
   localAllowance: z.object({ amount: money, unit: z.enum(LOCAL_ALLOWANCE_UNITS) }).default(DEFAULT_POLICY.localAllowance),
@@ -45,6 +56,8 @@ export const rateBody = z.object({
   for (let i = 1; i < w.length; i++) if (w[i]!.from < w[i - 1]!.to) ctx.addIssue({ code: 'custom', path: [w[i]!.k, 'from'], message: `${w[i]!.k} window overlaps ${w[i - 1]!.k}` });
   if (v.stayMaxAmount < v.stayPerNight) ctx.addIssue({ code: 'custom', path: ['stayMaxAmount'], message: 'Maximum stay amount cannot be below the allowance per night' });
   if (v.longDistanceWarnKm > v.maxTripKm) ctx.addIssue({ code: 'custom', path: ['longDistanceWarnKm'], message: 'Long-distance warning cannot be above the trip flag limit' });
+  if (toMin(v.workEnd) - toMin(v.workStart) < v.minutesPerShop) ctx.addIssue({ code: 'custom', path: ['workEnd'], message: 'The working day must be long enough for at least one shop' });
+  if (v.foodMode === 'DAILY_FLAT' && v.foodFlatPerDay > v.dailyFoodMax) ctx.addIssue({ code: 'custom', path: ['foodFlatPerDay'], message: 'The flat food amount cannot be above the daily maximum' });
   if (v.dailyFoodMax < Math.max(v.breakfast.amount, v.lunch.amount, v.dinner.amount)) ctx.addIssue({ code: 'custom', path: ['dailyFoodMax'], message: 'Daily maximum is below a single meal allowance' });
 });
 export type RateBody = z.infer<typeof rateBody>;
@@ -57,6 +70,7 @@ export const pickRates = (d: Record<string, any>): Rates =>
     return [k, v instanceof Object ? { from: v.from, to: v.to, amount: v.amount } : v];
   })) as unknown as Rates;
 export const pickPolicy = (d: Record<string, any> | null): RatePolicy => ({
+  receiptRequiredModes: d?.receiptRequiredModes?.length ? [...d.receiptRequiredModes] : [],
   longDistanceWarnKm: d?.longDistanceWarnKm ?? DEFAULT_POLICY.longDistanceWarnKm,
   transportModes: d?.transportModes?.length ? [...d.transportModes] : [...DEFAULT_POLICY.transportModes],
   localAllowance: { amount: d?.localAllowance?.amount ?? DEFAULT_POLICY.localAllowance.amount, unit: d?.localAllowance?.unit ?? DEFAULT_POLICY.localAllowance.unit },

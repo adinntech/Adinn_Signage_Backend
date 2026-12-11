@@ -1,0 +1,41 @@
+import { describe, expect, it } from 'vitest';
+import { DEFAULT_RATES, calculateLeg } from '../src/modules/costing/costing.calc';
+
+describe('in-house cost breakdown lines carry the real working', () => {
+  const base = { shops: 7, distanceKm: 300, firstShopKm: 238.7, routeKm: 647.7, tripStart: '2026-12-12T06:00', tripEnd: '2026-12-13T18:00', busFareMaster: 220, foodAmount: 500, foodMeals: 5, foodNote: 'Day 1: breakfast + lunch + dinner = ₹300 · Day 2: breakfast + lunch = ₹200', stayRate: 800, stayCap: 400 };
+  it('adds up to the subtotal, and each row says how it was worked out (bus trip)', () => {
+    const r = calculateLeg(base, DEFAULT_RATES).inHouse;
+    expect(r.lines.reduce((a, l) => a + l.amount, 0)).toBeCloseTo(r.subtotal, 2);
+    const by = Object.fromEntries(r.lines.map((l) => [l.key, l]));
+    expect(by.food!.how).toContain('Day 2: breakfast + lunch = ₹200');
+    expect(by.stay!.how).toContain('capped at ₹400');
+    expect(by.stay!.amount).toBe(400);
+    expect(by.bus!.how).toMatch(/2 ways × ₹220/);
+    expect(by.local!.how).toMatch(/2 days × ₹250 a day/);
+    expect(by.busStand!.amount).toBe(150);
+    expect(by.busStand!.label).toBe('Bus stand / start location to office');
+    expect(by.fuel).toBeUndefined();
+  });
+  it('a hand-changed stay is marked edited and shows the rule amount', () => {
+    const r = calculateLeg({ ...base, stayCap: 4000, stayAmountOverride: 1500, stayReason: 'Hotel was dearer' }, DEFAULT_RATES).inHouse;
+    const stay = r.lines.find((l) => l.key === 'stay')!;
+    expect(stay.edited).toBeTruthy();
+    expect(stay.how).toContain('Rule: 1 night × ₹800 = ₹800');
+    expect(stay.how).toContain('Changed to ₹1500');
+  });
+  it('a bike trip shows fuel km x rate and no bus row', () => {
+    const r = calculateLeg({ shops: 4, distanceKm: 40, routeKm: 90, tripStart: '2026-12-12T07:00', tripEnd: '2026-12-12T18:00' }, DEFAULT_RATES).inHouse;
+    expect(r.lines.find((l) => l.key === 'fuel')!.how).toMatch(/90 km × ₹/);
+    expect(r.lines.find((l) => l.key === 'bus')).toBeUndefined();
+    expect(r.lines.reduce((a, l) => a + l.amount, 0)).toBeCloseTo(r.subtotal, 2);
+  });
+});
+
+describe('vendor far price judged on the vendor distance', () => {
+  it('near vendor is not far even when the shops are far from the start point; far vendor is', () => {
+    const base = { shops: 5, distanceKm: 400, cardRate: 300, cardFarRate: 450 };
+    expect(calculateLeg({ ...base, vendorKm: 40 }, DEFAULT_RATES).vendor).toMatchObject({ far: false, perShopRate: 300 });
+    expect(calculateLeg({ ...base, vendorKm: 150 }, DEFAULT_RATES).vendor).toMatchObject({ far: true, perShopRate: 450 });
+    expect(calculateLeg({ ...base, vendorKm: 149 }, DEFAULT_RATES).vendor.far).toBe(false);
+  });
+});
