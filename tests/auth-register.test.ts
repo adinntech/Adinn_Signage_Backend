@@ -64,7 +64,7 @@ describe('registration', () => {
   });
 
   it('requires a 10-digit numeric phone number', async () => {
-    for (const phone of ['98765', '98765432101', '98765 4321', '98765abcde', '+919876543210', '(987)6543210']) {
+    for (const phone of ['98765', '98765432101', '98765 4321', '98765abcde', '(987)6543210', '+91 98765', '98765-43210', '+9198765abcde']) {
       expect((await post('/register', { ...web, phone })).status, phone).toBe(422);
     }
     expect((await post('/register', { ...web, phone: '9876543210' })).status).toBe(201);
@@ -187,6 +187,47 @@ describe('Operation Head / CMD bootstrap', () => {
   });
 });
 
+describe('mobile self-registration: Recce only, phone normalised', () => {
+  it('refuses VENDOR and every privileged role on the mobile platform, nothing is stored', async () => {
+    for (const role of ['VENDOR', 'SUPER_ADMIN', 'OPERATIONS', 'BD', 'CLIENT_SERVICING', 'RECCE_COORDINATOR', 'FINANCE', 'MANAGEMENT', 'CMD']) {
+      const r = await post('/register', { ...field, role, email: `${role}@adinn.test`, phone: '9000000600', employeeId: `X${role}` });
+      expect(r.status, role).toBe(422);
+    }
+    expect(await User.countDocuments({})).toBe(0);
+    expect((await post('/register', field)).status).toBe(201);
+    expect((await User.findOne({ email: String(field.email) }).lean())!.role).toBe('RECCE_EXECUTIVE');
+  });
+
+  it('a mass-assigned extra field cannot change the role or approval state', async () => {
+    const r = await post('/register', { ...field, isAdmin: true, permissions: ['users:manage'], status: 'ACTIVE' });
+    expect(r.status).toBe(201);
+    expect(r.body.data.user.role).toBe('RECCE_EXECUTIVE');
+    expect(r.body.data.user.permissions).not.toContain('users:manage');
+  });
+
+  it('formatted and prefixed numbers are stored as the 10 national digits', async () => {
+    const r = await post('/register', { ...field, phone: '+91 98754 98745' });
+    expect(r.status).toBe(201);
+    expect(r.body.data.user.phone).toBe('9875498745');
+    expect((await User.findOne({ email: String(field.email) }).lean())!.phone).toBe('9875498745');
+  });
+
+  it('the formatted and the plain version of one number cannot both register', async () => {
+    expect((await post('/register', { ...field, phone: '9875498745' })).status).toBe(201);
+    const dup = await post('/register', { ...web, phone: '98754 98745' });
+    expect(dup.status).toBe(409);
+    expect((await post('/register', { ...web, phone: '+919875498745' })).status).toBe(409);
+    expect((await post('/register', { ...web, phone: '98754 9874' })).status).toBe(422);
+    expect((await post('/register', { ...web, phone: '98754 987455' })).status).toBe(422);
+  });
+
+  it('duplicate email and employee ID are still refused', async () => {
+    expect((await post('/register', field)).status).toBe(201);
+    expect((await post('/register', { ...field, phone: '9000000700', employeeId: 'NEW1' })).status).toBe(409);
+    expect((await post('/register', { ...field, email: 'other@adinn.test', phone: '9000000701' })).status).toBe(409);
+  });
+});
+
 describe('platform separation', () => {
   it('recce and vendor accounts cannot sign in on web; web roles cannot sign in on mobile', async () => {
     await post('/register', field);
@@ -235,7 +276,12 @@ describe('role card must match the registered role', () => {
     const recce: Record<string, unknown> = { ...field, authMethod: 'MPIN', password: undefined, mpin: '7391' };
     const vendor: Record<string, unknown> = { ...field, role: 'VENDOR', email: 'vendor@adinn.test', phone: '9000000500', employeeId: 'VEN1', authMethod: 'MPIN', password: undefined, mpin: '8264' };
     expect((await post('/register', recce)).status).toBe(201);
-    expect((await post('/register', vendor)).status).toBe(201);
+    // Vendors are no longer self-registered; an existing vendor account (created by the vendor onboarding flow) is stored directly.
+    expect((await post('/register', vendor)).status).toBe(422);
+    await User.create({
+      name: 'Vendor', email: String(vendor.email), phone: String(vendor.phone), employeeId: 'VEN1', role: 'VENDOR',
+      authMethod: 'MPIN', mpinHash: await bcrypt.hash('8264', 4),
+    });
     const asVendor = await post('/login', { identifier: recce.email, mpin: '7391', loginRole: 'VENDOR', platform: 'mobile' });
     expect(asVendor.status).toBe(404);
     expect(asVendor.body.error.code).toBe('USER_NOT_FOUND');

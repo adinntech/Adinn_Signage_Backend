@@ -23,10 +23,18 @@ export const employeeIdRule = z
   .trim()
   .regex(/^[A-Za-z0-9._-]{2,30}$/, 'Enter a valid employee ID')
   .transform((v) => v.toUpperCase());
+/** Display-only formatting ("98754 98745", "+91 98754 98745") is removed first; what is stored is always the 10 national digits. */
+export function normalizePhone(v: string): string {
+  const s = v.trim();
+  const m = /^\+91[\s-]*(.*)$/.exec(s);
+  const rest = m ? m[1]! : s;
+  // Only spaces are display formatting; any other symbol or letter stays and fails the 10-digit check below.
+  return rest.replace(/\s+/g, '');
+}
 export const phoneRule = z
   .string()
-  .trim()
-  .regex(/^\d{10}$/, 'Phone number must be exactly 10 digits');
+  .transform(normalizePhone)
+  .pipe(z.string().regex(/^\d{10}$/, 'Phone number must be exactly 10 digits'));
 
 /** A credential is either a password or a 4-digit MPIN, never both. */
 export const credentialShape = {
