@@ -55,6 +55,8 @@ const legSchema = new Schema(
     stayAmountOverride: Number,
     /** The trip dates were given by Operations (the recce schedule or an edit): food and stay follow the Recce cost rate settings. */
     scheduled: { type: Boolean, default: false },
+    /** Split off (2026-12-12): the rejected in-house line (`IN_HOUSE:<area>:<user>`) whose shops became this vendor area. */
+    splitFrom: String,
   },
   { _id: false },
 );

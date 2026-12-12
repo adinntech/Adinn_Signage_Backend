@@ -112,7 +112,9 @@ async function buildItems(projectId: string, body: z.infer<typeof submitBody>) {
       const key = `IN_HOUSE:${leg.key}:${p.userId}`;
       const was = prev.find((x) => x.key === key && (x.status === 'APPROVED' || x.status === 'PENDING_CMD') && sameShops(x.siteIds, p.siteIds));
       const own = parts.length === 1 ? null : was ? null : await personTrip(projectId, leg as LegDoc, p.siteIds, ctx!);
-      const nums = parts.length === 1
+      // One person on the whole area: the area's figures. One person left on their own shops (the rest was split off) with an
+      // approved line: it keeps its numbers, like a split area does.
+      const nums = parts.length === 1 && !(picks[0]!.siteIds?.length && was)
         ? { days: h.days, nights: h.nights, routeKm: r2(h.routeKm), travel: r2(h.fuel + h.bus), food: r2(h.food), stay: r2(h.stay), local: r2(h.local), other: r2(h.other), amount: r2(h.total) }
         : was
           ? { days: was.days, nights: was.nights, routeKm: was.routeKm, travel: was.travel, food: was.food, stay: was.stay, local: was.local, other: was.other, amount: was.amount, tripStart: was.tripStart ?? undefined, tripEnd: was.tripEnd ?? undefined }

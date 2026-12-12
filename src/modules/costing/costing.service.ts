@@ -124,7 +124,7 @@ export type LegDoc = {
   channel?: Channel | null; vendor?: Types.ObjectId | null; vendorName?: string | null; vendorRate?: number | null; cardRate?: number | null; cardFarRate?: number | null;
   vendorOther?: number | null; tripStart?: string | null; tripEnd?: string | null; clientsShared?: number | null; otherAmount?: number | null; clustered?: boolean | null; autoSelected?: boolean | null;
   transport?: Transport | null; busClass?: BusClass | null; transportReason?: string | null; stayOverride?: boolean | null; stayReason?: string | null;
-  stayAmountOverride?: number | null; scheduled?: boolean | null;
+  stayAmountOverride?: number | null; scheduled?: boolean | null; splitFrom?: string | null;
 };
 export const legInput = (l: LegDoc): LegInput => ({
   shops: l.shops, distanceKm: l.distanceKm ?? 0, routeKm: l.routeKm, tripStart: l.tripStart, tripEnd: l.tripEnd, clientsShared: l.clientsShared ?? 1,
@@ -1203,6 +1203,62 @@ export async function editPlanShops(projectId: string, body: z.infer<typeof edit
   return getPlan(projectId);
 }
 
+export const splitShareBody = z.object({
+  /** The rejected in-house line whose shops go to the vendor: `IN_HOUSE:<area>:<user>`. */
+  lineKey: z.string().trim().min(1).max(200),
+  vendorId: z.string().regex(/^([a-f\d]{24}|zoho:\d{10,25})$/i, 'Invalid vendor'),
+});
+
+/**
+ * Reassign (2026-12-12): a shared in-house area where one person's line was rejected and the others are approved or waiting.
+ * A vendor takes whole areas only, so the rejected person's shops become a new area ("<area> · part N") given to the vendor.
+ * The other people keep their own shops, so their lines (and approvals) stay as they are; the new area waits for the Head.
+ */
+export async function splitShareToVendor(projectId: string, body: z.infer<typeof splitShareBody>, actor: Actor) {
+  const plan = await loadEditable(projectId, actor, false);
+  const latest = await PlanVersion.findOne({ project: projectId }).sort({ versionNo: -1 }).select('items').lean();
+  const item = ((latest?.items ?? []) as PlanItem[]).find((i) => i.key === body.lineKey);
+  if (!item || item.status !== 'REJECTED' || item.kind !== 'IN_HOUSE') throw AppError.conflict('Only a rejected in-house share can be given to a vendor this way');
+  const leg = plan.legs.find((l) => l.key === item.legKey);
+  if (!leg || leg.channel !== 'IN_HOUSE') throw AppError.conflict('That area is no longer an in-house area of the plan');
+  if (plan.legs.some((l) => (l as LegDoc).splitFrom === body.lineKey)) throw AppError.conflict('This share is already a separate area. Change its vendor there');
+  const share = item.siteIds.map(String);
+  const inLeg = new Set((await Site.find(legShopFilter(projectId, leg as LegDoc)).select('_id').lean()).map((s) => String(s._id)));
+  const moving = share.filter((id) => inLeg.has(id));
+  if (!moving.length) throw AppError.conflict('The shops of this share are no longer in the area');
+  if (moving.length >= inLeg.size) throw AppError.conflict(`This share is the whole of ${leg.name}. Give the area to the vendor with Reassign`);
+  const id = body.vendorId.startsWith('zoho:') ? String((await adoptZohoVendor(body.vendorId.slice(5), actor))._id) : body.vendorId;
+  const v = await Vendor.findOne({ _id: id, deletedAt: null }).select('name status zohoContactId ratePerShop farRatePerShop').lean();
+  if (!v) throw AppError.notFound('Vendor not found');
+  await withOwnPrices([v]);
+  if (v.status !== 'ACTIVE') throw AppError.conflict(`${v.name} is not an active vendor`);
+  if (v.ratePerShop == null) throw AppError.conflict(`Add ${v.name}'s cost in Vendors with cost first`);
+  let n = 2;
+  while (plan.legs.some((l) => l.key === `${leg.key}-p${n}`)) n += 1;
+  const key = `${leg.key}-p${n}`;
+  // An area matched by district becomes an area of its own shops first, so the moved shops leave it.
+  if (!leg.clustered) {
+    await Site.updateMany({ _id: { $in: [...inLeg].filter((x) => !moving.includes(x)).map((x) => new Types.ObjectId(x)) } }, { $set: { planArea: leg.key } });
+    leg.set({ clustered: true });
+  }
+  await Site.updateMany({ _id: { $in: moving.map((x) => new Types.ObjectId(x)) }, project: projectId }, { $set: { planArea: key } });
+  leg.set({ shops: leg.shops - moving.length });
+  plan.legs.push({
+    key, name: `${leg.name} · part ${n}`, district: leg.district, shops: moving.length, distanceKm: leg.distanceKm, deadline: leg.deadline,
+    tripStart: leg.tripStart, tripEnd: leg.tripEnd, clustered: true, clientsShared: leg.clientsShared ?? 1,
+    channel: 'VENDOR', vendor: v._id, vendorName: v.name, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null, autoSelected: false, splitFrom: body.lineKey,
+  } as never);
+  plan.set({ updatedBy: actor.id });
+  reopen(plan);
+  await plan.save();
+  await recordAudit({
+    actor, action: 'PLAN_SPLIT_TO_VENDOR', entity: 'CostPlan', entityId: plan._id, project: projectId,
+    changes: [{ field: `${leg.name}: ${item.employeeName ?? 'rejected share'}`, oldValue: `${moving.length} shop(s) in-house`, newValue: `${key} · Vendor: ${v.name}` }],
+    reason: 'Rejected share given to a vendor as a new area',
+  });
+  return getPlan(projectId);
+}
+
 export const chooseBody = z.object({ areaKey: z.string().trim().min(1).max(120), channel: z.enum(CHANNELS), vendorId: z.string().regex(/^([a-f\d]{24}|zoho:\d{10,25})$/i, 'Invalid vendor').optional() });
 
 /** Operations picks who does one area (the in-house team or a given vendor) after seeing the comparison. */
@@ -1221,6 +1277,7 @@ export async function chooseArea(projectId: string, body: z.infer<typeof chooseB
     if (!v) throw AppError.notFound('Vendor not found');
     await withOwnPrices([v]);
     if (v.status !== 'ACTIVE') throw AppError.conflict(`${v.name} is not an active vendor`);
+    if (v.ratePerShop == null) throw AppError.conflict(`Add ${v.name}'s cost in Vendors with cost first`);
     leg.set({ channel: 'VENDOR', vendor: v._id, vendorName: v.name, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null, autoSelected: false });
   } else {
     leg.set({ channel: 'IN_HOUSE', vendor: null, vendorName: null, cardRate: null, cardFarRate: null, autoSelected: false });
@@ -1253,11 +1310,19 @@ export async function lockedLines(projectId: string) {
  * The recce engine's list for one area, for reassigning a rejected line: the in-house cost and every active vendor with a
  * price, priced the same way the plan prices them. Vendors that work in the area first, then the nearest, then the cheapest.
  */
-export async function legOptions(projectId: string, legKey: string) {
+export const legOptionsQuery = z.object({
+  /** Manual choice: every active vendor (no Zoho or rate card needed; no 40 limit). */
+  all: z.enum(['1', 'true']).optional(),
+  /** Price for this many shops (one person's share of a split area) instead of the whole area. */
+  shops: z.coerce.number().int().min(1).max(3000).optional(),
+});
+export async function legOptions(projectId: string, legKey: string, q: z.infer<typeof legOptionsQuery> = {}) {
   await requireProject(projectId);
   const plan = await CostPlan.findOne({ project: projectId }).lean();
-  const leg = plan?.legs.find((l) => l.key === legKey) as LegDoc | undefined;
-  if (!plan || !leg) throw AppError.notFound('That area is not in the plan');
+  const found = plan?.legs.find((l) => l.key === legKey) as LegDoc | undefined;
+  if (!plan || !found) throw AppError.notFound('That area is not in the plan');
+  const leg: LegDoc = q.shops ? { ...found, shops: Math.min(q.shops, found.shops) } : found;
+  const all = !!q.all;
   const rates = plan.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
   const inHouse = calculateLeg(await legCalcInput({ ...leg, channel: 'IN_HOUSE' }), rates).inHouse;
   const sites = await Site.find(legShopFilter(projectId, leg)).select('lat lng district location').lean();
@@ -1266,13 +1331,19 @@ export async function legOptions(projectId: string, legKey: string) {
   const towns = [leg.district, leg.name, ...sites.map((s) => s.district), ...sites.map((s) => s.location)].filter((x): x is string => !!x);
   const vendors = (await Vendor.find({ status: 'ACTIVE', deletedAt: null }).select('name district serviceAreas address ratePerShop farRatePerShop availability zohoContactId lat lng').lean());
   await withOwnPrices(vendors);
+  // Only vendors with a cost added in "Vendors with cost". An increase above the company rate counts only once approved;
+  // till then the tag says so (the saved price stays as it was).
+  const zohoIds = vendors.map((v) => v.zohoContactId).filter((x): x is string => !!x);
+  const approvalOf = new Map<string, string>();
+  if (zohoIds.length) for (const a of await VendorRateApproval.find({ zohoContactId: { $in: zohoIds } }).sort({ createdAt: 1 }).select('zohoContactId status').lean()) if (a.status !== 'REPLACED') approvalOf.set(a.zohoContactId, a.status);
+  const rateTag = (id?: string | null) => { const a = id ? approvalOf.get(id) : undefined; return a === 'PENDING' ? 'Increase waiting approval' : a === 'NOT_APPROVED' ? 'Increase rejected' : ''; };
   const list = [];
-  for (const v of vendors.filter((x) => !!x.zohoContactId && x.ratePerShop != null)) {
+  for (const v of vendors.filter((x) => x.ratePerShop != null && (all || !!x.zohoContactId))) {
     const c = calculateLeg(await legCalcInput({ ...leg, channel: 'VENDOR', vendorRate: null, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null }), rates).vendor;
     const local = towns.some((t) => sameName(v.district, t));
     const covers = local || (v.serviceAreas ?? []).some((a) => towns.some((t) => sameName(a, t)));
     const nearKm = centre && hasCoords(v) ? Math.round(haversineKm(centre, { lat: v.lat as number, lng: v.lng as number }) * ROAD_FACTOR) : null;
-    list.push({ vendorId: String(v._id), name: v.name, place: v.district ?? null, covers, nearKm, busy: v.availability === 'BUSY', perShopRate: c.perShopRate, total: c.total, perShop: c.perShop });
+    list.push({ vendorId: String(v._id), name: v.name, place: v.district ?? null, covers, nearKm, busy: v.availability === 'BUSY', perShopRate: c.perShopRate, total: c.total, perShop: c.perShop, hasRate: v.ratePerShop != null, rateTag: rateTag(v.zohoContactId), serviceAreas: (v.serviceAreas ?? []).slice(0, 8) });
   }
   list.sort((a, b) => Number(b.covers) - Number(a.covers) || (a.nearKm ?? 1e9) - (b.nearKm ?? 1e9) || a.total - b.total);
   const lowest = [...list].sort((a, b) => a.total - b.total)[0]?.vendorId;
@@ -1283,7 +1354,7 @@ export async function legOptions(projectId: string, legKey: string) {
     inHouse: { total: inHouse.total, perShop: inHouse.perShop, days: inHouse.days, nights: inHouse.nights },
     // Same rule as the engine: the cheaper of the in-house team and the best vendor.
     recommended: best && best.total < inHouse.total ? { channel: 'VENDOR' as const, vendorId: best.vendorId } : { channel: 'IN_HOUSE' as const, vendorId: null },
-    vendors: list.slice(0, 40).map((o) => ({ ...o, tags: [o.covers ? 'Works in this area' : '', o.vendorId === nearest ? 'Nearest' : '', o.vendorId === lowest ? 'Lowest cost' : '', o.busy ? 'Busy' : ''].filter(Boolean) })),
+    vendors: (all ? list : list.slice(0, 40)).map((o) => ({ ...o, tags: [o.covers ? 'Works in this area' : '', o.vendorId === nearest ? 'Nearest' : '', o.vendorId === lowest ? 'Lowest cost' : '', o.busy ? 'Busy' : '', o.rateTag].filter(Boolean) })),
   };
 }
 
