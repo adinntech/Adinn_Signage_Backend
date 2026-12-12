@@ -1,0 +1,305 @@
+import { Types } from 'mongoose';
+import { z } from 'zod';
+import { AppError } from '../../common/errors';
+import { assertProjectAccess } from '../../common/project-access';
+import { objectId, type Actor } from '../../common/query';
+import { recordAudit } from '../audit/audit.service';
+import { Project } from '../projects/project.model';
+import { CLOSED_PROJECT } from '../recce-review/recceReview.common';
+import { mineFilter, mySite } from '../recce-review/recceReview.field';
+import { RecceSubmission } from '../recce-review/recceReview.model';
+import { correctionScope, pendingUnitRework } from '../recce-review/recceReview.units';
+import { Site } from '../sites/site.model';
+import { User } from '../users/user.model';
+import { Vendor } from '../vendors/vendor.model';
+import { ProjectLifecycle, ProjectWorkSession, UploadIntent, type Lifecycle, type SessionState } from './lifecycle.model';
+
+type Channel = 'VENDOR' | 'IN_HOUSE';
+const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
+const SUBMITTED_CLASS = ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'];
+export const INTENT_TTL_MS = 7 * 24 * 3600 * 1000;
+
+/* ------------------------------------------------ validators ------------------------------------------------ */
+
+const key = z.string().trim().min(8).max(80);
+export const projectParam = z.object({ projectId: objectId });
+export const startBody = z.object({
+  idempotencyKey: key,
+  gps: z.object({
+    lat: z.number().min(-90).max(90),
+    lng: z.number().min(-180).max(180),
+    accuracy: z.number().min(0).max(100000),
+    deviceTime: z.coerce.date().optional(),
+  }).strict(),
+}).strict();
+export const endBody = z.object({ idempotencyKey: key }).strict();
+export const intentBody = z.object({ clientIds: z.array(z.string().trim().min(8).max(80)).min(1).max(50) }).strict();
+
+/* ------------------------------------------------ what the person owns ------------------------------------------------ */
+
+type Ev = {
+  channel: Channel; ids: string[]; unclaimed: number; projectClosed: boolean;
+  counts: { assigned: number; submitted: number; approved: number; pending: number; rework: number; unclaimed: number };
+  hasRework: boolean; allSubmitted: boolean;
+};
+
+/** One shop of the person: 'DONE' (submitted, under review or approved with nothing open), 'REWORK' or 'PENDING'. */
+function shopClass(sub: any): { cls: 'DONE' | 'REWORK' | 'PENDING'; approved: boolean } {
+  if (!sub) return { cls: 'PENDING', approved: false };
+  const rework = sub.status === 'REWORK_REQUIRED' || sub.status === 'REJECTED' || (sub.reworks ?? []).some((r: any) => r.status === 'OPEN') || !!correctionScope(sub) || !!pendingUnitRework(sub);
+  if (rework) return { cls: 'REWORK', approved: false };
+  const draft = (sub.photos ?? []).some((p: any) => p.state === 'DRAFT');
+  if (SUBMITTED_CLASS.includes(sub.status) && !draft) return { cls: 'DONE', approved: sub.status === 'APPROVED' };
+  return { cls: 'PENDING', approved: false };
+}
+
+/** Everything is read from the database: the shops currently given to this person (assignedTo = them) and what became of each. */
+async function evaluate(userId: string, role: string, projectId: string): Promise<Ev> {
+  const actor: Actor = { id: userId, role };
+  const { $or: _drop, ...base } = (await mineFilter(actor)) as Record<string, unknown>;
+  const channel: Channel = role === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE';
+  const mine = await Site.find({ ...base, project: oid(projectId), assignedTo: oid(userId) }).select('_id').lean();
+  const unclaimed = role === 'VENDOR' ? await Site.countDocuments({ ...base, project: oid(projectId), assignedTo: null }) : 0;
+  const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('status').lean();
+  const subs = mine.length ? await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) } }).lean() : [];
+  const bySite = new Map(subs.map((s) => [String(s.site), s]));
+  let done = 0, approved = 0, rework = 0, pending = 0;
+  for (const s of mine) {
+    const c = shopClass(bySite.get(String(s._id)));
+    if (c.cls === 'DONE') { done++; if (c.approved) approved++; } else if (c.cls === 'REWORK') rework++; else pending++;
+  }
+  return {
+    channel, ids: mine.map((s) => String(s._id)).sort(), unclaimed, projectClosed: !project || CLOSED_PROJECT.includes(String(project.status)),
+    counts: { assigned: mine.length, submitted: done, approved, pending, rework, unclaimed },
+    hasRework: rework > 0, allSubmitted: mine.length > 0 && done === mine.length,
+  };
+}
+
+async function recordFor(userId: string, projectId: string, ev: Ev, vendor: unknown) {
+  return ProjectLifecycle.findOneAndUpdate(
+    { project: oid(projectId), assignee: oid(userId), channel: ev.channel },
+    { $setOnInsert: { project: oid(projectId), assignee: oid(userId), channel: ev.channel, vendor: vendor ?? null, lifecycle: 'ACTIVE', sessionState: 'NOT_STARTED', scopeSiteIds: ev.ids.map(oid), transitions: [{ at: new Date(), kind: 'CREATED', to: 'ACTIVE' }] } },
+    { upsert: true, new: true, setDefaultsOnInsert: true },
+  );
+}
+
+const sameIds = (a: Types.ObjectId[], b: string[]) => a.length === b.length && [...a.map(String)].sort().every((x, i) => x === b[i]);
+
+/**
+ * Moves the stored state to what the database says now (new shop, rework, removed shop). Never starts or ends a session.
+ * Returns the fresh document. One compare-and-set; losing the race just means somebody else already did the same.
+ */
+async function reconcile(rec: any, ev: Ev) {
+  let lifecycle: Lifecycle = rec.lifecycle;
+  let session: SessionState = rec.sessionState;
+  let kind = '';
+  const added = ev.ids.filter((id) => !rec.scopeSiteIds.map(String).includes(id));
+  if (rec.lifecycle === 'COMPLETED') {
+    if (added.length) { lifecycle = 'ACTIVE'; session = 'NOT_STARTED'; kind = 'REOPENED_NEW_SHOP'; }
+    else if (ev.hasRework) { lifecycle = 'REWORK_REQUIRED'; kind = 'REOPENED_REWORK'; }
+    else if (!ev.allSubmitted) { lifecycle = 'ACTIVE'; kind = 'REOPENED_SCOPE'; }
+  } else {
+    const next: Lifecycle = ev.hasRework ? 'REWORK_REQUIRED' : 'ACTIVE';
+    if (next !== lifecycle) { lifecycle = next; kind = next === 'REWORK_REQUIRED' ? 'REWORK_ASSIGNED' : 'REWORK_CLEARED'; }
+  }
+  if (!kind && sameIds(rec.scopeSiteIds, ev.ids)) return rec;
+  const set: Record<string, unknown> = { lifecycle, sessionState: session, scopeSiteIds: ev.ids.map(oid) };
+  if (rec.lifecycle === 'COMPLETED' && lifecycle !== 'COMPLETED') { set.completedAt = null; set.completedBy = null; }
+  const push = kind ? { transitions: { $each: [{ at: new Date(), kind, from: rec.lifecycle, to: lifecycle }], $slice: -200 } } : undefined;
+  const out = await ProjectLifecycle.findOneAndUpdate({ _id: rec._id, rev: rec.rev }, { $set: set, $inc: { rev: 1 }, ...(push ? { $push: push } : {}) }, { new: true });
+  return out ?? (await ProjectLifecycle.findById(rec._id)) ?? rec;
+}
+
+async function userOf(userId: string, role?: string) {
+  const u = await User.findOne({ _id: userId, isActive: true, deletedAt: null }).select('role vendorId name').lean();
+  if (!u || (role && u.role !== role)) throw AppError.notFound('Project not found');
+  return u;
+}
+
+/** Used by the write gate and the shop views: recalculates one person's record (no-op without a record). */
+export async function reconcileFor(userId: string, projectId: string, channel: Channel) {
+  const rec = await ProjectLifecycle.findOne({ project: oid(projectId), assignee: oid(userId), channel });
+  if (!rec) return;
+  const u = await userOf(userId);
+  await reconcile(rec, await evaluate(userId, u.role, projectId));
+}
+
+/* ------------------------------------------------ the view ------------------------------------------------ */
+
+function view(rec: any, ev: Ev, active: any | null) {
+  const completed = rec.lifecycle === 'COMPLETED';
+  const inProgress = rec.sessionState === 'IN_PROGRESS';
+  const canStart = !completed && !inProgress && !ev.projectClosed && (ev.counts.assigned > 0 || ev.counts.unclaimed > 0);
+  const canEnd = inProgress;
+  const canCompleteEnd = inProgress && !completed && !ev.projectClosed && ev.allSubmitted;
+  return {
+    projectId: String(rec.project),
+    lifecycle: rec.lifecycle as Lifecycle,
+    sessionState: rec.sessionState as SessionState,
+    canStart, canEnd, canCompleteEnd,
+    /** What the bottom button shows: null (hidden / disabled), END, or COMPLETE_END. */
+    bottomAction: !inProgress ? null : canCompleteEnd ? 'COMPLETE_END' : 'END',
+    editable: inProgress && !completed,
+    readOnlyReason: inProgress && !completed ? null : completed ? 'PROJECT_COMPLETED' : 'PROJECT_NOT_STARTED',
+    counts: ev.counts,
+    activeSession: active ? { id: String(active._id), startedAt: active.startedAt, startFlags: active.startGps?.flags ?? [] } : null,
+    startedAt: rec.startedAt ?? null, endedAt: rec.endedAt ?? null, completedAt: rec.completedAt ?? null, rev: rec.rev,
+  };
+}
+
+const activeOf = (rec: any) => (rec.activeSession ? ProjectWorkSession.findById(rec.activeSession).lean() : null);
+
+async function ownRecord(actor: Actor, projectId: string) {
+  const u = await userOf(actor.id, actor.role);
+  const ev = await evaluate(actor.id, actor.role, projectId);
+  // The project must be one of this login's projects (a shop of it is assigned to the person, or an unassigned shop of their vendor).
+  if (!ev.counts.assigned && !ev.counts.unclaimed) throw AppError.notFound('Project not found');
+  let rec = await recordFor(actor.id, projectId, ev, u.vendorId);
+  rec = await reconcile(rec, ev);
+  return { rec, ev };
+}
+
+/** The person's own state on one project (recalculated from the database). */
+export async function myLifecycle(actor: Actor, projectId: string) {
+  const { rec, ev } = await ownRecord(actor, projectId);
+  return view(rec, ev, await activeOf(rec));
+}
+
+/** All of the person's projects at once (one call for the whole project list). */
+export async function myLifecycles(actor: Actor) {
+  const { $or: _drop, ...base } = (await mineFilter(actor)) as Record<string, unknown>;
+  const ids = (await Site.distinct('project', { ...base, assignedTo: oid(actor.id) })).map(String);
+  const more = actor.role === 'VENDOR' ? (await Site.distinct('project', { ...base, assignedTo: null })).map(String) : [];
+  const out = [];
+  for (const id of [...new Set([...ids, ...more])]) out.push(await myLifecycle(actor, id).catch(() => null));
+  return out.filter(Boolean);
+}
+
+/* ------------------------------------------------ start / end / complete & end ------------------------------------------------ */
+
+const audit = (actor: Actor, project: string, action: string, id: unknown, reason?: string) =>
+  recordAudit({ actor, action, entity: 'ProjectLifecycle', entityId: String(id), project: oid(project), reason }).catch(() => undefined);
+
+export async function startProject(actor: Actor, projectId: string, input: z.infer<typeof startBody>) {
+  const { rec: r0, ev } = await ownRecord(actor, projectId);
+  const replay = await ProjectWorkSession.findOne({ assignee: oid(actor.id), startKey: input.idempotencyKey }).lean();
+  if (replay) {
+    if (String(replay.project) !== projectId) throw AppError.conflict('This request key was already used for another project');
+    return view(r0, ev, await activeOf(r0));
+  }
+  if (r0.lifecycle === 'COMPLETED') throw new AppError(409, 'PROJECT_COMPLETED', 'You have completed this project. It cannot be started again.');
+  if (r0.sessionState === 'IN_PROGRESS') return view(r0, ev, await activeOf(r0)); // already started (second tap, second phone)
+  if (ev.projectClosed) throw AppError.conflict('This project is closed');
+  if (!ev.counts.assigned && !ev.counts.unclaimed) throw AppError.conflict('No shops are assigned to you in this project');
+
+  const flags: string[] = [];
+  if (input.gps.lat === 0 && input.gps.lng === 0) throw new AppError(422, 'GPS_REQUIRED', 'A valid location is needed to start. Turn on location and try again.');
+  if (input.gps.accuracy > 50) flags.push('UNVERIFIED'); // the rule the photos already use
+  if (input.gps.accuracy > 200) flags.push('WEAK');
+  const sid = new Types.ObjectId();
+  try {
+    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey });
+  } catch (e) {
+    if ((e as { code?: number }).code === 11000) return myLifecycle(actor, projectId); // the same request arrived twice at once
+    throw e;
+  }
+  const now = new Date();
+  const won = await ProjectLifecycle.findOneAndUpdate(
+    { _id: r0._id, rev: r0.rev, sessionState: { $ne: 'IN_PROGRESS' }, lifecycle: { $ne: 'COMPLETED' } },
+    { $set: { sessionState: 'IN_PROGRESS', activeSession: sid, lastSession: sid, startedAt: now }, $inc: { rev: 1 }, $push: { transitions: { $each: [{ at: now, kind: 'STARTED', from: r0.sessionState, to: 'IN_PROGRESS', by: oid(actor.id) }], $slice: -200 } } },
+    { new: true },
+  );
+  if (!won) {
+    await ProjectWorkSession.deleteOne({ _id: sid });
+    const now2 = await ProjectLifecycle.findById(r0._id);
+    if (now2?.sessionState === 'IN_PROGRESS') return myLifecycle(actor, projectId);
+    throw new AppError(409, 'STALE_LIFECYCLE', 'The project changed. Refresh and try again.');
+  }
+  await audit(actor, projectId, 'PROJECT_STARTED', r0._id);
+  return view(won, ev, await activeOf(won));
+}
+
+async function closeSession(actor: Actor, projectId: string, input: z.infer<typeof endBody>, kind: 'END' | 'COMPLETE_END') {
+  const { rec: r0, ev } = await ownRecord(actor, projectId);
+  const replay = await ProjectWorkSession.findOne({ assignee: oid(actor.id), project: oid(projectId), endKey: input.idempotencyKey }).lean();
+  if (replay) return view(r0, ev, await activeOf(r0));
+  if (r0.sessionState !== 'IN_PROGRESS' || !r0.activeSession) throw new AppError(409, 'NO_ACTIVE_SESSION', 'There is no active session to end. Start the project first.');
+  if (kind === 'COMPLETE_END' && !(ev.allSubmitted && !ev.projectClosed)) {
+    throw new AppError(409, 'NOT_ELIGIBLE', 'Some of your shops are not finished yet, so the project cannot be completed. Use End instead.', ev.counts);
+  }
+  const now = new Date();
+  const set: Record<string, unknown> = { sessionState: 'ENDED', activeSession: null, endedAt: now };
+  if (kind === 'COMPLETE_END') Object.assign(set, { lifecycle: 'COMPLETED', completedAt: now, completedBy: oid(actor.id) });
+  const won = await ProjectLifecycle.findOneAndUpdate(
+    { _id: r0._id, rev: r0.rev, sessionState: 'IN_PROGRESS', activeSession: r0.activeSession },
+    { $set: set, $inc: { rev: 1 }, $push: { transitions: { $each: [{ at: now, kind: kind === 'COMPLETE_END' ? 'COMPLETED' : 'ENDED', from: r0.lifecycle, to: kind === 'COMPLETE_END' ? 'COMPLETED' : r0.lifecycle, by: oid(actor.id) }], $slice: -200 } } },
+    { new: true },
+  );
+  if (!won) {
+    const again = await ProjectWorkSession.findOne({ assignee: oid(actor.id), endKey: input.idempotencyKey }).lean();
+    if (again) return myLifecycle(actor, projectId);
+    throw new AppError(409, 'STALE_LIFECYCLE', 'The project changed. Refresh and try again.');
+  }
+  await ProjectWorkSession.updateOne({ _id: r0.activeSession, endedAt: null }, { $set: { endedAt: now, endedBy: oid(actor.id), endKind: kind, endKey: input.idempotencyKey, endSummary: ev.counts } });
+  if (kind === 'COMPLETE_END') {
+    // A shop may have been given to the person while the request ran: look again, and undo the completion if it no longer holds.
+    const after = await evaluate(actor.id, actor.role, projectId);
+    if (!after.allSubmitted) {
+      await ProjectLifecycle.updateOne({ _id: r0._id }, { $set: { lifecycle: 'ACTIVE', sessionState: 'IN_PROGRESS', activeSession: r0.activeSession, completedAt: null, completedBy: null, endedAt: null }, $inc: { rev: 1 } });
+      await ProjectWorkSession.updateOne({ _id: r0.activeSession }, { $set: { endedAt: null, endedBy: null, endKind: null, endKey: null, endSummary: null } });
+      throw new AppError(409, 'NOT_ELIGIBLE', 'A shop was added to your list, so the project is not complete yet.', after.counts);
+    }
+  }
+  await audit(actor, projectId, kind === 'COMPLETE_END' ? 'PROJECT_COMPLETED' : 'PROJECT_ENDED', r0._id);
+  return myLifecycle(actor, projectId);
+}
+export const endProject = (actor: Actor, projectId: string, input: z.infer<typeof endBody>) => closeSession(actor, projectId, input, 'END');
+export const completeAndEnd = (actor: Actor, projectId: string, input: z.infer<typeof endBody>) => closeSession(actor, projectId, input, 'COMPLETE_END');
+
+/* ------------------------------------------------ upload intents ------------------------------------------------ */
+
+/** While the session is active the phone asks for permission to upload each captured photo later (after End) if it has to. */
+export async function createIntents(actor: Actor, siteId: string, clientIds: string[]) {
+  const site = await mySite(actor, siteId);
+  const rec = await ProjectLifecycle.findOne({ project: site.project, assignee: oid(actor.id), channel: site.channel }).select('sessionState activeSession').lean();
+  if (rec?.sessionState !== 'IN_PROGRESS' || !rec.activeSession) throw new AppError(409, 'PROJECT_NOT_STARTED', 'Start this project first.');
+  const expiresAt = new Date(Date.now() + INTENT_TTL_MS);
+  for (const clientId of new Set(clientIds)) {
+    await UploadIntent.updateOne({ user: oid(actor.id), site: site._id, clientId }, { $setOnInsert: { project: site.project, session: rec.activeSession, expiresAt } }, { upsert: true });
+  }
+  return { accepted: new Set(clientIds).size, expiresAt };
+}
+
+/* ------------------------------------------------ web (read only) ------------------------------------------------ */
+
+/** Every person who works on the project, each with their own state, counts and Start / End history. */
+export async function reviewLifecycles(actor: Actor, projectId: string) {
+  await assertProjectAccess(actor, projectId);
+  const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('code name').lean();
+  if (!project) throw AppError.notFound('Project not found');
+  const people = new Map<string, Channel>();
+  for (const s of await Site.find({ project: oid(projectId), deletedAt: null, assignedTo: { $ne: null } }).select('assignedTo channel').lean()) people.set(String(s.assignedTo), (s.channel as Channel) ?? 'IN_HOUSE');
+  for (const r of await ProjectLifecycle.find({ project: oid(projectId) }).select('assignee channel').lean()) people.set(String(r.assignee), r.channel as Channel);
+  const users = new Map((await User.find({ _id: { $in: [...people.keys()] } }).select('name role vendorId').lean()).map((u) => [String(u._id), u]));
+  const vendors = new Map((await Vendor.find({ _id: { $in: [...users.values()].map((u) => u.vendorId).filter(Boolean) } }).select('name').lean()).map((v) => [String(v._id), v.name]));
+  const items = [];
+  for (const [uid] of people) {
+    const u = users.get(uid);
+    if (!u || (u.role !== 'VENDOR' && u.role !== 'RECCE_EXECUTIVE')) continue;
+    let ev: Ev;
+    try { ev = await evaluate(uid, u.role, projectId); } catch { continue; }
+    if (!ev.counts.assigned && !(await ProjectLifecycle.exists({ project: oid(projectId), assignee: oid(uid) }))) continue;
+    let rec: any = await ProjectLifecycle.findOne({ project: oid(projectId), assignee: oid(uid), channel: ev.channel });
+    if (rec) rec = await reconcile(rec, ev);
+    const sessions = rec ? await ProjectWorkSession.find({ lifecycle: rec._id }).sort({ startedAt: -1 }).limit(20).lean() : [];
+    const names = new Map((await User.find({ _id: { $in: [...sessions.flatMap((s) => [s.startedBy, s.endedBy]), rec?.completedBy].filter(Boolean) } }).select('name').lean()).map((x) => [String(x._id), x.name]));
+    items.push({
+      assignee: { id: uid, name: u.name, role: u.role }, channel: ev.channel, vendorName: u.vendorId ? (vendors.get(String(u.vendorId)) ?? null) : null,
+      lifecycle: rec?.lifecycle ?? 'ACTIVE', sessionState: rec?.sessionState ?? 'NOT_STARTED', counts: ev.counts,
+      startedAt: rec?.startedAt ?? null, endedAt: rec?.endedAt ?? null, completedAt: rec?.completedAt ?? null, completedBy: rec?.completedBy ? (names.get(String(rec.completedBy)) ?? null) : null,
+      sessions: sessions.map((s) => ({ id: String(s._id), startedAt: s.startedAt, startedBy: names.get(String(s.startedBy)) ?? null, startGps: s.startGps, endedAt: s.endedAt, endedBy: s.endedBy ? (names.get(String(s.endedBy)) ?? null) : null, endKind: s.endKind, endSummary: s.endSummary })),
+    });
+  }
+  items.sort((a, b) => a.assignee.name.localeCompare(b.assignee.name));
+  return { project: { id: projectId, code: project.code, name: project.name }, items };
+}

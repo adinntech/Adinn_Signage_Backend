@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
 import { assertContactConfirmed, contactBlocks } from '../shop-contact/shopContact.service';
+import { assertSessionForWrite, claimUnassignedSite, consumeIntents, sessionStatus } from '../project-lifecycle/lifecycle.gate';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
 import { escapeRegex, objectId, pageMeta, type Actor } from '../../common/query';
@@ -197,6 +198,13 @@ export async function mySite(actor: Actor, siteId: string) {
   return site;
 }
 
+/** A shop of this login for a CHANGE: the project work session must be active (Start pressed), unless the request carries upload intents. */
+export async function mySiteWrite(actor: Actor, siteId: string, clientIds?: string[]) {
+  const site = await mySite(actor, siteId);
+  await assertSessionForWrite(actor, site, clientIds);
+  return site;
+}
+
 async function projectOf(id: Types.ObjectId) {
   const p = await Project.findOne({ _id: id, deletedAt: null }).select('code name client clientDetails status requirementType targetDate').lean();
   if (!p) throw AppError.notFound('Project not found');
@@ -214,10 +222,12 @@ export async function ensureSubmission(actor: Actor, site: Awaited<ReturnType<ty
       await found.save();
       await logEvent(actor, { submission: found._id, project: found.project, site: site._id, type: 'ASSIGNMENT_REASSIGNED', changes: [{ field: 'assignee', oldValue: before, newValue: actor.id }], visibility: 'REVIEW' });
     }
+    await claimUnassignedSite(actor, site as never); // a vendor login writing to an unassigned shop of their company takes it (atomic)
     return found;
   }
   // A shop not started yet: the current assignee must have confirmed the shop contact first (shops already started are never blocked).
   await assertContactConfirmed(site as never);
+  await claimUnassignedSite(actor, site as never); // a vendor login writing to an unassigned shop of their company takes it (atomic)
   try {
     const created = await RecceSubmission.create({
       project: site.project, site: site._id, assignee: actor.id, channel: site.channel, vendor: site.vendor, mediaItems: mergeFieldItems([], seedItems(site)), startedAt: new Date(),
@@ -324,7 +334,7 @@ function correctionBlock(sub: unknown) {
 
 export async function shopDetail(actor: Actor, siteId: string) {
   const site = await mySite(actor, siteId);
-  const [project, cfg, sub] = await Promise.all([projectOf(site.project), getConfig(), RecceSubmission.findOne({ site: site._id }).select('+boardDetails').lean()]);
+  const [project, cfg, sub, session] = await Promise.all([projectOf(site.project), getConfig(), RecceSubmission.findOne({ site: site._id }).select('+boardDetails').lean(), sessionStatus(actor.id, site)]);
   // const items: MediaItem[] = sub?.mediaItems?.length ? flatItems(sub.mediaItems) : seedItems(site);
   // Stored lines use `mediaKey` (unit record); the app reads `key`, so they always go through flatItems.
   const items: MediaItem[] = sub ? flatItems(sub.mediaItems as never) : seedItems(site);
@@ -354,7 +364,9 @@ export async function shopDetail(actor: Actor, siteId: string) {
     correction: correctionBlock(sub),
     // Shop contact verification (additive; `editable` keeps its meaning): a shop not started stays locked until the contact is confirmed.
     contact: (await contactBlocks([site as never], new Set(sub ? [String(site._id)] : []))).get(String(site._id)) ?? null,
-    submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: !sub || ((EDITABLE as string[]).includes(sub.status) && !scopeLocksShop(sub as never)), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
+    // Project work session (additive): while it is not active the shop is read only for this login (the backend refuses every change).
+    session: { active: session.active, reason: session.reason },
+    submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: session.active && (!sub || ((EDITABLE as string[]).includes(sub.status) && !scopeLocksShop(sub as never))), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
     // `units` (additive): each physical board's own size / installation / answers, so the phone keeps "Different installations" after a save.
     mediaItems: items.map((i) => ({ ...presentItem(i), ...(i.units?.length ? { units: i.units.map((u) => ({ key: u.key, unitNo: u.unitNo, width: u.width ?? null, height: u.height ?? null, unit: u.unit ?? 'FT', installationType: u.installationType ?? null, answers: u.answers ?? [], notes: u.notes ?? '' })) } : {}), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
     installation: presentInstallation(sub?.installation as never), installationPending: installationPending(sub?.installation as never),
@@ -422,7 +434,7 @@ const unitRefs = (items: UnitRefLine[]) =>
 export const hasBoardInstallation = (i: UnitRefLine & { installationType?: string | null }) => !!i.installationType || (i.units ?? []).some((u) => !!u.installationType);
 
 export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typeof draftBody>) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   assertFullyEditable(sub);
@@ -491,7 +503,7 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
  * Returns what is stored, so the phone shows the same on every device.
  */
 export async function saveGst(actor: Actor, siteId: string, input: z.infer<typeof gstBody>) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   assertFullyEditable(sub);
@@ -507,7 +519,7 @@ export async function saveGst(actor: Actor, siteId: string, input: z.infer<typeo
 }
 
 export async function startVisit(actor: Actor, siteId: string) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   await ensureSubmission(actor, site);
   return shopDetail(actor, siteId);
@@ -561,7 +573,7 @@ function flagsFor(m: z.infer<typeof photoMeta>, site: { lat?: number | null; lng
 export async function uploadPhotos(actor: Actor, siteId: string, files: UploadedFile[], metas: z.infer<typeof photoMeta>[]) {
   if (!files.length) throw AppError.badRequest('Attach at least one photo');
   if (files.length !== metas.length) throw AppError.badRequest('Send one metadata object for each photo');
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId, metas.map((m) => m.clientId ?? '').filter(Boolean).length === metas.length ? metas.map((m) => m.clientId as string) : undefined);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   // A locked shop accepts only photos that replace a photo a reviewer rejected (every photo of the request must).
@@ -637,6 +649,7 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
     await discardStoredFiles(stored);
     throw e;
   }
+  await consumeIntents(actor, site._id, metas.map((m) => m.clientId).filter((c): c is string => !!c));
   for (const d of entries) await logEvent(actor, { submission: sub._id, project: sub.project, site: site._id, type: d.replaces ? 'PHOTO_REPLACED' : 'PHOTO_CAPTURED', mediaKey: (d.mediaKey as string) || undefined, photo: d._id as Types.ObjectId, changes: [{ field: 'category', oldValue: null, newValue: d.category }, ...(d.replaces ? [{ field: 'replaces', oldValue: String(d.replaces), newValue: String(d._id) }, { field: 'angleNo', oldValue: null, newValue: d.angleNo ?? null }] : [])] });
   return shopDetail(actor, siteId);
 }
@@ -655,7 +668,7 @@ const RENDER_OF = { '2d': 'DRAWING_2D', '3d': 'VIEW_3D' } as const;
  */
 export async function saveBoardRender(actor: Actor, siteId: string, mediaKey: string, kind: '2d' | '3d', file: UploadedFile | undefined, unitKey?: string) {
   if (!file) throw AppError.badRequest('Attach the picture in the "file" field');
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   assertFullyEditable(sub);
@@ -704,6 +717,7 @@ const draftPhotoOf = (subId: Types.ObjectId, photoId: Types.ObjectId, statuses: 
 
 export async function patchPhoto(actor: Actor, siteId: string, photoId: string, input: z.infer<typeof photoPatch>) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
+  await assertSessionForWrite(actor, site);
   const gate = editGate(sub, photo.replaces);
   if (photo.state !== 'DRAFT') throw AppError.conflict('A submitted photo cannot be edited. Replace it with a new photo.');
   if (gate.scoped && (input.mediaKey !== undefined || input.unitKey !== undefined || input.category !== undefined)) throw AppError.conflict('A correction photo keeps its board and angle');
@@ -725,7 +739,7 @@ export async function patchPhoto(actor: Actor, siteId: string, photoId: string, 
 }
 
 export async function reorderPhotos(actor: Actor, siteId: string, ids: string[]) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   const sub = await RecceSubmission.findOne({ site: site._id });
   if (!sub) throw AppError.notFound('Photo not found');
   assertFullyEditable(sub);
@@ -738,6 +752,7 @@ export async function reorderPhotos(actor: Actor, siteId: string, ids: string[])
 /** The marked copy (annotations burnt in by the phone) and the shapes. The original file is never touched. */
 export async function annotatePhoto(actor: Actor, siteId: string, photoId: string, input: z.infer<typeof annotationBody>, edited?: UploadedFile) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
+  await assertSessionForWrite(actor, site);
   const gate = editGate(sub, photo.replaces);
   if (photo.state !== 'DRAFT') throw AppError.conflict('A submitted photo cannot be edited. Replace it with a new photo.');
   let file: StoredFile | undefined;
@@ -771,6 +786,7 @@ export async function annotatePhoto(actor: Actor, siteId: string, photoId: strin
  */
 export async function deletePhoto(actor: Actor, siteId: string, photoId: string, reason?: string) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
+  await assertSessionForWrite(actor, site);
   const gate = editGate(sub, photo.state === 'DRAFT' ? photo.replaces : undefined); // a locked shop: only a draft that answers a rejected photo
   if (photo.state === 'DRAFT') {
     if (String(photo.uploadedBy) !== actor.id) throw AppError.forbidden('Only the person who uploaded a draft photo can delete it');
@@ -803,7 +819,7 @@ export const OPEN_STAGE = (stages: ReviewStage[], decisions: Record<string, stri
  * and its pending reviews are all stored before the status changes to SUBMITTED, so a half-saved submission is never visible.
  */
 export async function submit(actor: Actor, siteId: string, input: z.infer<typeof submitBody>) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   const again = sub.versions.find((v) => v.idempotencyKey === input.idempotencyKey);
@@ -904,7 +920,7 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
 
 /** Resubmits only the corrected (replaced) photos of units a reviewer sent back, while the rest of the shop stays under review. */
 export async function submitCorrection(actor: Actor, siteId: string, unitKey?: string) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   if (!correctionScope(sub)) assertEditable(sub.status);
@@ -915,7 +931,7 @@ export async function submitCorrection(actor: Actor, siteId: string, unitKey?: s
 
 /** Saves the corrected measurement of a board whose rework asked for it (shop stays locked; only the named fields). */
 export async function saveMeasurementCorrection(actor: Actor, siteId: string, body: unknown) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   await saveCorrectionMeasurement(actor, sub._id, correctionMeasurementBody.parse(body));

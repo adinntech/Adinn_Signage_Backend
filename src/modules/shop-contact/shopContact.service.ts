@@ -5,6 +5,7 @@ import { AppError } from '../../common/errors';
 import { env } from '../../config/env';
 import type { Actor } from '../../common/query';
 import { recordAudit } from '../audit/audit.service';
+import { assertSessionForWrite } from '../project-lifecycle/lifecycle.gate';
 import { clientNameOf } from '../clients/clientDetails';
 import { discardStoredFiles, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
 import { getStorageFor, type StorageType } from '../files/storage';
@@ -142,6 +143,7 @@ export async function fieldContact(actor: Actor, siteId: string) {
  */
 export async function submitAttempt(actor: Actor, siteId: string, meta: AttemptMeta, files: UploadedFile[]) {
   const site = await mySite(actor, siteId);
+  await assertSessionForWrite(actor, site); // read only until the person presses Start on the project
   const voice = files.filter((f) => (f as { fieldname?: string }).fieldname === 'voice');
   if (files.length !== voice.length) throw AppError.badRequest('Only voice notes (field "voice") can be attached');
 
