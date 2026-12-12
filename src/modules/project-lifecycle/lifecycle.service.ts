@@ -9,6 +9,7 @@ import { CLOSED_PROJECT } from '../recce-review/recceReview.common';
 import { mineFilter, mySite } from '../recce-review/recceReview.field';
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { correctionScope, pendingUnitRework } from '../recce-review/recceReview.units';
+import { ShopRefusal } from '../shop-refusal/shopRefusal.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
@@ -48,8 +49,12 @@ export const intentBody = z.object({ clientIds: z.array(z.string().trim().min(8)
 
 type Ev = {
   channel: Channel; ids: string[]; unclaimed: number; projectClosed: boolean;
-  counts: { assigned: number; submitted: number; approved: number; pending: number; rework: number; unclaimed: number };
+  /** `refused` = approved shop refusals (resolved, not a recce); `refusalPending` = refusals waiting for review (not resolved). */
+  counts: { assigned: number; submitted: number; approved: number; pending: number; rework: number; unclaimed: number; refused: number; refusalPending: number; resolved: number };
+  /** `allSubmitted` keeps its name: every assigned shop is resolved (recce submitted / approved, or refusal approved). */
   hasRework: boolean; allSubmitted: boolean;
+  /** Unresolved shops whose latest refusal was reverted by a reviewer, with the latest revert reason (lifecycle history note). */
+  reverted: string[]; revertNote: string | null;
 };
 
 /** One shop of the person: 'DONE' (submitted, under review or approved with nothing open), 'REWORK' or 'PENDING'. */
@@ -72,15 +77,32 @@ async function evaluate(userId: string, role: string, projectId: string): Promis
   const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('status').lean();
   const subs = mine.length ? await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) } }).lean() : [];
   const bySite = new Map(subs.map((s) => [String(s.site), s]));
-  let done = 0, approved = 0, rework = 0, pending = 0;
+  // Latest refusal per shop: APPROVED = resolved (not a recce), PENDING_REVIEW = still open, REJECTED / REVERTED = normal recce again.
+  const refusals = mine.length ? await ShopRefusal.find({ site: { $in: mine.map((s) => s._id) } }).sort({ createdAt: -1 }).select('site status revert.reason revert.at').lean() : [];
+  const refBy = new Map<string, (typeof refusals)[number]>();
+  for (const r of refusals) if (!refBy.has(String(r.site))) refBy.set(String(r.site), r);
+  let done = 0, approved = 0, rework = 0, pending = 0, refused = 0, refusalPending = 0;
+  const reverted: string[] = [];
+  let revertNote: string | null = null;
+  let revertAt = 0;
   for (const s of mine) {
+    const ref = refBy.get(String(s._id));
+    if (ref?.status === 'APPROVED') { refused++; continue; }
+    if (ref?.status === 'PENDING_REVIEW') { refusalPending++; pending++; continue; }
     const c = shopClass(bySite.get(String(s._id)));
     if (c.cls === 'DONE') { done++; if (c.approved) approved++; } else if (c.cls === 'REWORK') rework++; else pending++;
+    if (ref?.status === 'REVERTED' && c.cls !== 'DONE') {
+      reverted.push(String(s._id));
+      const at = ref.revert?.at ? new Date(ref.revert.at).getTime() : 0;
+      if (at >= revertAt) { revertAt = at; revertNote = ref.revert?.reason ?? null; }
+    }
   }
+  const resolved = done + refused;
   return {
     channel, ids: mine.map((s) => String(s._id)).sort(), unclaimed, projectClosed: !project || CLOSED_PROJECT.includes(String(project.status)),
-    counts: { assigned: mine.length, submitted: done, approved, pending, rework, unclaimed },
-    hasRework: rework > 0, allSubmitted: mine.length > 0 && done === mine.length,
+    counts: { assigned: mine.length, submitted: done, approved, pending, rework, unclaimed, refused, refusalPending, resolved },
+    hasRework: rework > 0, allSubmitted: mine.length > 0 && resolved === mine.length,
+    reverted, revertNote,
   };
 }
 
@@ -106,6 +128,7 @@ async function reconcile(rec: any, ev: Ev) {
   if (rec.lifecycle === 'COMPLETED') {
     if (added.length) { lifecycle = 'ACTIVE'; session = 'NOT_STARTED'; kind = 'REOPENED_NEW_SHOP'; }
     else if (ev.hasRework) { lifecycle = 'REWORK_REQUIRED'; kind = 'REOPENED_REWORK'; }
+    else if (!ev.allSubmitted && ev.reverted.length) { lifecycle = 'ACTIVE'; kind = 'REOPENED_REFUSAL_REVERTED'; }
     else if (!ev.allSubmitted) { lifecycle = 'ACTIVE'; kind = 'REOPENED_SCOPE'; }
   } else {
     const next: Lifecycle = ev.hasRework ? 'REWORK_REQUIRED' : 'ACTIVE';
@@ -114,7 +137,8 @@ async function reconcile(rec: any, ev: Ev) {
   if (!kind && sameIds(rec.scopeSiteIds, ev.ids)) return rec;
   const set: Record<string, unknown> = { lifecycle, sessionState: session, scopeSiteIds: ev.ids.map(oid) };
   if (rec.lifecycle === 'COMPLETED' && lifecycle !== 'COMPLETED') { set.completedAt = null; set.completedBy = null; }
-  const push = kind ? { transitions: { $each: [{ at: new Date(), kind, from: rec.lifecycle, to: lifecycle }], $slice: -200 } } : undefined;
+  const note = kind === 'REOPENED_REFUSAL_REVERTED' ? (ev.revertNote ?? undefined) : undefined;
+  const push = kind ? { transitions: { $each: [{ at: new Date(), kind, from: rec.lifecycle, to: lifecycle, ...(note ? { note } : {}) }], $slice: -200 } } : undefined;
   const out = await ProjectLifecycle.findOneAndUpdate({ _id: rec._id, rev: rec.rev }, { $set: set, $inc: { rev: 1 }, ...(push ? { $push: push } : {}) }, { new: true });
   return out ?? (await ProjectLifecycle.findById(rec._id)) ?? rec;
 }

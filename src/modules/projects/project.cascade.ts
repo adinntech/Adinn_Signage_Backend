@@ -11,6 +11,7 @@ import { Expense } from '../expenses/expense.model';
 import { Suspense } from '../suspense/suspense.model';
 import { RecceBill } from '../recce-bills/recceBill.model';
 import { RecceReturn } from '../recce-returns/recceReturn.model';
+import { ShopRefusal } from '../shop-refusal/shopRefusal.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert } from '../project-lifecycle/lifecycle.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
@@ -40,6 +41,7 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'In-house cash returns', model: RecceReturn, field: 'project' },
   { name: 'Shop contact states', model: ShopContact, field: 'project' },
   { name: 'Shop contact attempts', model: ShopContactAttempt, field: 'project' },
+  { name: 'Shop refusals', model: ShopRefusal, field: 'project' },
   { name: 'Project work lifecycles', model: ProjectLifecycle, field: 'project' },
   { name: 'Project work sessions', model: ProjectWorkSession, field: 'project' },
   { name: 'Upload intents', model: UploadIntent, field: 'project' },

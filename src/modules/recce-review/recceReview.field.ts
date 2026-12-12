@@ -1,5 +1,7 @@
 import { Types } from 'mongoose';
 import { assertContactConfirmed, contactBlocks } from '../shop-contact/shopContact.service';
+import { assertRecceWritable } from '../shop-refusal/shopRefusal.gate';
+import { latestRefusals, refusalBlock } from '../shop-refusal/shopRefusal.service';
 import { assertSessionForWrite, claimUnassignedSite, consumeIntents, sessionStatus } from '../project-lifecycle/lifecycle.gate';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
@@ -202,6 +204,7 @@ export async function mySite(actor: Actor, siteId: string) {
 export async function mySiteWrite(actor: Actor, siteId: string, clientIds?: string[]) {
   const site = await mySite(actor, siteId);
   await assertSessionForWrite(actor, site, clientIds);
+  await assertRecceWritable(site); // held by a shop refusal, or reopened and not verified again
   return site;
 }
 
@@ -296,6 +299,7 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
   const clientNames = new Map<string, string | null>();
   for (const p of projects.values()) clientNames.set(String(p._id), await clientNameFor(p));
   const contacts = await contactBlocks(sites as never, new Set(subs.map((s) => String(s.site))));
+  const refusals = await latestRefusals(sites.map((s) => s._id));
 
   let rows = sites.map((s) => {
     const sub = subBy.get(String(s._id)) ?? null;
@@ -316,6 +320,8 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
       status, progress: shownPercent(status, m.percent), photoCount: ph.length, missing: m.missing.length, reworkOpen: reworkBy.has(String(sub?._id)), correction: sub ? correctionCounts(sub as never) : { boards: 0, items: 0 }, version: sub?.currentVersion ?? 0, submissionId: sub ? String(sub._id) : null,
       // Shop contact verification (additive): status, whether it still blocks the recce, latest hold reason.
       contact: contacts.get(String(s._id)) ?? null,
+      // Shop refusal (additive): latest refusal status of the shop (PENDING_REVIEW / APPROVED / REJECTED / REVERTED) or null.
+      refusal: refusalRow(refusals.get(String(s._id))),
     };
   });
   if (q.status) rows = rows.filter((r) => r.status === q.status);
@@ -323,6 +329,9 @@ export async function myShops(actor: Actor, q: z.infer<typeof myShopsQuery>) {
   const summary = rows.reduce<Record<string, number>>((a, r) => ({ ...a, [r.status]: (a[r.status] ?? 0) + 1 }), {});
   return { items: rows.slice((q.page - 1) * q.limit, q.page * q.limit), meta: { ...pageMeta(q.page, q.limit, total), summary } };
 }
+
+/** The list row's refusal summary (null = never refused). */
+const refusalRow = (r: { _id: unknown; status: string; reasonLabel: string } | undefined) => (r ? { id: String(r._id), status: r.status, reasonLabel: r.reasonLabel } : null);
 
 /* ------------------------------------------------ one shop ------------------------------------------------ */
 
@@ -355,6 +364,10 @@ export async function shopDetail(actor: Actor, siteId: string) {
   const reviewOf = photoReviews(photos, reworks as never, sub?.status, requestedBy);
   const status = displayStatus(sub, draftCount, m.missing.length === 0 && boardEvidenceProblems(boardRows).length === 0);
   const numbers = angleNumbers((sub?.photos ?? []) as never);
+  const contact = (await contactBlocks([site as never], new Set(sub ? [String(site._id)] : []))).get(String(site._id)) ?? null;
+  const refusal = refusalBlock((await latestRefusals([site._id])).get(String(site._id)) ?? null, {
+    contactConfirmed: contact?.status === 'CONTACT_CONFIRMED', sessionActive: session.active, projectClosed: CLOSED_PROJECT.includes(String(project.status)), sub: sub as never,
+  });
   const presented = await Promise.all(photos.map(async (p) => ({ ...(await presentPhoto(p as never, names, { withHistory: false, roles, angleNo: numbers.get(String(p._id)) })), review: reviewOf.get(String(p._id))! })));
   return {
     siteId: String(site._id), siteCode: site.siteCode, shopName: shopDisplayName(site), dealerName: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null,
@@ -363,10 +376,12 @@ export async function shopDetail(actor: Actor, siteId: string) {
     // Derived scope of the rework the phone may correct while the shop is still under review (never client input); `editable` stays as is.
     correction: correctionBlock(sub),
     // Shop contact verification (additive; `editable` keeps its meaning): a shop not started stays locked until the contact is confirmed.
-    contact: (await contactBlocks([site as never], new Set(sub ? [String(site._id)] : []))).get(String(site._id)) ?? null,
+    contact,
+    // Shop refusal with visit proof (additive): whether "Shop Refused" may be sent, the latest refusal and a revert reopening.
+    refusal,
     // Project work session (additive): while it is not active the shop is read only for this login (the backend refuses every change).
     session: { active: session.active, reason: session.reason },
-    submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: session.active && (!sub || ((EDITABLE as string[]).includes(sub.status) && !scopeLocksShop(sub as never))), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
+    submissionId: sub ? String(sub._id) : null, status, rawStatus: sub?.status ?? 'NOT_STARTED', editable: session.active && !refusal.active && (!sub || ((EDITABLE as string[]).includes(sub.status) && !scopeLocksShop(sub as never))), version: sub?.currentVersion ?? 0, attempts: sub?.attempts ?? 0,
     // `units` (additive): each physical board's own size / installation / answers, so the phone keeps "Different installations" after a save.
     mediaItems: items.map((i) => ({ ...presentItem(i), ...(i.units?.length ? { units: i.units.map((u) => ({ key: u.key, unitNo: u.unitNo, width: u.width ?? null, height: u.height ?? null, unit: u.unit ?? 'FT', installationType: u.installationType ?? null, answers: u.answers ?? [], notes: u.notes ?? '' })) } : {}), required: requiredCatsOf(cfg, i, project.requirementType), details: stored[i.key] ? { v: stored[i.key]!.v, data: stored[i.key]!.data, updatedAt: stored[i.key]!.updatedAt } : null })), notes: sub?.notes ?? '',
     installation: presentInstallation(sub?.installation as never), installationPending: installationPending(sub?.installation as never),
@@ -718,6 +733,7 @@ const draftPhotoOf = (subId: Types.ObjectId, photoId: Types.ObjectId, statuses: 
 export async function patchPhoto(actor: Actor, siteId: string, photoId: string, input: z.infer<typeof photoPatch>) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
   await assertSessionForWrite(actor, site);
+  await assertRecceWritable(site);
   const gate = editGate(sub, photo.replaces);
   if (photo.state !== 'DRAFT') throw AppError.conflict('A submitted photo cannot be edited. Replace it with a new photo.');
   if (gate.scoped && (input.mediaKey !== undefined || input.unitKey !== undefined || input.category !== undefined)) throw AppError.conflict('A correction photo keeps its board and angle');
@@ -753,6 +769,7 @@ export async function reorderPhotos(actor: Actor, siteId: string, ids: string[])
 export async function annotatePhoto(actor: Actor, siteId: string, photoId: string, input: z.infer<typeof annotationBody>, edited?: UploadedFile) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
   await assertSessionForWrite(actor, site);
+  await assertRecceWritable(site);
   const gate = editGate(sub, photo.replaces);
   if (photo.state !== 'DRAFT') throw AppError.conflict('A submitted photo cannot be edited. Replace it with a new photo.');
   let file: StoredFile | undefined;
@@ -787,6 +804,7 @@ export async function annotatePhoto(actor: Actor, siteId: string, photoId: strin
 export async function deletePhoto(actor: Actor, siteId: string, photoId: string, reason?: string) {
   const { site, sub, photo } = await myPhoto(actor, siteId, photoId);
   await assertSessionForWrite(actor, site);
+  await assertRecceWritable(site);
   const gate = editGate(sub, photo.state === 'DRAFT' ? photo.replaces : undefined); // a locked shop: only a draft that answers a rejected photo
   if (photo.state === 'DRAFT') {
     if (String(photo.uploadedBy) !== actor.id) throw AppError.forbidden('Only the person who uploaded a draft photo can delete it');

@@ -40,6 +40,17 @@ const shopContactSchema = new Schema(
     latestHoldReason: { type: new Schema({ code: String, label: String }, { _id: false }), default: null },
     confirmedAt: { type: Date, default: null },
     confirmedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    /**
+     * Verification cycle (additive). A reviewer reverting an approved shop refusal starts a new cycle: status back to CONTACT_PENDING and
+     * `reverify` true, so the shop is locked again (even though its recce record exists) until the owner is called and confirmed afresh.
+     * Earlier attempts stay as history. 0 = the original cycle.
+     */
+    cycle: { type: Number, default: 0 },
+    reverify: { type: Boolean, default: false },
+    reopenedAt: { type: Date, default: null },
+    reopenReason: { type: String, default: null },
+    /** The refusal whose revert opened the current cycle (a repeated revert request never opens a second cycle). */
+    reopenRef: { type: String, default: null },
   },
   { timestamps: true },
 );
@@ -66,6 +77,8 @@ const attemptSchema = new Schema(
     newStatus: { type: String, enum: CONTACT_STATUSES, required: true },
     idempotencyKey: { type: String, required: true },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    /** The verification cycle the attempt belongs to (see ShopContact.cycle). */
+    cycle: { type: Number, default: 0 },
   },
   { timestamps: { createdAt: true, updatedAt: false } },
 );

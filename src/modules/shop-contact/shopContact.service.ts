@@ -55,7 +55,10 @@ const staleError = () => new AppError(409, 'STALE_CONTACT_STATE', 'This shop con
 /* ------------------------------------------------------------------ state */
 
 type SiteLike = { _id: Types.ObjectId; project: Types.ObjectId; channel?: string | null; vendor?: Types.ObjectId | null; assignedTo?: Types.ObjectId | null };
-type StateLean = { status: ContactStatus; assignmentKey?: string | null; attemptCount: number; lastAttemptAt?: Date | null; heldAt?: Date | null; latestHoldReason?: { code?: string | null; label?: string | null } | null; confirmedAt?: Date | null; confirmedBy?: Types.ObjectId | null };
+type StateLean = {
+  status: ContactStatus; assignmentKey?: string | null; attemptCount: number; lastAttemptAt?: Date | null; heldAt?: Date | null; latestHoldReason?: { code?: string | null; label?: string | null } | null;
+  confirmedAt?: Date | null; confirmedBy?: Types.ObjectId | null; lastAttempt?: Types.ObjectId | null; cycle?: number | null; reverify?: boolean | null; reopenedAt?: Date | null; reopenReason?: string | null;
+};
 
 /** Who the contact state belongs to: the in-house person, or the vendor company (vendor shops are shared by the vendor's logins). */
 export const assignmentKeyOf = (s: SiteLike) => (s.channel === 'VENDOR' ? `VENDOR:${String(s.vendor ?? '')}` : `IN_HOUSE:${String(s.assignedTo ?? '')}`);
@@ -73,7 +76,9 @@ export function effectiveStatus(site: SiteLike, state: StateLean | null | undefi
 export function contactBlock(site: SiteLike, state: StateLean | null | undefined, started: boolean) {
   const status = effectiveStatus(site, state);
   const current = !!state && state.assignmentKey === assignmentKeyOf(site);
-  const required = !started && env.shopContactVerification;
+  // A shop reopened by a reverted refusal must be verified again even though its recce record exists (`reverify`, whatever the switch says).
+  const reverify = !!state?.reverify;
+  const required = (!started && env.shopContactVerification) || reverify;
   return {
     status,
     required,
@@ -84,6 +89,11 @@ export function contactBlock(site: SiteLike, state: StateLean | null | undefined
     heldAt: current && status === 'ON_HOLD' ? (state?.heldAt ?? null) : null,
     latestHoldReason: current && status === 'ON_HOLD' && state?.latestHoldReason?.code ? { code: state.latestHoldReason.code, label: state.latestHoldReason.label ?? '' } : null,
     confirmedAt: current && status === 'CONTACT_CONFIRMED' ? (state?.confirmedAt ?? null) : null,
+    /** Additive: the shop was reopened (refusal reverted) and still needs a fresh call; the reviewer's reason is shown with it. */
+    reopened: reverify && status !== 'CONTACT_CONFIRMED',
+    reopenedAt: reverify ? (state?.reopenedAt ?? null) : null,
+    reopenReason: reverify ? (state?.reopenReason ?? null) : null,
+    cycle: state?.cycle ?? 0,
   };
 }
 export type ContactBlock = ReturnType<typeof contactBlock>;
@@ -153,7 +163,8 @@ export async function submitAttempt(actor: Actor, siteId: string, meta: AttemptM
     return { ...(await view(site)), replayed: true };
   }
   await assertProjectOpen(site.project);
-  if (await RecceSubmission.exists({ site: site._id })) throw AppError.conflict('This shop recce has already started; contact verification is not needed.');
+  const reverify = !!(await ShopContact.exists({ site: site._id, reverify: true }));
+  if (!reverify && (await RecceSubmission.exists({ site: site._id }))) throw AppError.conflict('This shop recce has already started; contact verification is not needed.');
 
   if (!meta.attended) {
     if (!meta.reasonCode) throw AppError.badRequest('Choose the reason');
@@ -192,7 +203,7 @@ export async function submitAttempt(actor: Actor, siteId: string, meta: AttemptM
       _id: attemptId, project: site.project, site: site._id, assignment: site.assignedTo ?? null, assignmentKey: key,
       userType: site.channel === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE', vendor: site.channel === 'VENDOR' ? (site.vendor ?? null) : null,
       attemptNo: count + 1, attended: meta.attended, reasonCode: reason?.code ?? null, reasonLabel: reason?.label ?? null, remarks: meta.remarks, voice: stored,
-      previousStatus: previous, newStatus: next, idempotencyKey: meta.idempotencyKey, createdBy: oid(actor.id),
+      previousStatus: previous, newStatus: next, idempotencyKey: meta.idempotencyKey, createdBy: oid(actor.id), cycle: state?.cycle ?? 0,
     });
   } catch (e) {
     await discardStoredFiles(stored);
@@ -222,6 +233,28 @@ export async function submitAttempt(actor: Actor, siteId: string, meta: AttemptM
   await announce(actor, site, project, { attemptId, attemptNo: count + 1, previous, next, reason: reason?.label ?? null }).catch(() => undefined);
   return { ...(await view(site)), replayed: false };
 }
+
+/**
+ * Starts a new verification cycle for a shop (called when a reviewer reverts an approved refusal): CONTACT_PENDING, `reverify` on, the
+ * previous confirmation cleared. The attempt counter and every earlier attempt are kept (history); other shops are never touched.
+ */
+export async function reopenContact(site: SiteLike, reason: string, at = new Date(), ref?: string) {
+  const set = { status: 'CONTACT_PENDING' as const, reverify: true, reopenedAt: at, reopenReason: reason, reopenRef: ref ?? null, confirmedAt: null, confirmedBy: null, heldAt: null, latestHoldReason: null, project: site.project };
+  const existing = await ShopContact.findOne({ site: site._id }).select('reopenRef').lean<{ reopenRef?: string | null }>();
+  if (existing) {
+    // Matching on the reference keeps a repeated request (or a retry after a crash) from opening a second cycle.
+    await ShopContact.updateOne({ site: site._id, ...(ref ? { reopenRef: { $ne: ref } } : {}) }, { $set: set, $inc: { cycle: 1 } });
+    return;
+  }
+  try {
+    await ShopContact.create({ ...set, site: site._id, assignmentKey: assignmentKeyOf(site), attemptCount: 0, cycle: 1 });
+  } catch (e) {
+    if ((e as { code?: number }).code !== 11000) throw e; // created by a parallel request
+  }
+}
+
+/** The contact state of one shop as stored (refusal checks). */
+export const contactStateOf = (siteId: Types.ObjectId | string) => ShopContact.findOne({ site: siteId }).lean<StateLean>();
 
 /** Tells the project's Recce Operations and Client Servicing people: shop put on hold, held again, or a held shop confirmed. */
 async function announce(actor: Actor, site: SiteLike, project: { _id: Types.ObjectId; code: string }, a: { attemptId: Types.ObjectId; attemptNo: number; previous: ContactStatus; next: ContactStatus; reason: string | null }) {
