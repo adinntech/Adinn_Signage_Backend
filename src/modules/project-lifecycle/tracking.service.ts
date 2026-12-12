@@ -1,0 +1,314 @@
+import { Types } from 'mongoose';
+import { z } from 'zod';
+import { AppError } from '../../common/errors';
+import { objectId, type Actor } from '../../common/query';
+import { env } from '../../config/env';
+import { notify } from '../notifications/notification.service';
+import { Project } from '../projects/project.model';
+import { stageRecipients } from '../recce-review/recceReview.common';
+import { User } from '../users/user.model';
+import { Site } from '../sites/site.model';
+import { FAULT_REASONS, LocationFix, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert } from './lifecycle.model';
+
+const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
+const MIN = 60_000;
+export const alertMs = () => env.TRACKING_ALERT_MINUTES * MIN;
+/**
+ * A periodic fix captured BEFORE a session started never belongs to it (an offline point must not join a project started later), so
+ * there is no start tolerance. The phone's own START reading is stored by the server from the Start request, not through here.
+ * After End a 60 s grace covers the phone clock running slightly behind the server.
+ */
+const END_TOLERANCE_MS = 60_000;
+const FUTURE_TOLERANCE_MS = 2 * MIN;
+const MAX_AGE_MS = 30 * 24 * 3600_000;
+/** Late = reached the server more than this long after it was captured (offline batch). */
+const LATE_MS = 15 * MIN;
+
+/* ------------------------------------------------ validators ------------------------------------------------ */
+
+const eventId = z.string().trim().min(8).max(80);
+export const fixesBody = z.object({
+  deviceId: z.string().trim().min(1).max(80).optional(),
+  batchId: z.string().trim().min(1).max(80).optional(),
+  fixes: z.array(z.object({
+    eventId,
+    capturedAt: z.coerce.date(),
+    lat: z.number().min(-90).max(90),
+    lng: z.number().min(-180).max(180),
+    accuracy: z.number().min(0).max(100000),
+    provider: z.string().trim().max(30).optional(),
+    source: z.literal('PERIODIC'), // START / END fixes are made by the server from the Start / End requests
+    sessionIds: z.array(objectId).min(1).max(20),
+    elapsedMs: z.number().int().min(0).optional(),
+  }).strict()).max(100).default([]),
+  faults: z.array(z.object({ eventId, at: z.coerce.date(), reason: z.enum(FAULT_REASONS), sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(50).default([]),
+  /** Shop screen opened / closed in the app (interaction time, not physical arrival). */
+  shopEvents: z.array(z.object({ eventId, at: z.coerce.date(), kind: z.enum(SHOP_EVENT_KINDS), reason: z.enum(SHOP_EVENT_REASONS), siteId: objectId, sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(100).default([]),
+}).strict();
+
+/* ------------------------------------------------ geometry ------------------------------------------------ */
+
+const R = 6371000;
+export function metres(a: { lat: number; lng: number }, b: { lat: number; lng: number }) {
+  const rad = (d: number) => (d * Math.PI) / 180;
+  const h = Math.sin(rad(b.lat - a.lat) / 2) ** 2 + Math.cos(rad(a.lat)) * Math.cos(rad(b.lat)) * Math.sin(rad(b.lng - a.lng) / 2) ** 2;
+  return 2 * R * Math.asin(Math.sqrt(h));
+}
+/**
+ * Rules for the ESTIMATED route distance only (Start / End verification keeps its own rules). Defaults: samples less accurate than
+ * 200 m (the same limit photos use) and jumps faster than 150 km/h are left out. Configurable: ROUTE_MAX_ACCURACY_M, ROUTE_MAX_SPEED_KMH.
+ */
+export const routeRules = () => ({ maxAccuracyM: env.ROUTE_MAX_ACCURACY_M, maxSpeedKmh: env.ROUTE_MAX_SPEED_KMH });
+export function routeOf<T extends { lat: number; lng: number; accuracy: number; capturedAt: Date }>(fixes: T[]) {
+  const rules = routeRules();
+  const kept: (T & { legM: number })[] = [];
+  const skippedBy = { invalid: 0, poorAccuracy: 0, duplicate: 0, jump: 0 };
+  let total = 0;
+  // Offline batches arrive out of order: always walked in capture order. No point is invented for a missing interval.
+  for (const f of [...fixes].sort((a, b) => +a.capturedAt - +b.capturedAt)) {
+    if (!Number.isFinite(f.lat) || !Number.isFinite(f.lng) || Math.abs(f.lat) > 90 || Math.abs(f.lng) > 180 || (f.lat === 0 && f.lng === 0)) { skippedBy.invalid++; continue; }
+    if (!(f.accuracy >= 0) || f.accuracy > rules.maxAccuracyM) { skippedBy.poorAccuracy++; continue; }
+    const prev = kept[kept.length - 1];
+    let leg = 0;
+    if (prev) {
+      leg = metres(prev, f);
+      // The same reading twice (same time, or same place at the same second) adds nothing.
+      if (+f.capturedAt === +prev.capturedAt) { skippedBy.duplicate++; continue; }
+      const hours = (+f.capturedAt - +prev.capturedAt) / 3600_000;
+      if (leg / 1000 / hours > rules.maxSpeedKmh) { skippedBy.jump++; continue; }
+      total += leg;
+    }
+    kept.push({ ...f, legM: leg });
+  }
+  const skipped = skippedBy.invalid + skippedBy.poorAccuracy + skippedBy.duplicate + skippedBy.jump;
+  return { points: kept, distanceM: total, skipped, skippedBy, rules };
+}
+
+/* ------------------------------------------------ session window ------------------------------------------------ */
+
+type Sess = { _id: Types.ObjectId; project: Types.ObjectId; startedAt: Date; endedAt: Date | null; deviceId?: string | null };
+export function insideWindow(s: Sess, at: Date, now: Date) {
+  const from = +s.startedAt;
+  const to = (s.endedAt ? +s.endedAt : +now + FUTURE_TOLERANCE_MS) + END_TOLERANCE_MS;
+  return +at >= from && +at <= to;
+}
+
+/* ------------------------------------------------ ingest ------------------------------------------------ */
+
+/** The server's own START / END fix of a lifecycle request (idempotent per session + source). */
+export async function recordLifecycleFix(userId: string, session: { _id: Types.ObjectId; project: Types.ObjectId }, source: 'START' | 'END', gps: { lat: number; lng: number; accuracy: number; deviceTime?: Date | null }, deviceId?: string | null) {
+  const at = gps.deviceTime && Math.abs(+gps.deviceTime - Date.now()) < 24 * 3600_000 ? gps.deviceTime : new Date();
+  await LocationFix.updateOne(
+    { user: oid(userId), eventId: `lifecycle:${session._id}:${source}` },
+    { $setOnInsert: { user: oid(userId), eventId: `lifecycle:${session._id}:${source}`, deviceId: deviceId ?? null, capturedAt: at, receivedAt: new Date(), lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, provider: null, source, sessions: [session._id], projects: [session.project], verification: 'ACCEPTED' } },
+    { upsert: true },
+  );
+  return at;
+}
+
+export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>) {
+  const now = new Date();
+  const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds)])];
+  // Client ids are candidates only: a session counts when it belongs to THIS login.
+  const candidates = ids.length ? ((await ProjectWorkSession.find({ _id: { $in: ids.map(oid) }, assignee: oid(actor.id) }).select('project startedAt endedAt deviceId').lean()) as unknown as Sess[]) : [];
+  // A session of a deleted project takes nothing more.
+  const alive = new Set((await Project.find({ _id: { $in: candidates.map((s) => s.project) }, deletedAt: null }).select('_id').lean()).map((p) => String(p._id)));
+  const owned = candidates.filter((s) => alive.has(String(s.project)));
+  const byId = new Map(owned.map((s) => [String(s._id), s]));
+  const accepted: string[] = [];
+  const duplicate: string[] = [];
+  const rejected: { eventId: string; reason: string }[] = [];
+  const touched = new Map<string, { newest: Date; fix: { lat: number; lng: number; accuracy: number }; n: number }>();
+
+  const sorted = [...input.fixes].sort((a, b) => +a.capturedAt - +b.capturedAt);
+  let prev: (typeof sorted)[number] | null = null;
+  for (const f of sorted) {
+    const at = f.capturedAt;
+    if (f.lat === 0 && f.lng === 0) { rejected.push({ eventId: f.eventId, reason: 'INVALID_COORDINATES' }); continue; }
+    if (+at > +now + FUTURE_TOLERANCE_MS) { rejected.push({ eventId: f.eventId, reason: 'FUTURE_TIMESTAMP' }); continue; }
+    if (+now - +at > MAX_AGE_MS) { rejected.push({ eventId: f.eventId, reason: 'TOO_OLD' }); continue; }
+    const sessions = f.sessionIds.map((id) => byId.get(id)).filter((s): s is Sess => !!s && insideWindow(s, at, now));
+    if (!sessions.length) { rejected.push({ eventId: f.eventId, reason: 'NO_VALID_SESSION' }); continue; }
+    // The phone's monotonic clock moves with real time even when the wall clock is changed: a big disagreement is flagged, not trusted.
+    let suspect = false;
+    if (prev && f.elapsedMs != null && prev.elapsedMs != null && (input.deviceId ?? '') === (input.deviceId ?? '')) {
+      const wall = +at - +prev.capturedAt;
+      const mono = f.elapsedMs - prev.elapsedMs;
+      if (mono >= 0 && Math.abs(wall - mono) > 5 * MIN) suspect = true;
+    }
+    prev = f;
+    // The session was started on another phone: kept (the person may have switched phones) but marked.
+    const other = !!input.deviceId && sessions.some((s) => s.deviceId && s.deviceId !== input.deviceId);
+    const r = await LocationFix.updateOne(
+      { user: oid(actor.id), eventId: f.eventId },
+      { $setOnInsert: { user: oid(actor.id), eventId: f.eventId, deviceId: input.deviceId ?? null, capturedAt: at, receivedAt: now, lat: f.lat, lng: f.lng, accuracy: f.accuracy, provider: f.provider ?? null, source: 'PERIODIC', sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map(oid), verification: suspect ? 'CLOCK_SUSPECT' : other ? 'OTHER_DEVICE' : +now - +at > LATE_MS ? 'ACCEPTED_LATE' : 'ACCEPTED', elapsedMs: f.elapsedMs ?? null, batchId: input.batchId ?? null } },
+      { upsert: true },
+    );
+    if (!r.upsertedCount) { duplicate.push(f.eventId); continue; }
+    accepted.push(f.eventId);
+    for (const s of sessions) {
+      const t = touched.get(String(s._id));
+      if (!t) touched.set(String(s._id), { newest: at, fix: { lat: f.lat, lng: f.lng, accuracy: f.accuracy }, n: 1 });
+      else { t.n++; if (+at > +t.newest) { t.newest = at; t.fix = { lat: f.lat, lng: f.lng, accuracy: f.accuracy }; } }
+    }
+  }
+
+  for (const [sid, t] of touched) await touchSession(sid, t.newest, t.fix, t.n, now);
+
+  for (const f of input.faults) {
+    for (const id of f.sessionIds) {
+      const s = byId.get(id);
+      if (!s || s.endedAt) continue;
+      await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null, $or: [{ 'tracking.failure.at': null }, { 'tracking.failure.at': { $lt: f.at } }] }, { $set: { 'tracking.failure': { reason: f.reason, at: f.at } } });
+    }
+  }
+
+  const shop = await ingestShopEvents(actor, input.shopEvents, byId, now);
+
+  const all = await ProjectWorkSession.find({ _id: { $in: ids.filter((i) => Types.ObjectId.isValid(i)).map(oid) }, assignee: oid(actor.id) }).select('project endedAt').lean();
+  const live = new Map(all.map((s) => [String(s._id), { id: String(s._id), projectId: String(s.project), active: !s.endedAt && alive.has(String(s.project)) }]));
+  return { accepted, duplicate, rejected, shopEvents: shop, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false }) };
+}
+
+/**
+ * Shop interaction events: stored once per (event, session) for every candidate session whose project owns the shop and whose time
+ * window holds the event. The shop must be assigned to this login (or, for a vendor, be one of the company's shops).
+ */
+async function ingestShopEvents(actor: Actor, events: z.infer<typeof fixesBody>['shopEvents'], byId: Map<string, Sess>, now: Date) {
+  const accepted: string[] = [];
+  const duplicate: string[] = [];
+  const rejected: { eventId: string; reason: string }[] = [];
+  if (!events.length) return { accepted, duplicate, rejected };
+  const me = await User.findById(actor.id).select('vendorId').lean();
+  const sites = new Map((await Site.find({ _id: { $in: [...new Set(events.map((e) => e.siteId))].map(oid) }, deletedAt: null }).select('project assignedTo vendor').lean()).map((x) => [String(x._id), x]));
+  for (const e of events) {
+    const site = sites.get(e.siteId);
+    const mine = site && (String(site.assignedTo ?? '') === actor.id || (!site.assignedTo && me?.vendorId && String(site.vendor ?? '') === String(me.vendorId)));
+    if (!site || !mine) { rejected.push({ eventId: e.eventId, reason: 'SHOP_NOT_YOURS' }); continue; }
+    if (+e.at > +now + FUTURE_TOLERANCE_MS || +now - +e.at > MAX_AGE_MS) { rejected.push({ eventId: e.eventId, reason: 'BAD_TIMESTAMP' }); continue; }
+    const sessions = e.sessionIds.map((id) => byId.get(id)).filter((s): s is Sess => !!s && String(s.project) === String(site.project) && insideWindow(s, e.at, now));
+    if (!sessions.length) { rejected.push({ eventId: e.eventId, reason: 'NO_VALID_SESSION' }); continue; }
+    let added = 0;
+    for (const s of sessions) {
+      const r = await ShopInteraction.updateOne({ user: oid(actor.id), eventId: e.eventId, session: s._id }, { $setOnInsert: { user: oid(actor.id), eventId: e.eventId, session: s._id, project: s.project, site: site._id, kind: e.kind, reason: e.reason, at: e.at, receivedAt: now } }, { upsert: true });
+      added += r.upsertedCount;
+    }
+    (added ? accepted : duplicate).push(e.eventId);
+  }
+  return { accepted, duplicate, rejected };
+}
+
+/** Records the newest accepted fix on an ACTIVE session; a recent fix resolves the open alert, an old offline batch never does. */
+async function touchSession(sessionId: string, newest: Date, fix: { lat: number; lng: number; accuracy: number }, n: number, now: Date) {
+  const s = await ProjectWorkSession.findOne({ _id: sessionId, endedAt: null }).select('tracking').lean();
+  if (!s) return; // ended session: history only, health stays STOPPED
+  const prevAt = s.tracking?.lastFixAt;
+  const set: Record<string, unknown> = { 'tracking.lastSyncAt': now };
+  const newer = !prevAt || +newest > +prevAt;
+  if (newer) { set['tracking.lastFixAt'] = newest; set['tracking.lastFix'] = fix; }
+  const effective = newer ? newest : prevAt!;
+  const recent = +now - +effective <= alertMs();
+  set['tracking.health'] = recent ? 'TRACKING' : (s.tracking?.health ?? 'UNKNOWN');
+  await ProjectWorkSession.updateOne({ _id: sessionId, endedAt: null }, { $set: set, $inc: { 'tracking.fixCount': n } });
+  if (recent && newer) await TrackingAlert.updateMany({ session: oid(sessionId), type: 'TRACKING_INTERRUPTED', resolvedAt: null }, { $set: { resolvedAt: now } });
+}
+
+/* ------------------------------------------------ sweep: interruption + long running alerts ------------------------------------------------ */
+
+async function officeRecipients(projectId: Types.ObjectId) {
+  return [...(await stageRecipients('OPS', projectId)), ...(await stageRecipients('CS', projectId))];
+}
+
+/** Every few minutes: marks stale active sessions, opens ONE alert per interruption episode, warns about long sessions. */
+export async function sweepTracking(now = new Date()) {
+  const all = await ProjectWorkSession.find({ endedAt: null }).select('project assignee channel startedAt tracking').lean();
+  const live = new Set((await Project.find({ _id: { $in: [...new Set(all.map((s) => String(s.project)))].map(oid) }, deletedAt: null }).select('_id').lean()).map((p) => String(p._id)));
+  const active = all.filter((s) => live.has(String(s.project))); // a deleted project raises no alert
+  const opened = new Map<string, { project: Types.ObjectId; code: string; alertId: Types.ObjectId; reason: string }[]>();
+  const codes = new Map((await Project.find({ _id: { $in: [...new Set(active.map((s) => String(s.project)))].map(oid) } }).select('code').lean()).map((p) => [String(p._id), p.code]));
+  for (const s of active) {
+    const ref = s.tracking?.lastFixAt ?? s.startedAt;
+    const gap = +now - +ref;
+    const health = gap > alertMs() ? 'INTERRUPTED' : gap > alertMs() * 0.8 ? 'DELAYED' : 'TRACKING';
+    if (s.tracking?.health !== health) await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { 'tracking.health': health } });
+    if (health === 'INTERRUPTED') {
+      const reason = s.tracking?.failure && s.tracking.failure.at && +s.tracking.failure.at >= +ref ? s.tracking.failure.reason! : 'UNKNOWN';
+      const r = await TrackingAlert.updateOne({ session: s._id, type: 'TRACKING_INTERRUPTED', resolvedAt: null }, { $setOnInsert: { project: s.project, session: s._id, user: s.assignee, type: 'TRACKING_INTERRUPTED', reason, openedAt: now, lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null } }, { upsert: true });
+      if (r.upsertedId) {
+        const key = String(s.assignee);
+        opened.set(key, [...(opened.get(key) ?? []), { project: s.project, code: codes.get(String(s.project)) ?? '', alertId: r.upsertedId as Types.ObjectId, reason }]);
+      }
+    }
+    if (+now - +s.startedAt > env.SESSION_LONG_RUNNING_HOURS * 3600_000 && !s.tracking?.longRunningAlertedAt) {
+      const done = await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null, 'tracking.longRunningAlertedAt': null }, { $set: { 'tracking.longRunningAlertedAt': now } });
+      if (done.modifiedCount) {
+        await TrackingAlert.create({ project: s.project, session: s._id, user: s.assignee, type: 'LONG_RUNNING', openedAt: now, resolvedAt: null });
+        const proj = { _id: s.project, code: codes.get(String(s.project)) ?? '' };
+        await notify({ recipients: await officeRecipients(s.project), kind: 'ACTIVITY', title: 'Long-running recce session', body: `A recce session on ${proj.code} has been active for more than ${env.SESSION_LONG_RUNNING_HOURS} hours. Check it and force-end it if needed.`, project: proj, path: `/recce-tracking?project=${String(s.project)}`, dedupe: (r) => `long-running:${String(s._id)}:${r}` });
+      }
+    }
+  }
+  for (const [userId, list] of opened) {
+    // The person gets ONE notification even when the same phone affects several projects; the office gets one per project.
+    // Kind TRACKING_ALERT: the phone opens its tracking status screen (with the real cause) from it. The project codes are listed once.
+    await notify({ recipients: [userId], kind: 'TRACKING_ALERT', title: 'Location Not Updated', body: `Your project location has not been updated. Please check GPS, internet and app permissions. (${[...new Set(list.map((x) => x.code))].join(', ')})`, path: 'tracking', dedupe: () => `track-user:${String(list[0]!.alertId)}` });
+    const person = await User.findById(userId).select('name').lean();
+    for (const a of list) {
+      await notify({ recipients: await officeRecipients(a.project), kind: 'ACTIVITY', title: 'Recce tracking interrupted', body: `${person?.name ?? 'A recce person'}: no location for more than ${env.TRACKING_ALERT_MINUTES} minutes on ${a.code}.`, project: { _id: a.project, code: a.code }, path: `/recce-tracking?project=${String(a.project)}`, dedupe: (r) => `track-office:${String(a.alertId)}:${r}` });
+    }
+  }
+  return { checked: active.length, opened: [...opened.values()].flat().length };
+}
+
+export function startTrackingSweep() {
+  if (!env.projectLifecycle) return;
+  const t = setInterval(() => void sweepTracking().catch((e) => console.error('tracking sweep failed', e)), env.TRACKING_SWEEP_MINUTES * MIN);
+  t.unref();
+  return t;
+}
+
+/**
+ * Retention of the periodic GPS history ONLY. Never touched: START / END fixes, session metadata (times, durations, snapshots),
+ * alerts, audit, photos, PDFs and shop submissions. A periodic fix is one reading shared by every session it belongs to, so it goes
+ * only when the reading itself is older than GPS_RETENTION_DAYS (same age for every project it serves).
+ * `dryRun` (the default) only counts. Bounded batches; safe to run again (idempotent). Off in the job unless GPS_RETENTION_PURGE=true.
+ */
+export async function purgePeriodicFixes(opts: { now?: Date; dryRun?: boolean; batch?: number; maxBatches?: number } = {}) {
+  const now = opts.now ?? new Date();
+  const cutoff = new Date(+now - env.GPS_RETENTION_DAYS * 24 * 3600_000);
+  const filter = { source: 'PERIODIC' as const, capturedAt: { $lt: cutoff } };
+  const matched = await LocationFix.countDocuments(filter);
+  if (opts.dryRun !== false) return { dryRun: true, cutoff, matched, deleted: 0 };
+  const batch = opts.batch ?? env.GPS_RETENTION_BATCH;
+  let deleted = 0;
+  for (let i = 0; i < (opts.maxBatches ?? 1000); i++) {
+    const ids = (await LocationFix.find(filter).select('_id').limit(batch).lean<{ _id: Types.ObjectId }[]>()).map((d) => d._id);
+    if (!ids.length) break;
+    deleted += (await LocationFix.deleteMany({ _id: { $in: ids }, source: 'PERIODIC' })).deletedCount ?? 0;
+  }
+  console.log(JSON.stringify({ event: 'GPS_RETENTION_PURGE', cutoff: cutoff.toISOString(), retentionDays: env.GPS_RETENTION_DAYS, matched, deleted, at: now.toISOString() }));
+  return { dryRun: false, cutoff, matched, deleted };
+}
+export function startFixRetention() {
+  if (env.GPS_RETENTION_PURGE !== 'true') return;
+  const run = () => void purgePeriodicFixes({ dryRun: false }).catch((e) => console.error('gps retention failed', e));
+  run();
+  const t = setInterval(run, 24 * 3600_000);
+  t.unref();
+}
+
+/* ------------------------------------------------ logout guard ------------------------------------------------ */
+
+/** The projects this login still has an active work session on (a normal logout is refused while there are any). */
+export async function activeSessionsOf(userId: string) {
+  const list = await ProjectWorkSession.find({ assignee: oid(userId), endedAt: null }).select('project').lean();
+  if (!list.length) return [];
+  // A session left on a deleted project never blocks sign out.
+  const projects = await Project.find({ _id: { $in: list.map((s) => s.project) }, deletedAt: null }).select('code').lean();
+  return projects.map((p) => ({ projectId: String(p._id), code: p.code }));
+}
+export async function assertNoActiveSessions(userId: string) {
+  if (!env.projectLifecycle) return;
+  const active = await activeSessionsOf(userId);
+  if (active.length) throw new AppError(409, 'ACTIVE_SESSIONS', `End all active projects before logging out (${active.map((a) => a.code).join(', ')}).`, active.map((a) => ({ path: a.projectId, message: a.code })));
+}

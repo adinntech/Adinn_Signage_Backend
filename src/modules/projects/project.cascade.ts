@@ -12,7 +12,7 @@ import { Suspense } from '../suspense/suspense.model';
 import { RecceBill } from '../recce-bills/recceBill.model';
 import { RecceReturn } from '../recce-returns/recceReturn.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
-import { ProjectLifecycle, ProjectWorkSession, UploadIntent } from '../project-lifecycle/lifecycle.model';
+import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert } from '../project-lifecycle/lifecycle.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
 import { ConnectChannel, ConnectMessage } from '../connect/connect.model';
@@ -43,6 +43,8 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'Project work lifecycles', model: ProjectLifecycle, field: 'project' },
   { name: 'Project work sessions', model: ProjectWorkSession, field: 'project' },
   { name: 'Upload intents', model: UploadIntent, field: 'project' },
+  { name: 'Tracking alerts', model: TrackingAlert, field: 'project' },
+  { name: 'Shop interaction events', model: ShopInteraction, field: 'project' },
   { name: 'Recce trip claims', model: RecceTrip, field: 'project' },
   { name: 'Vendor recce costs', model: VendorRecceCost, field: 'project' },
   { name: 'Requirements', model: Requirement, field: 'project' },
@@ -75,6 +77,7 @@ export async function purgeProjectData(projectId: string): Promise<Record<string
   removed['Import batches'] = (await ImportBatch.deleteMany({ project: id })).deletedCount ?? 0;
   const channels = await ConnectChannel.find({ project: id }).select('_id').lean();
   removed['Adinn Connect messages'] = (await ConnectMessage.deleteMany({ channel: { $in: channels.map((c) => c._id) } })).deletedCount ?? 0;
+  Object.assign(removed, await detachProjectFixes(id)); // before the sessions go: a fix names them
   for (const s of PROJECT_OWNED) removed[s.name] = (await s.model.deleteMany({ [s.field]: id })).deletedCount ?? 0;
   removed.Project = (await Project.deleteOne({ _id: id })).deletedCount ?? 0;
   return removed;
@@ -103,4 +106,18 @@ export async function sweepOrphanRecords(apply: boolean): Promise<Record<string,
     out['Import batches'] = apply ? (await ImportBatch.deleteMany({ _id: { $in: ids } })).deletedCount ?? 0 : ids.length;
   }
   return out;
+}
+
+/**
+ * GPS fixes are shared: one reading can belong to sessions of several projects. Deleting a project removes only ITS sessions and
+ * project id from each fix; a fix that still serves another project keeps that history. A fix left with no session is removed
+ * (nothing can reach it any more). Runs only inside a project deletion, never as a bulk cleanup.
+ */
+export async function detachProjectFixes(id: Types.ObjectId) {
+  const sessionIds = (await ProjectWorkSession.find({ project: id }).select('_id').lean()).map((s) => s._id);
+  const touched = (await LocationFix.find({ $or: [{ projects: id }, { sessions: { $in: sessionIds } }] }).select('_id').lean()).map((d) => d._id);
+  if (!touched.length) return { 'GPS fixes removed': 0, 'GPS fixes kept for other projects': 0 };
+  await LocationFix.updateMany({ _id: { $in: touched } }, { $pull: { projects: id, sessions: { $in: sessionIds } } });
+  const gone = (await LocationFix.deleteMany({ _id: { $in: touched }, sessions: { $size: 0 } })).deletedCount ?? 0;
+  return { 'GPS fixes removed': gone, 'GPS fixes kept for other projects': touched.length - gone };
 }

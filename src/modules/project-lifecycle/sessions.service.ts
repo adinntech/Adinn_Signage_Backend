@@ -1,0 +1,345 @@
+import ExcelJS from 'exceljs';
+import { Types } from 'mongoose';
+import { z } from 'zod';
+import { AppError } from '../../common/errors';
+import { assertProjectAccess } from '../../common/project-access';
+import { objectId, type Actor } from '../../common/query';
+import { env } from '../../config/env';
+import { recordAudit } from '../audit/audit.service';
+import { AuditLog } from '../audit/auditLog.model';
+import { notify } from '../notifications/notification.service';
+import { Project } from '../projects/project.model';
+import { Site } from '../sites/site.model';
+import { User } from '../users/user.model';
+import { Vendor } from '../vendors/vendor.model';
+import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert } from './lifecycle.model';
+import { metres, routeOf } from './tracking.service';
+
+const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
+const MAX_ROUTE_POINTS = 1500;
+const VISIT_RADIUS_M = 100; // supporting evidence only, never what decides a visit
+
+/* ------------------------------------------------ validators ------------------------------------------------ */
+
+export const sessionsQuery = z.object({
+  personId: objectId.optional(),
+  type: z.enum(['IN_HOUSE', 'VENDOR']).optional(),
+  status: z.enum(['ACTIVE', 'ENDED']).optional(),
+  from: z.coerce.date().optional(),
+  to: z.coerce.date().optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(100).default(20),
+});
+export const sessionParam = z.object({ projectId: objectId, sessionId: objectId });
+export const forceEndBody = z.object({ reason: z.string().trim().min(5).max(500), confirm: z.literal(true), idempotencyKey: z.string().trim().min(8).max(80).optional() }).strict();
+
+/* ------------------------------------------------ helpers ------------------------------------------------ */
+
+/** Project scope (assigned-only roles) AND the project must not be deleted, for every role: a deleted project's GPS is never served. */
+async function assertLiveProject(actor: Actor, projectId: string) {
+  await assertProjectAccess(actor, projectId);
+  if (!(await Project.exists({ _id: projectId, deletedAt: null }))) throw AppError.notFound('Project not found');
+}
+
+/** Time of `s` inside [from, to] (overlap rule): a session from 22:00 to 02:00 counts 2 h for a range that starts at midnight. */
+export function overlapMs(s: { startedAt: Date; endedAt?: Date | null | undefined }, now: Date, from?: Date, to?: Date) {
+  const a = Math.max(+s.startedAt, from ? +from : -Infinity);
+  const b = Math.min(s.endedAt ? +s.endedAt : +now, to ? +to : Infinity);
+  return Math.max(0, b - a);
+}
+const fullMs = (s: { startedAt: Date; endedAt?: Date | null | undefined }, now: Date) => Math.max(0, (s.endedAt ? +s.endedAt : +now) - +s.startedAt);
+
+function dateRange(q: { from?: Date | undefined; to?: Date | undefined }) {
+  // A "to" given as a plain day covers that whole day (inclusive end).
+  const to = q.to && q.to.getUTCHours() === 0 && q.to.getUTCMinutes() === 0 && q.to.getUTCSeconds() === 0 ? new Date(+q.to + 24 * 3600_000) : q.to;
+  return { from: q.from, to };
+}
+
+async function people(sessions: { assignee: Types.ObjectId; channel: string }[]) {
+  const users = await User.find({ _id: { $in: [...new Set(sessions.map((s) => String(s.assignee)))].map(oid) } }).select('name role vendorId').lean();
+  const vendors = new Map((await Vendor.find({ _id: { $in: users.map((u) => u.vendorId).filter(Boolean) } }).select('name').lean()).map((v) => [String(v._id), v.name]));
+  return new Map(users.map((u) => [String(u._id), { id: String(u._id), name: u.name, vendorName: u.vendorId ? (vendors.get(String(u.vendorId)) ?? null) : null }]));
+}
+
+/** Everything the list, summary and export share: the project's sessions matching the filters. */
+async function matching(actor: Actor, projectId: string, q: z.infer<typeof sessionsQuery>) {
+  await assertLiveProject(actor, projectId);
+  const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('code name').lean();
+  if (!project) throw AppError.notFound('Project not found');
+  const { from, to } = dateRange(q);
+  const f: Record<string, unknown> = { project: oid(projectId) };
+  if (q.personId) f.assignee = oid(q.personId);
+  if (q.type) f.channel = q.type;
+  if (q.status) f.endedAt = q.status === 'ACTIVE' ? null : { $ne: null };
+  const and: Record<string, unknown>[] = [];
+  if (to) and.push({ startedAt: { $lte: to } });
+  if (from) and.push({ $or: [{ endedAt: null }, { endedAt: { $gte: from } }] });
+  if (and.length) f.$and = and;
+  const sessions = await ProjectWorkSession.find(f).sort({ startedAt: -1 }).lean();
+  return { project, sessions, from, to, now: new Date() };
+}
+
+/* ------------------------------------------------ list + summary ------------------------------------------------ */
+
+export async function listSessions(actor: Actor, projectId: string, q: z.infer<typeof sessionsQuery>) {
+  const { project, sessions, from, to, now } = await matching(actor, projectId, q);
+  const summary = {
+    totalDurationMs: sessions.reduce((n, s) => n + overlapMs(s, now, from, to), 0),
+    fullDurationMs: sessions.reduce((n, s) => n + fullMs(s, now), 0),
+    active: sessions.filter((s) => !s.endedAt).length,
+    ended: sessions.filter((s) => !!s.endedAt).length,
+    total: sessions.length,
+  };
+  const page = sessions.slice((q.page - 1) * q.limit, q.page * q.limit);
+  const who = await people(sessions);
+  const current = await currentShopCounts(projectId, [...new Set(sessions.map((s) => String(s.assignee)))]);
+  const dist = await distances(page.map((s) => s._id));
+  const items = page.map((s) => itemOf(s, who, current, dist, now, from, to));
+  // Everyone with shops or sessions on the project (so the Person dropdown also lists people who have not started yet).
+  const assigned = await Site.find({ project: oid(projectId), deletedAt: null, assignedTo: { $ne: null } }).select('assignedTo channel').lean();
+  const everyone = await ProjectLifecycle.find({ project: oid(projectId) }).select('assignee channel').lean();
+  const ids = new Set([...assigned.map((a) => String(a.assignedTo)), ...everyone.map((e) => String(e.assignee))]);
+  const names = await User.find({ _id: { $in: [...ids].map(oid) }, role: { $in: ['VENDOR', 'RECCE_EXECUTIVE'] } }).select('name role vendorId').lean();
+  const persons = names.map((u) => ({ id: String(u._id), name: u.name, type: u.role === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE' })).sort((a, b) => a.name.localeCompare(b.name));
+  return { project: { id: projectId, code: project.code, name: project.name }, generatedAt: now, summary, persons, items, meta: { page: q.page, limit: q.limit, total: sessions.length } };
+}
+
+async function currentShopCounts(projectId: string, userIds: string[]) {
+  const rows = await Site.aggregate([{ $match: { project: oid(projectId), deletedAt: null, assignedTo: { $in: userIds.map(oid) } } }, { $group: { _id: '$assignedTo', n: { $sum: 1 } } }]);
+  return new Map(rows.map((r) => [String(r._id), r.n as number]));
+}
+
+async function distances(sessionIds: Types.ObjectId[]) {
+  const out = new Map<string, number>();
+  if (!sessionIds.length) return out;
+  const fixes = await LocationFix.find({ sessions: { $in: sessionIds } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean();
+  for (const id of sessionIds) out.set(String(id), routeOf(fixes.filter((f) => f.sessions.some((x) => String(x) === String(id)))).distanceM);
+  return out;
+}
+
+function itemOf(s: any, who: Map<string, any>, current: Map<string, number>, dist: Map<string, number>, now: Date, from?: Date, to?: Date) {
+  const p = who.get(String(s.assignee));
+  const longRunning = !s.endedAt && +now - +s.startedAt > env.SESSION_LONG_RUNNING_HOURS * 3600_000;
+  return {
+    id: String(s._id),
+    person: { id: String(s.assignee), name: p?.name ?? 'Unknown', type: s.channel, vendorName: p?.vendorName ?? null },
+    assignedShops: { atStart: s.assignedAtStart?.count ?? null, atEnd: s.assignedAtEnd?.count ?? null, current: current.get(String(s.assignee)) ?? 0 },
+    status: s.endedAt ? 'ENDED' : 'ACTIVE',
+    start: { at: s.startedAt, gps: s.startGps ? { lat: s.startGps.lat, lng: s.startGps.lng, accuracy: s.startGps.accuracy, flags: s.startGps.flags ?? [] } : null },
+    end: s.endedAt ? { at: s.endedAt, gps: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy, flags: s.endGps.flags ?? [] } : null, locationUnavailable: s.endLocation?.unavailable ? { reason: s.endLocation.reason, attemptedAt: s.endLocation.attemptedAt } : null } : null,
+    endKind: s.endKind ?? null,
+    forced: s.endKind === 'FORCE_END' ? { reason: s.forceReason ?? '' } : null,
+    durationMs: fullMs(s, now),
+    applicableMs: overlapMs(s, now, from, to),
+    distanceM: dist.get(String(s._id)) ?? null,
+    tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null, fixCount: s.tracking?.fixCount ?? 0 },
+    longRunning,
+  };
+}
+
+/* ------------------------------------------------ export ------------------------------------------------ */
+
+/** A cell that starts with = + - @ would run as a formula in Excel: it is stored as text with a leading quote. */
+const safe = (v: unknown) => (typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? `'${v}` : v);
+const hms = (ms: number) => `${String(Math.floor(ms / 3600_000)).padStart(2, '0')}:${String(Math.floor(ms / 60_000) % 60).padStart(2, '0')}:${String(Math.floor(ms / 1000) % 60).padStart(2, '0')}`;
+
+export async function exportSessions(actor: Actor, projectId: string, q: z.infer<typeof sessionsQuery>) {
+  const { project, sessions, from, to, now } = await matching(actor, projectId, q);
+  const who = await people(sessions);
+  const current = await currentShopCounts(projectId, [...new Set(sessions.map((s) => String(s.assignee)))]);
+  const dist = await distances(sessions.map((s) => s._id));
+  const wb = new ExcelJS.Workbook();
+  const ws = wb.addWorksheet('Recce Sessions');
+  const stamp = new Date();
+  ws.addRow([`Recce Sessions: ${project.code}`]).font = { bold: true, size: 13 };
+  ws.addRow(['Exported at (UTC)', stamp.toISOString()]);
+  ws.addRow(['Filters', safe(`person=${q.personId ?? 'all'}; type=${q.type ?? 'all'}; status=${q.status ?? 'all'}; from=${from?.toISOString() ?? '-'}; to=${to?.toISOString() ?? '-'}`)]);
+  ws.addRow([]);
+  const head = ws.addRow(['Project', 'Person', 'Type', 'Vendor company', 'Session ID', 'Assigned shops (start)', 'Assigned shops (end)', 'Assigned shops (now)', 'Start (UTC)', 'Start lat', 'Start lng', 'Start accuracy (m)', 'End (UTC)', 'End lat', 'End lng', 'End accuracy (m)', 'End location', 'Duration', 'Duration (s)', 'Duration in filter (s)', 'Status', 'End action', 'Tracking health', 'Location availability', 'Estimated distance (km)']);
+  head.font = { bold: true };
+  for (const s of sessions) {
+    const it = itemOf(s, who, current, dist, stamp, from, to);
+    ws.addRow([
+      safe(project.code), safe(it.person.name), it.person.type === 'VENDOR' ? 'Vendor' : 'In-house', safe(it.person.vendorName ?? ''), String(s._id),
+      it.assignedShops.atStart ?? '', it.assignedShops.atEnd ?? '', it.assignedShops.current,
+      s.startedAt.toISOString(), it.start.gps?.lat ?? '', it.start.gps?.lng ?? '', it.start.gps?.accuracy ?? '',
+      s.endedAt ? s.endedAt.toISOString() : '', it.end?.gps?.lat ?? '', it.end?.gps?.lng ?? '', it.end?.gps?.accuracy ?? '',
+      !s.endedAt ? '' : it.end?.gps ? 'Captured' : `Unavailable (${it.end?.locationUnavailable?.reason ?? 'unknown'})`,
+      hms(it.durationMs), Math.round(it.durationMs / 1000), Math.round(it.applicableMs / 1000), it.status, safe(s.endKind ?? ''), it.tracking.health,
+      it.start.gps ? 'Start location available' : 'No start location', it.distanceM == null ? '' : Math.round(it.distanceM / 10) / 100,
+    ]);
+  }
+  return { buffer: Buffer.from((await wb.xlsx.writeBuffer()) as ArrayBuffer), filename: `recce-sessions-${project.code}.xlsx` };
+}
+
+/* ------------------------------------------------ route, visits, alerts, live ------------------------------------------------ */
+
+async function sessionOf(actor: Actor, projectId: string, sessionId: string) {
+  await assertLiveProject(actor, projectId);
+  const s = await ProjectWorkSession.findOne({ _id: sessionId, project: oid(projectId) }).lean();
+  if (!s) throw AppError.notFound('Session not found');
+  return s;
+}
+
+function sample<T>(list: T[], max: number) {
+  if (list.length <= max) return list;
+  const step = (list.length - 1) / (max - 1);
+  return Array.from({ length: max }, (_, i) => list[Math.round(i * step)]!);
+}
+
+export async function sessionRoute(actor: Actor, projectId: string, sessionId: string) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  // Only fixes the server attached to THIS session (never another session's or project's).
+  const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt receivedAt source verification').sort({ capturedAt: 1 }).lean();
+  const r = routeOf(fixes);
+  const now = new Date();
+  return {
+    sessionId: String(s._id), status: s.endedAt ? 'ENDED' : 'ACTIVE', startedAt: s.startedAt, endedAt: s.endedAt ?? null,
+    points: sample(r.points, MAX_ROUTE_POINTS).map((p) => ({ at: p.capturedAt, receivedAt: p.receivedAt, lat: p.lat, lng: p.lng, accuracy: p.accuracy, source: p.source, legM: Math.round(p.legM), sync: +p.receivedAt - +p.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME', verification: p.verification })),
+    totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
+    distanceNote: `Estimated from GPS samples (straight lines between accepted points), not road distance. Points less accurate than ${r.rules.maxAccuracyM} m, repeated readings and jumps faster than ${r.rules.maxSpeedKmh} km/h are left out; missing intervals are not filled in.`,
+    tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, lastFix: s.tracking?.lastFix ?? null, failure: s.tracking?.failure ?? null, nextCaptureAt: s.endedAt || !s.tracking?.lastFixAt ? null : new Date(+s.tracking.lastFixAt + 10 * 60_000), stale: !s.endedAt && +now - +(s.tracking?.lastFixAt ?? s.startedAt) > env.TRACKING_ALERT_MINUTES * 60_000 },
+  };
+}
+
+const VISIT_MERGE_GAP_MS = 10 * 60_000; // app back in front within 10 min on the same shop = the same visit
+
+type Seg = { openedAt: Date; closedAt: Date | null; closeReason: string | null };
+/**
+ * Visits of ONE session from the shop interaction events (screen opened / closed, app to background and back). A visit is a run of
+ * segments on the same shop; interaction time = the sum of CLOSED segments only. A segment never closed (app killed, phone off, project
+ * ended with the shop open, another shop opened without a close) keeps an unknown end: nothing is invented.
+ */
+export function visitsFromEvents(events: { site: unknown; kind: string; reason: string; at: Date }[]) {
+  const visits: { siteId: string; segments: Seg[] }[] = [];
+  let open: { siteId: string; seg: Seg } | null = null;
+  for (const e of [...events].sort((x, y) => +x.at - +y.at)) {
+    const siteId = String(e.site);
+    if (e.kind === 'OPEN') {
+      if (open && open.siteId === siteId) continue; // repeated open of the shop already open
+      open = null; // a different shop opened without a close: the previous end stays unknown
+      const last = visits[visits.length - 1];
+      const lastSeg = last?.segments[last.segments.length - 1];
+      const seg: Seg = { openedAt: e.at, closedAt: null, closeReason: null };
+      if (last && last.siteId === siteId && lastSeg?.closedAt && +e.at - +lastSeg.closedAt <= VISIT_MERGE_GAP_MS) last.segments.push(seg);
+      else visits.push({ siteId, segments: [seg] });
+      open = { siteId, seg };
+    } else if (open && open.siteId === siteId) {
+      open.seg.closedAt = e.at;
+      open.seg.closeReason = e.reason;
+      open = null;
+    } // a close with no matching open is ignored
+  }
+  return visits.map((v) => {
+    const first = v.segments[0]!;
+    const last = v.segments[v.segments.length - 1]!;
+    const interactionMs = v.segments.reduce((n, g) => n + (g.closedAt ? +g.closedAt - +g.openedAt : 0), 0);
+    return { siteId: v.siteId, openedAt: first.openedAt, closedAt: last.closedAt, exitKnown: !!last.closedAt, interactionMs, unknownSegments: v.segments.filter((g) => !g.closedAt).length, segments: v.segments };
+  });
+}
+
+/** Shop visits of a session: app interaction times (opened / exited) with GPS within 100 m as supporting evidence only. */
+export async function sessionVisits(actor: Actor, projectId: string, sessionId: string) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  const events = await ShopInteraction.find({ session: s._id }).select('site kind reason at').sort({ at: 1 }).lean();
+  let visits = visitsFromEvents(events);
+  let source: 'INTERACTION_EVENTS' | 'SHOP_STARTED_EVENT' = 'INTERACTION_EVENTS';
+  if (!events.length) {
+    // Older app (no interaction events): only the "shop visit started" record, i.e. the first time the shop was started. End unknown.
+    const until = s.endedAt ?? new Date();
+    const old = await AuditLog.find({ project: oid(projectId), user: s.assignee, entity: 'RecceSubmission', action: 'SHOP_VISIT_STARTED', at: { $gte: s.startedAt, $lte: until } }).select('at meta').sort({ at: 1 }).lean();
+    visits = old.map((e) => ({ siteId: String((e.meta as { site?: unknown } | undefined)?.site ?? ''), openedAt: e.at, closedAt: null, exitKnown: false, interactionMs: 0, unknownSegments: 1, segments: [{ openedAt: e.at, closedAt: null, closeReason: null }] })).filter((v) => v.siteId);
+    source = 'SHOP_STARTED_EVENT';
+  }
+  const sites = await Site.find({ _id: { $in: [...new Set(visits.map((v) => v.siteId))].map(oid) } }).select('siteCode shopName dealerName lat lng').lean();
+  const siteBy = new Map(sites.map((x) => [String(x._id), x]));
+  const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng capturedAt').sort({ capturedAt: 1 }).lean();
+  return {
+    sessionId: String(s._id),
+    source,
+    visits: visits.map((v) => {
+      const site = siteBy.get(v.siteId);
+      // Evidence window: the visit's own app time (an open end looks 30 min ahead at most); a GPS gap is never counted as visit time.
+      const to = v.closedAt ?? new Date(+v.openedAt + 30 * 60_000);
+      const near = site?.lat != null && site?.lng != null ? fixes.filter((f) => +f.capturedAt >= +v.openedAt - 5 * 60_000 && +f.capturedAt <= +to && metres(f, { lat: site.lat!, lng: site.lng! }) <= VISIT_RADIUS_M) : [];
+      return {
+        siteId: v.siteId, siteCode: site?.siteCode ?? '', shopName: site?.shopName ?? site?.dealerName ?? '', lat: site?.lat ?? null, lng: site?.lng ?? null,
+        openedAt: v.openedAt, exitedAt: v.closedAt, exit: v.exitKnown ? 'RECORDED' : 'UNKNOWN',
+        interactionMs: v.interactionMs, interactionComplete: v.unknownSegments === 0, segments: v.segments.length,
+        gpsEvidence: { radiusM: VISIT_RADIUS_M, fixesNearby: near.length, firstAt: near[0]?.capturedAt ?? null, lastAt: near[near.length - 1]?.capturedAt ?? null, shopHasLocation: site?.lat != null },
+      };
+    }),
+    note: source === 'INTERACTION_EVENTS'
+      ? 'Opened / exited are times the shop screen was open in the app (interaction time), not a confirmed physical arrival or departure. Unknown means the app did not report an exit (closed by the phone, offline, or the project ended with the shop open). GPS within 100 m is supporting evidence only.'
+      : 'This session has no interaction events (older app): only the time the shop was first started is known; exit is unknown.',
+  };
+}
+
+export async function sessionAlerts(actor: Actor, projectId: string, sessionId?: string) {
+  await assertLiveProject(actor, projectId);
+  const f: Record<string, unknown> = { project: oid(projectId) };
+  if (sessionId) f.session = oid(sessionId);
+  const list = await TrackingAlert.find(f).sort({ openedAt: -1 }).limit(200).lean();
+  const who = await User.find({ _id: { $in: [...new Set(list.map((a) => String(a.user)))].map(oid) } }).select('name').lean();
+  const name = new Map(who.map((u) => [String(u._id), u.name]));
+  return list.map((a) => ({ id: String(a._id), sessionId: String(a.session), person: name.get(String(a.user)) ?? '', type: a.type, reason: a.reason, openedAt: a.openedAt, resolvedAt: a.resolvedAt ?? null, status: a.resolvedAt ? 'RESOLVED' : 'OPEN', lastFixAt: a.lastFixAt ?? null, lastSyncAt: a.lastSyncAt ?? null }));
+}
+
+/** Live view: every person of the project with their latest session and last known position; an old point is marked stale, never "live". */
+export async function liveView(actor: Actor, projectId: string) {
+  await assertLiveProject(actor, projectId);
+  const sessions = await ProjectWorkSession.find({ project: oid(projectId) }).sort({ startedAt: -1 }).lean();
+  const who = await people(sessions);
+  const now = new Date();
+  const byPerson = new Map<string, any>();
+  for (const s of sessions) {
+    const key = `${s.assignee}:${s.channel}`;
+    const prev = byPerson.get(key);
+    if (!prev || (!s.endedAt && prev.endedAt)) byPerson.set(key, s); // an active session wins over older ended ones
+  }
+  const persons = [...byPerson.values()].map((s) => {
+    const last = s.tracking?.lastFix;
+    const at = s.tracking?.lastFixAt ?? null;
+    const stale = !at || +now - +at > env.TRACKING_ALERT_MINUTES * 60_000;
+    return {
+      person: { id: String(s.assignee), name: who.get(String(s.assignee))?.name ?? 'Unknown', type: s.channel, vendorName: who.get(String(s.assignee))?.vendorName ?? null },
+      sessionId: String(s._id), status: s.endedAt ? 'ENDED' : 'ACTIVE', startedAt: s.startedAt, endedAt: s.endedAt ?? null, durationMs: fullMs(s, now),
+      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: at, lastSyncAt: s.tracking?.lastSyncAt ?? null },
+      lastLocation: last?.lat != null ? { lat: last.lat, lng: last.lng, accuracy: last.accuracy, at, stale } : null,
+      locationAvailable: last?.lat != null,
+    };
+  });
+  const shops = await Site.find({ project: oid(projectId), deletedAt: null, lat: { $ne: null }, lng: { $ne: null } }).select('siteCode shopName dealerName lat lng assignedTo').limit(500).lean();
+  return { generatedAt: now, staleAfterMinutes: env.TRACKING_ALERT_MINUTES, persons, shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null })) };
+}
+
+/* ------------------------------------------------ force end ------------------------------------------------ */
+
+/**
+ * Recce Operations ends a stuck session. Behaves like a normal End: nothing is completed, no End location is invented and no phone data is
+ * touched; the phone finds the session ended the next time it talks to the server and stops tracking it.
+ */
+export async function forceEnd(actor: Actor, projectId: string, sessionId: string, input: z.infer<typeof forceEndBody>) {
+  // (sessionOf checks scope + that the project is not deleted)
+  const s = await sessionOf(actor, projectId, sessionId);
+  if (s.endedAt) {
+    if (s.endKind === 'FORCE_END') return { sessionId, alreadyEnded: true };
+    throw new AppError(409, 'SESSION_ALREADY_ENDED', 'This session has already ended.');
+  }
+  const rec = await ProjectLifecycle.findOne({ _id: s.lifecycle });
+  if (!rec || String(rec.activeSession) !== String(s._id) || rec.sessionState !== 'IN_PROGRESS') throw new AppError(409, 'STALE_LIFECYCLE', 'The session changed. Refresh and try again.');
+  const now = new Date();
+  const won = await ProjectLifecycle.findOneAndUpdate(
+    { _id: rec._id, rev: rec.rev, sessionState: 'IN_PROGRESS', activeSession: s._id },
+    { $set: { sessionState: 'ENDED', activeSession: null, endedAt: now }, $inc: { rev: 1 }, $push: { transitions: { $each: [{ at: now, kind: 'FORCE_ENDED', from: 'IN_PROGRESS', to: 'ENDED', by: oid(actor.id), note: input.reason }], $slice: -200 } } },
+    { new: true },
+  );
+  if (!won) throw new AppError(409, 'STALE_LIFECYCLE', 'The session changed. Refresh and try again.');
+  const ev = await Site.find({ project: s.project, assignedTo: s.assignee, deletedAt: null }).select('_id').lean();
+  await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: now, endedBy: oid(actor.id), endKind: 'FORCE_END', forcedBy: oid(actor.id), forceReason: input.reason, endKey: input.idempotencyKey ?? `force-${String(s._id)}`, assignedAtEnd: { count: ev.length, ids: ev.map((x) => x._id) }, endLocation: { unavailable: true, reason: 'FORCE_ENDED', attemptedAt: now }, 'tracking.health': 'STOPPED' } });
+  await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
+  await recordAudit({ actor, action: 'PROJECT_FORCE_ENDED', entity: 'ProjectLifecycle', entityId: String(rec._id), project: s.project, reason: input.reason }).catch(() => undefined);
+  const project = await Project.findById(s.project).select('code').lean();
+  await notify({ recipients: [s.assignee], kind: 'ACTIVITY', title: 'Project session ended by Operations', body: `Recce Operations ended your session on ${project?.code ?? 'the project'}. Reason: ${input.reason}`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), actorId: actor.id, dedupe: () => `force-end:${String(s._id)}` });
+  return { sessionId, alreadyEnded: false, endedAt: now };
+}

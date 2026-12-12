@@ -12,7 +12,8 @@ import { correctionScope, pendingUnitRework } from '../recce-review/recceReview.
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
-import { ProjectLifecycle, ProjectWorkSession, UploadIntent, type Lifecycle, type SessionState } from './lifecycle.model';
+import { FAULT_REASONS, ProjectLifecycle, ProjectWorkSession, UploadIntent, type Lifecycle, type SessionState } from './lifecycle.model';
+import { recordLifecycleFix } from './tracking.service';
 
 type Channel = 'VENDOR' | 'IN_HOUSE';
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -31,8 +32,16 @@ export const startBody = z.object({
     accuracy: z.number().min(0).max(100000),
     deviceTime: z.coerce.date().optional(),
   }).strict(),
+  deviceId: z.string().trim().min(1).max(80).optional(),
 }).strict();
-export const endBody = z.object({ idempotencyKey: key }).strict();
+const gpsIn = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), accuracy: z.number().min(0).max(100000), deviceTime: z.coerce.date().optional() }).strict();
+/** End: a fresh fix, or why there is none (never both; an older app sends neither). */
+export const endBody = z.object({
+  idempotencyKey: key,
+  gps: gpsIn.optional(),
+  locationUnavailable: z.object({ reason: z.enum(FAULT_REASONS), attemptedAt: z.coerce.date() }).strict().optional(),
+  deviceId: z.string().trim().min(1).max(80).optional(),
+}).strict().refine((b) => !(b.gps && b.locationUnavailable), { message: 'Send either the location or why it is missing, not both' });
 export const intentBody = z.object({ clientIds: z.array(z.string().trim().min(8).max(80)).min(1).max(50) }).strict();
 
 /* ------------------------------------------------ what the person owns ------------------------------------------------ */
@@ -142,12 +151,18 @@ function view(rec: any, ev: Ev, active: any | null) {
     editable: inProgress && !completed,
     readOnlyReason: inProgress && !completed ? null : completed ? 'PROJECT_COMPLETED' : 'PROJECT_NOT_STARTED',
     counts: ev.counts,
-    activeSession: active ? { id: String(active._id), startedAt: active.startedAt, startFlags: active.startGps?.flags ?? [] } : null,
+    activeSession: active ? { id: String(active._id), projectCode: active._code ?? '', startedAt: active.startedAt, startFlags: active.startGps?.flags ?? [], tracking: { health: active.tracking?.health ?? 'UNKNOWN', lastFixAt: active.tracking?.lastFixAt ?? null, lastSyncAt: active.tracking?.lastSyncAt ?? null } } : null,
     startedAt: rec.startedAt ?? null, endedAt: rec.endedAt ?? null, completedAt: rec.completedAt ?? null, rev: rec.rev,
   };
 }
 
-const activeOf = (rec: any) => (rec.activeSession ? ProjectWorkSession.findById(rec.activeSession).lean() : null);
+const activeOf = async (rec: any) => {
+  if (!rec.activeSession) return null;
+  const s = await ProjectWorkSession.findById(rec.activeSession).lean();
+  if (!s) return null;
+  const p = await Project.findById(rec.project).select('code').lean();
+  return { ...s, _code: p?.code ?? '' };
+};
 
 async function ownRecord(actor: Actor, projectId: string) {
   const u = await userOf(actor.id, actor.role);
@@ -198,7 +213,7 @@ export async function startProject(actor: Actor, projectId: string, input: z.inf
   if (input.gps.accuracy > 200) flags.push('WEAK');
   const sid = new Types.ObjectId();
   try {
-    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey });
+    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey, deviceId: input.deviceId ?? null, assignedAtStart: { count: ev.ids.length, ids: ev.ids.map(oid) }, tracking: { health: 'TRACKING', lastFixAt: input.gps.deviceTime ?? new Date(), lastSyncAt: new Date(), lastFix: { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy }, fixCount: 1 } });
   } catch (e) {
     if ((e as { code?: number }).code === 11000) return myLifecycle(actor, projectId); // the same request arrived twice at once
     throw e;
@@ -215,6 +230,7 @@ export async function startProject(actor: Actor, projectId: string, input: z.inf
     if (now2?.sessionState === 'IN_PROGRESS') return myLifecycle(actor, projectId);
     throw new AppError(409, 'STALE_LIFECYCLE', 'The project changed. Refresh and try again.');
   }
+  await recordLifecycleFix(actor.id, { _id: sid, project: oid(projectId) }, 'START', input.gps, input.deviceId).catch(() => undefined);
   await audit(actor, projectId, 'PROJECT_STARTED', r0._id);
   return view(won, ev, await activeOf(won));
 }
@@ -240,13 +256,17 @@ async function closeSession(actor: Actor, projectId: string, input: z.infer<type
     if (again) return myLifecycle(actor, projectId);
     throw new AppError(409, 'STALE_LIFECYCLE', 'The project changed. Refresh and try again.');
   }
-  await ProjectWorkSession.updateOne({ _id: r0.activeSession, endedAt: null }, { $set: { endedAt: now, endedBy: oid(actor.id), endKind: kind, endKey: input.idempotencyKey, endSummary: ev.counts } });
+  const endSet: Record<string, unknown> = { endedAt: now, endedBy: oid(actor.id), endKind: kind, endKey: input.idempotencyKey, endSummary: ev.counts, assignedAtEnd: { count: ev.ids.length, ids: ev.ids.map(oid) }, 'tracking.health': 'STOPPED' };
+  if (input.gps) endSet.endGps = { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy, deviceTime: input.gps.deviceTime ?? null, flags: [...(input.gps.accuracy > 50 ? ['UNVERIFIED'] : []), ...(input.gps.accuracy > 200 ? ['WEAK'] : [])] };
+  else endSet.endLocation = { unavailable: true, reason: input.locationUnavailable?.reason ?? 'NOT_SENT', attemptedAt: input.locationUnavailable?.attemptedAt ?? now };
+  await ProjectWorkSession.updateOne({ _id: r0.activeSession, endedAt: null }, { $set: endSet });
+  if (input.gps) await recordLifecycleFix(actor.id, { _id: r0.activeSession, project: oid(projectId) }, 'END', input.gps, input.deviceId).catch(() => undefined);
   if (kind === 'COMPLETE_END') {
     // A shop may have been given to the person while the request ran: look again, and undo the completion if it no longer holds.
     const after = await evaluate(actor.id, actor.role, projectId);
     if (!after.allSubmitted) {
       await ProjectLifecycle.updateOne({ _id: r0._id }, { $set: { lifecycle: 'ACTIVE', sessionState: 'IN_PROGRESS', activeSession: r0.activeSession, completedAt: null, completedBy: null, endedAt: null }, $inc: { rev: 1 } });
-      await ProjectWorkSession.updateOne({ _id: r0.activeSession }, { $set: { endedAt: null, endedBy: null, endKind: null, endKey: null, endSummary: null } });
+      await ProjectWorkSession.updateOne({ _id: r0.activeSession }, { $set: { endedAt: null, endedBy: null, endKind: null, endKey: null, endSummary: null, 'tracking.health': 'UNKNOWN' }, $unset: { endGps: 1, endLocation: 1, assignedAtEnd: 1 } });
       throw new AppError(409, 'NOT_ELIGIBLE', 'A shop was added to your list, so the project is not complete yet.', after.counts);
     }
   }

@@ -216,6 +216,7 @@ const WEB_KIND: Record<NotificationKind, string> = {
   RECCE_SUBMITTED: 'activity',
   RECCE_REVIEWED: 'activity',
   RECCE_MESSAGE: 'activity',
+  TRACKING_ALERT: 'activity',
 };
 
 type NotificationRow = {

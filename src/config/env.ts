@@ -159,6 +159,18 @@ const schema = z
     SHOP_CONTACT_VERIFICATION: z.enum(['true', 'false']).default('true'),
     /** Project Start / End work sessions: shop changes need an active session (on by default; the test config switches it off for the older suites). */
     PROJECT_LIFECYCLE: z.enum(['true', 'false']).default('true'),
+    /** GPS tracking: minutes without a valid fix before a session is "interrupted" (alert), hours before a session is called long-running, days periodic fixes are kept. */
+    TRACKING_ALERT_MINUTES: z.coerce.number().int().min(5).max(240).default(15),
+    SESSION_LONG_RUNNING_HOURS: z.coerce.number().int().min(1).max(720).default(12),
+    GPS_RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(90),
+    /** The periodic-fix purge only runs when this is "true" (off by default; session metadata and START / END fixes are never purged). */
+    GPS_RETENTION_PURGE: z.enum(['true', 'false']).default('false'),
+    TRACKING_SWEEP_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
+    /** Retention purge: most fixes removed per batch (bounded deletes). */
+    GPS_RETENTION_BATCH: z.coerce.number().int().min(100).max(50000).default(5000),
+    /** Estimated route: samples less accurate than this (metres) or implying a faster speed (km/h) are left out of the distance. */
+    ROUTE_MAX_ACCURACY_M: z.coerce.number().int().min(10).max(5000).default(200),
+    ROUTE_MAX_SPEED_KMH: z.coerce.number().int().min(10).max(1000).default(150),
     /** When true, a plan the client accepted can no longer be edited (the original rule). Off for now so shops can be moved to another login. */
     PLAN_LOCK_AFTER_CLIENT_ACCEPT: z.enum(['true', 'false']).default('false'),
     /** How often the background sync re-reads Zoho while the switch is on (minutes). Each run is only list pages: details are re-read weekly. */

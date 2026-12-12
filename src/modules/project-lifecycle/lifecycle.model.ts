@@ -66,8 +66,37 @@ const sessionSchema = new Schema(
     startKey: { type: String, required: true },
     endedAt: { type: Date, default: null },
     endedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
-    endKind: { type: String, enum: ['END', 'COMPLETE_END', null], default: null },
+    endKind: { type: String, enum: ['END', 'COMPLETE_END', 'FORCE_END', null], default: null },
     endKey: { type: String, default: null },
+    /** End location: the fix, or why there is none (never invented, never the Start fix). */
+    endGps: { type: gpsSchema, default: undefined },
+    endLocation: { type: new Schema({ unavailable: Boolean, reason: String, attemptedAt: Date }, { _id: false }), default: undefined },
+    /** Shops (stable ids) the person had on this project when the session started / ended. Never rewritten later. */
+    assignedAtStart: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
+    assignedAtEnd: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
+    deviceId: { type: String, default: null },
+    /** Force End by Recce Operations. */
+    forcedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    forceReason: { type: String, default: null },
+    /**
+     * GPS tracking health, kept apart from the work session: a GPS problem never ends, completes or reopens the session.
+     * `lastFixAt` = capture time of the newest accepted fix; `lastSyncAt` = when the server last accepted anything for it.
+     */
+    tracking: {
+      type: new Schema(
+        {
+          health: { type: String, enum: ['TRACKING', 'DELAYED', 'INTERRUPTED', 'STOPPED', 'UNKNOWN'], default: 'UNKNOWN' },
+          lastFixAt: Date,
+          lastSyncAt: Date,
+          lastFix: new Schema({ lat: Number, lng: Number, accuracy: Number }, { _id: false }),
+          failure: new Schema({ reason: String, at: Date }, { _id: false }),
+          fixCount: { type: Number, default: 0 },
+          longRunningAlertedAt: Date,
+        },
+        { _id: false },
+      ),
+      default: () => ({ health: 'UNKNOWN', fixCount: 0 }),
+    },
     /** What the person had when the session closed (server counted). */
     endSummary: { type: Schema.Types.Mixed, default: null },
   },
@@ -97,3 +126,84 @@ const intentSchema = new Schema(
 intentSchema.index({ user: 1, site: 1, clientId: 1 }, { unique: true });
 intentSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 30 * 24 * 3600 });
 export const UploadIntent = model('UploadIntent', intentSchema);
+
+export const FIX_SOURCES = ['START', 'PERIODIC', 'END'] as const;
+export const FAULT_REASONS = ['GPS_DISABLED', 'PERMISSION_DENIED', 'TIMEOUT', 'POOR_ACCURACY', 'SERVICE_INTERRUPTED', 'UNKNOWN'] as const;
+
+/**
+ * One physical GPS reading of a person's phone. Stored once; `sessions` = the person's work sessions it belongs to, decided by the
+ * server from the session boundaries (client session ids are only candidates). Unique per (user, eventId): a retry is a no-op.
+ */
+const fixSchema = new Schema(
+  {
+    eventId: { type: String, required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, default: null },
+    capturedAt: { type: Date, required: true },
+    receivedAt: { type: Date, default: Date.now },
+    lat: { type: Number, required: true },
+    lng: { type: Number, required: true },
+    accuracy: { type: Number, required: true },
+    provider: { type: String, default: null },
+    source: { type: String, enum: FIX_SOURCES, required: true },
+    /** Sessions the server accepted (never raw client input). */
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    projects: { type: [Schema.Types.ObjectId], default: [] },
+    verification: { type: String, enum: ['ACCEPTED', 'ACCEPTED_LATE', 'CLOCK_SUSPECT', 'OTHER_DEVICE'], default: 'ACCEPTED' },
+    /** Phone's monotonic clock reading (device data, informational: used to spot a changed clock). */
+    elapsedMs: { type: Number, default: null },
+    batchId: { type: String, default: null },
+  },
+  { timestamps: false },
+);
+fixSchema.index({ user: 1, eventId: 1 }, { unique: true });
+fixSchema.index({ sessions: 1, capturedAt: 1 });
+fixSchema.index({ user: 1, capturedAt: -1 });
+fixSchema.index({ source: 1, capturedAt: 1 });
+fixSchema.index({ projects: 1 });
+export const LocationFix = model('LocationFix', fixSchema);
+
+/** One tracking interruption (or long-running warning) of one session: opened once, resolved by a recent fix. */
+const alertSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    type: { type: String, enum: ['TRACKING_INTERRUPTED', 'LONG_RUNNING'], required: true },
+    reason: { type: String, default: 'UNKNOWN' },
+    openedAt: { type: Date, default: Date.now },
+    resolvedAt: { type: Date, default: null },
+    lastFixAt: { type: Date, default: null },
+    lastSyncAt: { type: Date, default: null },
+  },
+  { timestamps: false },
+);
+alertSchema.index({ session: 1, type: 1, resolvedAt: 1 });
+alertSchema.index({ project: 1, openedAt: -1 });
+export const TrackingAlert = model('TrackingAlert', alertSchema);
+
+export const SHOP_EVENT_KINDS = ['OPEN', 'CLOSE'] as const;
+export const SHOP_EVENT_REASONS = ['OPENED', 'CLOSED', 'BACKGROUND', 'RESUMED', 'SESSION_ENDED'] as const;
+
+/**
+ * Shop interaction events from the phone: the shop screen was opened / closed (or the app went to the background and came back).
+ * They show interaction time in the app, NOT a confirmed physical arrival or departure. Unique per (user, eventId).
+ */
+const shopEventSchema = new Schema(
+  {
+    eventId: { type: String, required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    site: { type: Schema.Types.ObjectId, ref: 'Site', required: true },
+    kind: { type: String, enum: SHOP_EVENT_KINDS, required: true },
+    reason: { type: String, enum: SHOP_EVENT_REASONS, required: true },
+    at: { type: Date, required: true },
+    receivedAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false },
+);
+shopEventSchema.index({ user: 1, eventId: 1, session: 1 }, { unique: true });
+shopEventSchema.index({ session: 1, at: 1 });
+shopEventSchema.index({ project: 1 });
+export const ShopInteraction = model('ShopInteraction', shopEventSchema);

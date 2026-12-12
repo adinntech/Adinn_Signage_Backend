@@ -18,6 +18,7 @@ export const NOTIFICATION_KINDS = [
   'SHOPS_ADDED',
   /** Any other create / edit / delete on a project, sent to the people working on it. */
   'ACTIVITY',
+  'TRACKING_ALERT',
   /** Shop recce evidence: submitted (for reviewers), a review decision or rework request (for the recce person). */
   'RECCE_SUBMITTED',
   'RECCE_REVIEWED',
