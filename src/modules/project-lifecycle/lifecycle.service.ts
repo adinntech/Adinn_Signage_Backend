@@ -139,8 +139,9 @@ function view(rec: any, ev: Ev, active: any | null) {
   const completed = rec.lifecycle === 'COMPLETED';
   const inProgress = rec.sessionState === 'IN_PROGRESS';
   const canStart = !completed && !inProgress && !ev.projectClosed && (ev.counts.assigned > 0 || ev.counts.unclaimed > 0);
-  const canEnd = inProgress;
   const canCompleteEnd = inProgress && !completed && !ev.projectClosed && ev.allSubmitted;
+  // When everything is submitted the only way out of the session is Complete & End (the server refuses a plain End).
+  const canEnd = inProgress && !canCompleteEnd;
   return {
     projectId: String(rec.project),
     lifecycle: rec.lifecycle as Lifecycle,
@@ -240,6 +241,11 @@ async function closeSession(actor: Actor, projectId: string, input: z.infer<type
   const replay = await ProjectWorkSession.findOne({ assignee: oid(actor.id), project: oid(projectId), endKey: input.idempotencyKey }).lean();
   if (replay) return view(r0, ev, await activeOf(r0));
   if (r0.sessionState !== 'IN_PROGRESS' || !r0.activeSession) throw new AppError(409, 'NO_ACTIVE_SESSION', 'There is no active session to end. Start the project first.');
+  // Everything assigned is submitted: a plain End would leave the project open and let Start run again (a bypass of the completion
+  // lock). The person must use Complete & End, which records the completion. Force End by Operations is a separate path.
+  if (kind === 'END' && ev.allSubmitted && !ev.projectClosed) {
+    throw new AppError(409, 'COMPLETE_END_REQUIRED', 'All your shops are submitted. Use Complete & End to finish this project.', ev.counts);
+  }
   if (kind === 'COMPLETE_END' && !(ev.allSubmitted && !ev.projectClosed)) {
     throw new AppError(409, 'NOT_ELIGIBLE', 'Some of your shops are not finished yet, so the project cannot be completed. Use End instead.', ev.counts);
   }

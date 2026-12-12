@@ -153,6 +153,17 @@ const fixSchema = new Schema(
     /** Phone's monotonic clock reading (device data, informational: used to spot a changed clock). */
     elapsedMs: { type: Number, default: null },
     batchId: { type: String, default: null },
+    /** Device data when the phone reported it (null = not reported, never guessed). */
+    speed: { type: Number, default: null },
+    bearing: { type: Number, default: null },
+    mock: { type: Boolean, default: null },
+    /** Age of the reading when the phone took it (a stale cached reading is refused on the phone). */
+    fixAgeMs: { type: Number, default: null },
+    /** Derived on the server from `accuracy` (GPS_QUALITY_PREFERRED_M / GPS_QUALITY_ACCEPTABLE_M). A label only, not an eligibility rule. */
+    quality: { type: String, enum: ['PREFERRED', 'ACCEPTABLE', 'LOW', null], default: null },
+    captureReason: { type: String, default: null },
+    /** Which part of the app sent it: the app screen ('APP') or the Android background service ('NATIVE'). */
+    via: { type: String, enum: ['APP', 'NATIVE', null], default: null },
   },
   { timestamps: false },
 );
@@ -207,3 +218,24 @@ shopEventSchema.index({ user: 1, eventId: 1, session: 1 }, { unique: true });
 shopEventSchema.index({ session: 1, at: 1 });
 shopEventSchema.index({ project: 1 });
 export const ShopInteraction = model('ShopInteraction', shopEventSchema);
+
+/**
+ * Permission for the Android background service to send THIS person's GPS points without the app screen: an opaque random token,
+ * stored only as a SHA-256 hash, limited to the tracking upload endpoint, bound to one phone (deviceId), short-lived and revoked on
+ * sign out, re-issue and account deactivation. It is not an access token and cannot call any other API.
+ */
+const grantSchema = new Schema(
+  {
+    tokenHash: { type: String, required: true, unique: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, required: true },
+    expiresAt: { type: Date, required: true },
+    revokedAt: { type: Date, default: null },
+    revokedReason: { type: String, default: null },
+    lastUsedAt: { type: Date, default: null },
+  },
+  { timestamps: true },
+);
+grantSchema.index({ user: 1, deviceId: 1, revokedAt: 1 });
+grantSchema.index({ expiresAt: 1 });
+export const TrackingGrant = model('TrackingGrant', grantSchema);

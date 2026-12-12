@@ -35,7 +35,7 @@ export type DeliveryStatus = (typeof DELIVERY_STATUSES)[number];
 /** One attempt trail per channel. In-app delivery is the notification record itself; EMAIL and browser PUSH are tracked here. */
 const deliverySchema = new Schema(
   {
-    channel: { type: String, enum: ['EMAIL', 'PUSH'], required: true },
+    channel: { type: String, enum: ['EMAIL', 'PUSH', 'MOBILE_PUSH'], required: true },
     status: { type: String, enum: DELIVERY_STATUSES, required: true },
     to: String,
     attempts: { type: Number, default: 0 },

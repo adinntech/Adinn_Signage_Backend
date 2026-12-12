@@ -7,10 +7,13 @@ import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { publish } from './notification.hub';
 import { mailAvailable, renderMail, sendMail } from './mail.service';
+import { deviceTokenCount, mobilePushAvailable, sendMobilePush } from './fcm.service';
 import { pushAvailable, sendPush, subscriptionCount } from './push.service';
 import { Notification, type NotificationKind } from './notification.model';
 
 /** Kinds that need someone to act, so they are also emailed. The rest stay in the app to avoid inbox noise. */
+/** Events that must reach a phone with the app closed. */
+const MOBILE_PUSH_KINDS = new Set<NotificationKind>(['TRACKING_ALERT']);
 const EMAIL_KINDS = new Set<NotificationKind>(['PROJECT_ASSIGNED', 'PROJECT_REASSIGNED', 'PROJECT_CANCELLED', 'PROJECT_LOSS', 'APPROVAL_CORRECTION', 'ORDER_ASSIGNED']);
 const MAX_ATTEMPTS = 3;
 const OPS_ROLES = new Set(['OPERATIONS', 'RECCE_COORDINATOR']);
@@ -53,10 +56,15 @@ export async function notify(spec: NotifySpec): Promise<void> {
       const wantsEmail = EMAIL_KINDS.has(spec.kind);
       const skipReason = !wantsEmail ? undefined : !u.email ? 'No email address on the account' : !mailAvailable() ? 'Email is not configured on the server' : undefined;
       const now = new Date();
-      const delivery: { channel: 'EMAIL' | 'PUSH'; status: 'QUEUED' | 'SKIPPED'; to?: string | undefined; attempts: number; lastError?: string | undefined; updatedAt: Date }[] = [];
+      const delivery: { channel: 'EMAIL' | 'PUSH' | 'MOBILE_PUSH'; status: 'QUEUED' | 'SKIPPED'; to?: string | undefined; attempts: number; lastError?: string | undefined; updatedAt: Date }[] = [];
       if (wantsEmail) delivery.push({ channel: 'EMAIL', status: skipReason ? 'SKIPPED' : 'QUEUED', to: u.email, attempts: 0, lastError: skipReason, updatedAt: now });
       // Browser push goes out for every event, to every browser this person allowed notifications in.
       const pushSkip = !pushAvailable() ? 'Browser push is not configured on the server' : (await subscriptionCount(String(u._id))) === 0 ? 'No browser has allowed notifications yet' : undefined;
+      if (MOBILE_PUSH_KINDS.has(spec.kind)) {
+        // Phone push (FCM): only for events that must reach a phone whose app is closed. SENT = FCM accepted, never "shown on the phone".
+        const mSkip = !mobilePushAvailable() ? 'Mobile push (FCM) is not configured on the server' : (await deviceTokenCount(String(u._id))) === 0 ? 'No phone has registered for push' : undefined;
+        delivery.push({ channel: 'MOBILE_PUSH', status: mSkip ? 'SKIPPED' : 'QUEUED', attempts: 0, lastError: mSkip, updatedAt: now });
+      }
       if (spec.kind !== 'ADMIN_ACTIVITY') delivery.push({ channel: 'PUSH', status: pushSkip ? 'SKIPPED' : 'QUEUED', attempts: 0, lastError: pushSkip, updatedAt: now });
       try {
         const doc = await Notification.create({
@@ -78,6 +86,7 @@ export async function notify(spec: NotifySpec): Promise<void> {
         publish(String(u._id), 'notification', toItem(doc.toObject() as never));
         if (delivery.some((d) => d.channel === 'EMAIL' && d.status === 'QUEUED')) void deliverEmail(String(doc._id));
         if (delivery.some((d) => d.channel === 'PUSH' && d.status === 'QUEUED')) void deliverPush(String(doc._id), u.role);
+        if (delivery.some((d) => d.channel === 'MOBILE_PUSH' && d.status === 'QUEUED')) void deliverMobilePush(String(doc._id));
       } catch (e) {
         if ((e as { code?: number }).code !== 11000) throw e; // 11000: already notified for this event
       }
@@ -130,6 +139,25 @@ export async function deliverPush(notificationId: string, role: string): Promise
     d.status = 'FAILED';
     d.lastError = e instanceof Error ? e.message.slice(0, 300) : 'Push failed';
   }
+  await n.save();
+}
+
+/** Phone push for one notification; records provider acceptance or the failure (never claims the phone showed it). */
+export async function deliverMobilePush(notificationId: string): Promise<void> {
+  const n = await Notification.findById(notificationId);
+  const d = n?.deliveries.find((x) => x.channel === 'MOBILE_PUSH');
+  if (!n || !d || d.status === 'SENT' || d.status === 'SKIPPED') return;
+  d.attempts = (d.attempts ?? 0) + 1;
+  d.updatedAt = new Date();
+  try {
+    const r = await sendMobilePush(String(n.recipient), { title: n.title, body: n.body, channelId: 'tracking_alerts', tag: String(n._id), data: { route: n.kind === 'TRACKING_ALERT' ? 'tracking_status' : 'notifications', notificationId: String(n._id) } });
+    if (r.sent > 0) { d.status = 'SENT'; d.sentAt = new Date(); d.lastError = undefined as never; }
+    else { d.status = 'FAILED'; d.lastError = r.error ?? 'No phone accepted the notification'; }
+  } catch (e) {
+    d.status = 'FAILED';
+    d.lastError = e instanceof Error ? e.message.slice(0, 300) : 'Push failed';
+  }
+  console.log(JSON.stringify({ event: 'MOBILE_PUSH', notification: String(n._id), kind: n.kind, status: d.status, attempts: d.attempts, error: d.lastError ?? null })); // no token, no coordinates
   await n.save();
 }
 

@@ -40,11 +40,21 @@ export const fixesBody = z.object({
     source: z.literal('PERIODIC'), // START / END fixes are made by the server from the Start / End requests
     sessionIds: z.array(objectId).min(1).max(20),
     elapsedMs: z.number().int().min(0).optional(),
+    speed: z.number().min(0).max(300).optional(),
+    bearing: z.number().min(0).max(360).optional(),
+    mock: z.boolean().optional(),
+    fixAgeMs: z.number().int().min(0).max(24 * 3600_000).optional(),
+    captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED']).optional(),
   }).strict()).max(100).default([]),
   faults: z.array(z.object({ eventId, at: z.coerce.date(), reason: z.enum(FAULT_REASONS), sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(50).default([]),
   /** Shop screen opened / closed in the app (interaction time, not physical arrival). */
   shopEvents: z.array(z.object({ eventId, at: z.coerce.date(), kind: z.enum(SHOP_EVENT_KINDS), reason: z.enum(SHOP_EVENT_REASONS), siteId: objectId, sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(100).default([]),
 }).strict();
+
+/** Quality label from horizontal accuracy (metres). Not an eligibility rule: a Low reading is stored as evidence and labelled. */
+export function qualityOf(accuracy: number): 'PREFERRED' | 'ACCEPTABLE' | 'LOW' {
+  return accuracy <= env.GPS_QUALITY_PREFERRED_M ? 'PREFERRED' : accuracy <= env.GPS_QUALITY_ACCEPTABLE_M ? 'ACCEPTABLE' : 'LOW';
+}
 
 /* ------------------------------------------------ geometry ------------------------------------------------ */
 
@@ -84,6 +94,49 @@ export function routeOf<T extends { lat: number; lng: number; accuracy: number; 
   return { points: kept, distanceM: total, skipped, skippedBy, rules };
 }
 
+/**
+ * Estimated stationary time from ACCEPTED chronological fixes. A stay starts at its first reliable point (its anchor); each later point
+ * within STATIONARY_RADIUS_M of the ANCHOR (not of the previous point, so slow drift cannot chain) extends it. A point further away
+ * closes the stay and starts a new one. Readings less accurate than STATIONARY_MAX_ACCURACY_M are ignored (neither stay nor move).
+ * Time counts only between consecutive in-stay points that are at most STATIONARY_MAX_GAP_MIN apart: a longer gap is MISSING, not stationary.
+ * `current` stops growing when the last fix is stale (tracking interrupted) and is never "idle" evidence.
+ */
+export function stationaryOf<T extends { lat: number; lng: number; accuracy: number; capturedAt: Date }>(points: T[], opts: { now?: Date; active?: boolean } = {}) {
+  const radius = env.STATIONARY_RADIUS_M;
+  const maxGap = env.STATIONARY_MAX_GAP_MIN * MIN;
+  const reliable = [...points].filter((p) => p.accuracy <= env.STATIONARY_MAX_ACCURACY_M).sort((a, b) => +a.capturedAt - +b.capturedAt);
+  type Ep = { anchor: { lat: number; lng: number }; from: Date; to: Date; durationMs: number; points: number };
+  const episodes: Ep[] = [];
+  const missing: { from: Date; to: Date; ms: number }[] = [];
+  let cur: Ep | null = null;
+  let prev: T | null = null;
+  for (const p of reliable) {
+    if (prev && +p.capturedAt - +prev.capturedAt > maxGap) missing.push({ from: prev.capturedAt, to: p.capturedAt, ms: +p.capturedAt - +prev.capturedAt });
+    if (cur && metres(cur.anchor, p) <= radius) {
+      const gap = +p.capturedAt - +cur.to;
+      if (gap <= maxGap) cur.durationMs += gap;
+      cur.to = p.capturedAt;
+      cur.points++;
+    } else {
+      cur = { anchor: { lat: p.lat, lng: p.lng }, from: p.capturedAt, to: p.capturedAt, durationMs: 0, points: 1 };
+      episodes.push(cur);
+    }
+    prev = p;
+  }
+  const now = opts.now ?? new Date();
+  const last = episodes[episodes.length - 1];
+  const stale = !!last && !!opts.active && +now - +last.to > alertMs();
+  const status = !last ? 'UNKNOWN' : stale ? 'STALE' : last.points >= 2 && last.durationMs > 0 ? 'STATIONARY' : 'MOVING_OR_NEW';
+  return {
+    radiusM: radius,
+    status: status as 'UNKNOWN' | 'STALE' | 'STATIONARY' | 'MOVING_OR_NEW',
+    current: last ? { since: last.from, lastAt: last.to, durationMs: last.durationMs, points: last.points, anchor: last.anchor } : null,
+    episodes: episodes.filter((e) => e.points >= 2 && e.durationMs > 0).slice(-50),
+    missingIntervals: missing.slice(-50),
+    note: 'Estimated from GPS samples only. Time between samples more than ' + env.STATIONARY_MAX_GAP_MIN + ' minutes apart is not counted. It does not mean the person was idle.',
+  };
+}
+
 /* ------------------------------------------------ session window ------------------------------------------------ */
 
 type Sess = { _id: Types.ObjectId; project: Types.ObjectId; startedAt: Date; endedAt: Date | null; deviceId?: string | null };
@@ -100,13 +153,13 @@ export async function recordLifecycleFix(userId: string, session: { _id: Types.O
   const at = gps.deviceTime && Math.abs(+gps.deviceTime - Date.now()) < 24 * 3600_000 ? gps.deviceTime : new Date();
   await LocationFix.updateOne(
     { user: oid(userId), eventId: `lifecycle:${session._id}:${source}` },
-    { $setOnInsert: { user: oid(userId), eventId: `lifecycle:${session._id}:${source}`, deviceId: deviceId ?? null, capturedAt: at, receivedAt: new Date(), lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, provider: null, source, sessions: [session._id], projects: [session.project], verification: 'ACCEPTED' } },
+    { $setOnInsert: { user: oid(userId), eventId: `lifecycle:${session._id}:${source}`, deviceId: deviceId ?? null, capturedAt: at, receivedAt: new Date(), lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, provider: null, source, sessions: [session._id], projects: [session.project], verification: 'ACCEPTED', quality: qualityOf(gps.accuracy), via: 'APP' } },
     { upsert: true },
   );
   return at;
 }
 
-export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>) {
+export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>, opts: { via?: 'APP' | 'NATIVE' } = {}) {
   const now = new Date();
   const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds)])];
   // Client ids are candidates only: a session counts when it belongs to THIS login.
@@ -141,7 +194,7 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
     const other = !!input.deviceId && sessions.some((s) => s.deviceId && s.deviceId !== input.deviceId);
     const r = await LocationFix.updateOne(
       { user: oid(actor.id), eventId: f.eventId },
-      { $setOnInsert: { user: oid(actor.id), eventId: f.eventId, deviceId: input.deviceId ?? null, capturedAt: at, receivedAt: now, lat: f.lat, lng: f.lng, accuracy: f.accuracy, provider: f.provider ?? null, source: 'PERIODIC', sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map(oid), verification: suspect ? 'CLOCK_SUSPECT' : other ? 'OTHER_DEVICE' : +now - +at > LATE_MS ? 'ACCEPTED_LATE' : 'ACCEPTED', elapsedMs: f.elapsedMs ?? null, batchId: input.batchId ?? null } },
+      { $setOnInsert: { user: oid(actor.id), eventId: f.eventId, deviceId: input.deviceId ?? null, capturedAt: at, receivedAt: now, lat: f.lat, lng: f.lng, accuracy: f.accuracy, provider: f.provider ?? null, source: 'PERIODIC', sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map(oid), verification: suspect ? 'CLOCK_SUSPECT' : other ? 'OTHER_DEVICE' : +now - +at > LATE_MS ? 'ACCEPTED_LATE' : 'ACCEPTED', elapsedMs: f.elapsedMs ?? null, batchId: input.batchId ?? null, speed: f.speed ?? null, bearing: f.bearing ?? null, mock: f.mock ?? null, fixAgeMs: f.fixAgeMs ?? null, quality: qualityOf(f.accuracy), captureReason: f.captureReason ?? null, via: opts.via ?? 'APP' } },
       { upsert: true },
     );
     if (!r.upsertedCount) { duplicate.push(f.eventId); continue; }
@@ -251,7 +304,7 @@ export async function sweepTracking(now = new Date()) {
   for (const [userId, list] of opened) {
     // The person gets ONE notification even when the same phone affects several projects; the office gets one per project.
     // Kind TRACKING_ALERT: the phone opens its tracking status screen (with the real cause) from it. The project codes are listed once.
-    await notify({ recipients: [userId], kind: 'TRACKING_ALERT', title: 'Location Not Updated', body: `Your project location has not been updated. Please check GPS, internet and app permissions. (${[...new Set(list.map((x) => x.code))].join(', ')})`, path: 'tracking', dedupe: () => `track-user:${String(list[0]!.alertId)}` });
+    await notify({ recipients: [userId], kind: 'TRACKING_ALERT', title: 'Location Not Updated', body: `Your project location has not been updated for more than ${env.TRACKING_ALERT_MINUTES} minutes. Please check your GPS, internet connection and app permissions. Projects: ${[...new Set(list.map((x) => x.code))].join(', ')}.`, path: 'tracking', dedupe: () => `track-user:${String(list[0]!.alertId)}` });
     const person = await User.findById(userId).select('name').lean();
     for (const a of list) {
       await notify({ recipients: await officeRecipients(a.project), kind: 'ACTIVITY', title: 'Recce tracking interrupted', body: `${person?.name ?? 'A recce person'}: no location for more than ${env.TRACKING_ALERT_MINUTES} minutes on ${a.code}.`, project: { _id: a.project, code: a.code }, path: `/recce-tracking?project=${String(a.project)}`, dedupe: (r) => `track-office:${String(a.alertId)}:${r}` });

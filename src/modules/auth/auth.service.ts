@@ -315,7 +315,12 @@ export async function logout(token?: string) {
     const u = await User.findById(stored.user).select('role').lean();
     if (u && (u.role === 'VENDOR' || u.role === 'RECCE_EXECUTIVE')) await assertNoActiveSessions(String(stored.user));
   }
-  if (stored) await RefreshToken.updateMany({ family: stored.family, revokedAt: null }, { revokedAt: new Date() });
+  if (stored) {
+    await RefreshToken.updateMany({ family: stored.family, revokedAt: null }, { revokedAt: new Date() });
+    // The Android background tracking permission ends with the sign out too.
+    const { revokeUserGrants } = await import('../project-lifecycle/tracking.grant');
+    await revokeUserGrants(String(stored.user));
+  }
 }
 
 // ---- Forgot MPIN / password (emailed 6-digit code) ----

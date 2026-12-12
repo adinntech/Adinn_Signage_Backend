@@ -187,6 +187,60 @@ describe('project Start / End / Complete & End', () => {
     expect((await draft('EXEC', p.ids[0]!)).body.error.code).toBe('PROJECT_COMPLETED');
   });
 
+  it('completion lock: a plain End cannot bypass Complete & End; Start stays locked until rework or a new shop, then locks again', async () => {
+    const p = await makeProject(2, 'IN_HOUSE');
+    await start('EXEC', p.projectId);
+    await setStatus(p.ids[0]!, 'EXEC', 'SUBMITTED');
+    await setStatus(p.ids[1]!, 'EXEC', 'APPROVED'); // reviewer approval is not needed, but it also qualifies
+    expect((await life('EXEC', p.projectId)).body.data).toMatchObject({ bottomAction: 'COMPLETE_END', canEnd: false, canCompleteEnd: true });
+    const plain = await end('EXEC', p.projectId);
+    expect(plain.status).toBe(409);
+    expect(plain.body.error.code).toBe('COMPLETE_END_REQUIRED');
+    expect((await life('EXEC', p.projectId)).body.data.sessionState).toBe('IN_PROGRESS'); // nothing changed
+    const key = k();
+    const twice = await Promise.all([done('EXEC', p.projectId, key), done('EXEC', p.projectId, key)]);
+    expect(twice.some((r) => r.status === 200)).toBe(true);
+    expect((await done('EXEC', p.projectId, key)).status).toBe(200); // the retry of the same Complete & End
+    const { ProjectWorkSession, ProjectLifecycle } = await import('../src/modules/project-lifecycle/lifecycle.model');
+    expect(await ProjectWorkSession.countDocuments({ project: p.projectId, assignee: uid.EXEC, endKind: 'COMPLETE_END' })).toBe(1);
+    // refresh, a new token (logout/login or another phone) and a stale client all see the same server state
+    for (let i = 0; i < 2; i++) expect((await life('EXEC', p.projectId)).body.data).toMatchObject({ lifecycle: 'COMPLETED', canStart: false });
+    const relogin = (await api().post('/api/v1/auth/login').send({ email: 'exec@t.com', password: 'Passw0rd!x' })).body.data.accessToken;
+    const direct = await api().post(`/api/v1/recce/projects/${p.projectId}/lifecycle/start`).set({ Authorization: `Bearer ${relogin}` }).send({ idempotencyKey: k(), gps: GPS, deviceId: 'another-phone' });
+    expect(direct.body.error.code).toBe('PROJECT_COMPLETED');
+    expect((await Promise.all([start('EXEC', p.projectId), start('EXEC', p.projectId)])).every((r) => r.body.error?.code === 'PROJECT_COMPLETED')).toBe(true);
+    // removing a shop from the person, or a reviewer status change that keeps it submitted, does not reopen it
+    const { Site } = await import('../src/modules/sites/site.model');
+    await Site.updateOne({ _id: p.ids[1] }, { $set: { assignedTo: uid.EXEC2 } });
+    await setStatus(p.ids[0]!, 'EXEC', 'UNDER_REVIEW');
+    expect((await life('EXEC', p.projectId)).body.data).toMatchObject({ lifecycle: 'COMPLETED', canStart: false });
+    // rework reopens Start; after the corrected shop is submitted again, Complete & End locks it again
+    await setStatus(p.ids[0]!, 'EXEC', 'REWORK_REQUIRED');
+    expect((await life('EXEC', p.projectId)).body.data).toMatchObject({ lifecycle: 'REWORK_REQUIRED', canStart: true });
+    await start('EXEC', p.projectId);
+    await setStatus(p.ids[0]!, 'EXEC', 'SUBMITTED');
+    expect((await end('EXEC', p.projectId)).body.error.code).toBe('COMPLETE_END_REQUIRED');
+    expect((await done('EXEC', p.projectId)).body.data).toMatchObject({ lifecycle: 'COMPLETED', canStart: false });
+    // a newly assigned shop reopens it; the earlier submitted shop stays read-only (shop editing is checked by the recce rules)
+    await Site.create({ project: p.projectId, seq: 8, scenario: 'MEASUREMENT_REQUIRED', siteCode: `LC-L${counter}`, shopName: 'added', channel: 'IN_HOUSE', assignedTo: uid.EXEC });
+    expect((await life('EXEC', p.projectId)).body.data).toMatchObject({ lifecycle: 'ACTIVE', canStart: true });
+    const rec = await ProjectLifecycle.findOne({ project: p.projectId, assignee: uid.EXEC }).lean();
+    expect(rec!.transitions.map((t: { kind: string }) => t.kind)).toEqual(expect.arrayContaining(['COMPLETED', 'REOPENED_REWORK', 'REOPENED_NEW_SHOP']));
+    expect(await ProjectWorkSession.countDocuments({ project: p.projectId, assignee: uid.EXEC, endKind: 'COMPLETE_END' })).toBe(2); // history kept
+  });
+
+  it('legacy: every shop already submitted with no completion record is never marked completed by itself', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    await setStatus(p.ids[0]!, 'EXEC', 'SUBMITTED');
+    const v = await life('EXEC', p.projectId);
+    expect(v.body.data).toMatchObject({ lifecycle: 'ACTIVE', sessionState: 'NOT_STARTED', completedAt: null, canStart: true });
+    const { ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
+    expect(await ProjectWorkSession.countDocuments({ project: p.projectId })).toBe(0); // no invented session
+    await start('EXEC', p.projectId);
+    expect((await life('EXEC', p.projectId)).body.data.bottomAction).toBe('COMPLETE_END');
+    expect((await done('EXEC', p.projectId)).body.data.lifecycle).toBe('COMPLETED');
+  });
+
   it('a new shop reopens a completed project (Start again); rework flips it to REWORK_REQUIRED', async () => {
     const p = await makeProject(1, 'IN_HOUSE');
     await start('EXEC', p.projectId);

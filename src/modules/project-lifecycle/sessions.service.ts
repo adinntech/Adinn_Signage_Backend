@@ -13,7 +13,8 @@ import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert } from './lifecycle.model';
-import { metres, routeOf } from './tracking.service';
+import { RecceSubmission } from '../recce-review/recceReview.model';
+import { metres, routeOf, stationaryOf } from './tracking.service';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const MAX_ROUTE_POINTS = 1500;
@@ -196,6 +197,10 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
   return {
     sessionId: String(s._id), status: s.endedAt ? 'ENDED' : 'ACTIVE', startedAt: s.startedAt, endedAt: s.endedAt ?? null,
     points: sample(r.points, MAX_ROUTE_POINTS).map((p) => ({ at: p.capturedAt, receivedAt: p.receivedAt, lat: p.lat, lng: p.lng, accuracy: p.accuracy, source: p.source, legM: Math.round(p.legM), sync: +p.receivedAt - +p.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME', verification: p.verification })),
+    stationary: stationaryOf(r.points, { now, active: !s.endedAt }),
+    missingIntervals: stationaryOf(r.points, { now }).missingIntervals,
+    sessionDurationMs: fullMs(s, now),
+    latestAccepted: r.points.length ? { at: r.points[r.points.length - 1]!.capturedAt, lat: r.points[r.points.length - 1]!.lat, lng: r.points[r.points.length - 1]!.lng, accuracy: r.points[r.points.length - 1]!.accuracy } : null,
     totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
     distanceNote: `Estimated from GPS samples (straight lines between accepted points), not road distance. Points less accurate than ${r.rules.maxAccuracyM} m, repeated readings and jumps faster than ${r.rules.maxSpeedKmh} km/h are left out; missing intervals are not filled in.`,
     tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, lastFix: s.tracking?.lastFix ?? null, failure: s.tracking?.failure ?? null, nextCaptureAt: s.endedAt || !s.tracking?.lastFixAt ? null : new Date(+s.tracking.lastFixAt + 10 * 60_000), stale: !s.endedAt && +now - +(s.tracking?.lastFixAt ?? s.startedAt) > env.TRACKING_ALERT_MINUTES * 60_000 },
@@ -285,8 +290,14 @@ export async function sessionAlerts(actor: Actor, projectId: string, sessionId?:
   return list.map((a) => ({ id: String(a._id), sessionId: String(a.session), person: name.get(String(a.user)) ?? '', type: a.type, reason: a.reason, openedAt: a.openedAt, resolvedAt: a.resolvedAt ?? null, status: a.resolvedAt ? 'RESOLVED' : 'OPEN', lastFixAt: a.lastFixAt ?? null, lastSyncAt: a.lastSyncAt ?? null }));
 }
 
-/** Live view: every person of the project with their latest session and last known position; an old point is marked stale, never "live". */
-export async function liveView(actor: Actor, projectId: string) {
+const SHOP_STATUS = (status?: string | null) =>
+  status === 'APPROVED' || status === 'SUBMITTED' || status === 'UNDER_REVIEW' ? 'SUBMITTED' : status === 'REWORK_REQUIRED' || status === 'REJECTED' ? 'REWORK' : status === 'IN_PROGRESS' ? 'PENDING' : 'NOT_STARTED';
+
+/**
+ * Live view: every person of the project with their latest session and last known position; an old point is marked stale, never "live".
+ * `shopId` (optional) adds the straight-line distance from each person's latest valid fix to that shop.
+ */
+export async function liveView(actor: Actor, projectId: string, shopId?: string) {
   await assertLiveProject(actor, projectId);
   const sessions = await ProjectWorkSession.find({ project: oid(projectId) }).sort({ startedAt: -1 }).lean();
   const who = await people(sessions);
@@ -297,20 +308,120 @@ export async function liveView(actor: Actor, projectId: string) {
     const prev = byPerson.get(key);
     if (!prev || (!s.endedAt && prev.endedAt)) byPerson.set(key, s); // an active session wins over older ended ones
   }
-  const persons = [...byPerson.values()].map((s) => {
+  const picked = [...byPerson.values()];
+  const shopRow = shopId && Types.ObjectId.isValid(shopId) ? await Site.findOne({ _id: shopId, project: oid(projectId), deletedAt: null }).select('lat lng siteCode').lean() : null;
+  const sessIds = picked.map((s) => s._id);
+  // One query for every person's accepted fixes (route distance + stationary): bounded to the picked sessions.
+  const fixes = sessIds.length ? await LocationFix.find({ sessions: { $in: sessIds } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean() : [];
+  const persons = picked.map((s) => {
     const last = s.tracking?.lastFix;
     const at = s.tracking?.lastFixAt ?? null;
     const stale = !at || +now - +at > env.TRACKING_ALERT_MINUTES * 60_000;
+    const mine = fixes.filter((f) => f.sessions.some((x) => String(x) === String(s._id)));
+    const route = routeOf(mine);
+    const st = stationaryOf(route.points, { now, active: !s.endedAt });
+    const label = s.endedAt ? 'Last known location — Session ended' : s.tracking?.health === 'INTERRUPTED' ? 'Last known location — Tracking interrupted' : stale ? 'Last known location — Not recent' : 'Current location';
+    const hasShop = shopRow?.lat != null && shopRow?.lng != null;
     return {
       person: { id: String(s.assignee), name: who.get(String(s.assignee))?.name ?? 'Unknown', type: s.channel, vendorName: who.get(String(s.assignee))?.vendorName ?? null },
       sessionId: String(s._id), status: s.endedAt ? 'ENDED' : 'ACTIVE', startedAt: s.startedAt, endedAt: s.endedAt ?? null, durationMs: fullMs(s, now),
-      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: at, lastSyncAt: s.tracking?.lastSyncAt ?? null },
-      lastLocation: last?.lat != null ? { lat: last.lat, lng: last.lng, accuracy: last.accuracy, at, stale } : null,
+      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: at, lastSyncAt: s.tracking?.lastSyncAt ?? null, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },
+      lastLocation: last?.lat != null ? { lat: last.lat, lng: last.lng, accuracy: last.accuracy, at, stale, live: !stale && !s.endedAt, label } : null,
       locationAvailable: last?.lat != null,
+      distanceTravelledM: Math.round(route.distanceM),
+      acceptedPoints: route.points.length,
+      stationary: { status: st.status, durationMs: st.current?.durationMs ?? 0, since: st.current?.since ?? null, radiusM: st.radiusM },
+      distanceToShop: shopId ? (!shopRow ? { available: false, reason: 'SHOP_NOT_FOUND' } : !hasShop ? { available: false, reason: 'SHOP_LOCATION_UNAVAILABLE' } : last?.lat == null ? { available: false, reason: 'PERSON_LOCATION_UNAVAILABLE' } : { available: true, metres: Math.round(metres({ lat: last.lat, lng: last.lng }, { lat: shopRow!.lat!, lng: shopRow!.lng! })), basedOn: at, stale, straightLine: true }) : undefined,
     };
   });
-  const shops = await Site.find({ project: oid(projectId), deletedAt: null, lat: { $ne: null }, lng: { $ne: null } }).select('siteCode shopName dealerName lat lng assignedTo').limit(500).lean();
-  return { generatedAt: now, staleAfterMinutes: env.TRACKING_ALERT_MINUTES, persons, shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null })) };
+  const shops = await Site.find({ project: oid(projectId), deletedAt: null, lat: { $ne: null }, lng: { $ne: null } }).select('siteCode shopName dealerName address1 address2 district lat lng assignedTo').limit(500).lean();
+  const subs = await RecceSubmission.find({ site: { $in: shops.map((x) => x._id) } }).select('site status').lean();
+  const stBy = new Map(subs.map((x) => [String(x.site), x.status]));
+  const subBy = new Map(subs.map((x) => [String(x.site), String(x._id)]));
+  const inter = await ShopInteraction.aggregate([{ $match: { project: oid(projectId) } }, { $sort: { at: 1 } }, { $group: { _id: { s: '$session', site: '$site' }, ev: { $push: { k: '$kind', at: '$at' } } } }]);
+  const ms = new Map<string, number>();
+  for (const g of inter) {
+    let openAt: Date | null = null;
+    let total = 0;
+    for (const e of g.ev as { k: string; at: Date }[]) {
+      if (e.k === 'OPEN') openAt = e.at;
+      else if (openAt) { total += +e.at - +openAt; openAt = null; }
+    }
+    ms.set(String(g._id.site), (ms.get(String(g._id.site)) ?? 0) + total);
+  }
+  const names = await User.find({ _id: { $in: shops.map((x) => x.assignedTo).filter(Boolean) } }).select('name').lean();
+  const nameBy = new Map(names.map((u) => [String(u._id), u.name]));
+  return {
+    generatedAt: now, staleAfterMinutes: env.TRACKING_ALERT_MINUTES, persons,
+    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null })),
+  };
+}
+
+/* ------------------------------------------------ overall route ------------------------------------------------ */
+
+/** Same filters as the session list, but every matching session (not one page). Bounded: at most this many sessions / points. */
+export const overallQuery = sessionsQuery.omit({ page: true, limit: true });
+const MAX_OVERALL_SESSIONS = 200;
+const MAX_OVERALL_FIXES = 60_000;
+const MAX_POINTS_PER_SESSION = 600;
+
+/**
+ * Track Overall: one route PER SESSION (never joined to another session), with its own Start / End, distance, stationary time and gaps.
+ * Distances and stationary time come from the full accepted points; only the drawn line is thinned to MAX_POINTS_PER_SESSION.
+ * `number` = the session's position among the person's sessions on this project (1 = their first), stable across filters.
+ */
+export async function overallRoute(actor: Actor, projectId: string, q: z.infer<typeof overallQuery>) {
+  const { project, sessions: all, from, to, now } = await matching(actor, projectId, { ...q, page: 1, limit: 100 });
+  const truncated = all.length > MAX_OVERALL_SESSIONS;
+  const sessions = all.slice(0, MAX_OVERALL_SESSIONS).sort((a, b) => +a.startedAt - +b.startedAt);
+  const who = await people(sessions);
+  // Session number per person: counted over ALL of the person's sessions on the project, not only the filtered ones.
+  const starts = await ProjectWorkSession.find({ project: oid(projectId), assignee: { $in: [...new Set(sessions.map((s) => String(s.assignee)))].map(oid) } }).select('assignee channel startedAt').sort({ startedAt: 1 }).lean();
+  const number = new Map<string, number>();
+  const seen = new Map<string, number>();
+  for (const s of starts) { const k = `${s.assignee}:${s.channel}`; const n = (seen.get(k) ?? 0) + 1; seen.set(k, n); number.set(String(s._id), n); }
+  const ids = sessions.map((s) => s._id);
+  const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids } }).select('lat lng accuracy capturedAt receivedAt source sessions quality').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
+  const fixesTruncated = fixes.length >= MAX_OVERALL_FIXES;
+  const bySession = new Map<string, typeof fixes>();
+  for (const f of fixes) for (const sid of f.sessions) { const k = String(sid); if (!bySession.has(k)) bySession.set(k, []); bySession.get(k)!.push(f); }
+  const alerts = ids.length ? await TrackingAlert.find({ session: { $in: ids } }).select('session type reason openedAt resolvedAt').lean() : [];
+  const items = sessions.map((s) => {
+    const mine = bySession.get(String(s._id)) ?? [];
+    const r = routeOf(mine);
+    const st = stationaryOf(r.points, { now, active: !s.endedAt });
+    const p = who.get(String(s.assignee));
+    const lastAt = s.tracking?.lastFixAt ?? null;
+    const stale = !s.endedAt && (!lastAt || +now - +lastAt > env.TRACKING_ALERT_MINUTES * 60_000);
+    return {
+      id: String(s._id), number: number.get(String(s._id)) ?? null,
+      person: { id: String(s.assignee), name: p?.name ?? 'Unknown', type: s.channel, vendorName: p?.vendorName ?? null },
+      status: s.endedAt ? 'ENDED' : 'ACTIVE', endKind: s.endKind ?? null, startedAt: s.startedAt, endedAt: s.endedAt ?? null,
+      durationMs: fullMs(s, now), applicableMs: overlapMs(s, now, from, to),
+      start: s.startGps ? { lat: s.startGps.lat, lng: s.startGps.lng, accuracy: s.startGps.accuracy } : null,
+      end: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy } : null,
+      distanceM: Math.round(r.distanceM), acceptedPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy,
+      stationaryMs: st.episodes.reduce((n, e) => n + e.durationMs, 0), missingIntervals: st.missingIntervals,
+      points: sample(r.points, MAX_POINTS_PER_SESSION).map((x) => ({ at: x.capturedAt, lat: x.lat, lng: x.lng, accuracy: x.accuracy, source: x.source, legM: Math.round(x.legM), quality: x.quality ?? null, sync: +x.receivedAt - +x.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME' })),
+      lastLocation: s.tracking?.lastFix?.lat != null ? { lat: s.tracking.lastFix.lat, lng: s.tracking.lastFix.lng, accuracy: s.tracking.lastFix.accuracy, at: lastAt, stale, live: !stale && !s.endedAt } : null,
+      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },
+      alerts: alerts.filter((a) => String(a.session) === String(s._id)).map((a) => ({ type: a.type, reason: a.reason, openedAt: a.openedAt, resolvedAt: a.resolvedAt ?? null, status: a.resolvedAt ? 'RESOLVED' : 'OPEN' })),
+    };
+  });
+  return {
+    project: { id: projectId, code: project.code, name: project.name },
+    filters: { personId: q.personId ?? null, type: q.type ?? null, status: q.status ?? null, from: from ?? null, to: to ?? null },
+    generatedAt: now,
+    totals: {
+      sessions: items.length, persons: new Set(items.map((i) => `${i.person.id}:${i.person.type}`)).size,
+      // Person-session time added together (two people working one hour = 2 h); not the elapsed project time.
+      combinedApplicableMs: items.reduce((n, i) => n + i.applicableMs, 0), combinedFullMs: items.reduce((n, i) => n + i.durationMs, 0),
+      distanceM: items.reduce((n, i) => n + i.distanceM, 0), stationaryMs: items.reduce((n, i) => n + i.stationaryMs, 0),
+    },
+    truncated: truncated || fixesTruncated, maxSessions: MAX_OVERALL_SESSIONS,
+    sessions: items,
+    note: 'Each session is its own route: the end of one session is never joined to the start of the next, and gaps without GPS are not filled in. Distances are estimated straight lines between accepted GPS points, not road distance.',
+  };
 }
 
 /* ------------------------------------------------ force end ------------------------------------------------ */

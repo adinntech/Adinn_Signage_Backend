@@ -4,6 +4,7 @@ import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
 import { subscribe } from './notification.hub';
 import * as svc from './notification.service';
+import { deviceTokenBody, removeDeviceToken, saveDeviceToken } from './fcm.service';
 import { pushAvailable, removeSubscription, saveSubscription, subscriptionBody, vapidPublicKey } from './push.service';
 
 export const notificationRouter = Router();
@@ -35,6 +36,10 @@ notificationRouter.post(
   '/push/unsubscribe',
   asyncHandler(async (req, res) => ok(res, await removeSubscription(actorOf(req).id, subscriptionBody.pick({ endpoint: true }).parse(req.body).endpoint))),
 );
+
+// Phone push registration (FCM). The token belongs to the signed-in person; a different sign in on the phone takes it over.
+notificationRouter.post('/device-token', asyncHandler(async (req, res) => ok(res, await saveDeviceToken(actorOf(req).id, deviceTokenBody.parse(req.body)))));
+notificationRouter.post('/device-token/remove', asyncHandler(async (req, res) => ok(res, await removeDeviceToken(actorOf(req).id, deviceTokenBody.pick({ token: true }).parse(req.body).token))));
 
 notificationRouter.get('/', asyncHandler(async (req, res) => ok(res, await svc.listNotifications(actorOf(req)))));
 notificationRouter.post('/read', asyncHandler(async (req, res) => ok(res, await svc.markAllRead(actorOf(req)))));

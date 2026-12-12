@@ -6,6 +6,7 @@ import { actorOf, objectId } from '../../common/query';
 import * as svc from './lifecycle.service';
 import * as sess from './sessions.service';
 import * as trk from './tracking.service';
+import * as grant from './tracking.grant';
 
 /** Project Start / End work sessions: the field person's own state (mobile) and the read-only view for the office (web). */
 export const projectLifecycleRouter = Router();
@@ -25,6 +26,13 @@ projectLifecycleRouter.get('/recce-review/tracking/projects/:projectId/lifecycle
 
 // Periodic GPS fixes from the phone (one device service for every active project).
 projectLifecycleRouter.post('/recce/tracking/fixes', ...field, asyncHandler(async (req, res) => ok(res, await trk.ingestFixes(A(req), trk.fixesBody.parse(req.body)))));
+// Android background service: a scoped, revocable permission (issued to the signed-in person for this phone) sends the same batches
+// without the app screen. The device id always comes from the permission, never from the body.
+projectLifecycleRouter.post('/recce/tracking/grant', ...field, asyncHandler(async (req, res) => ok(res, await grant.issueGrant(A(req), grant.grantBody.parse(req.body).deviceId))));
+projectLifecycleRouter.post('/recce/tracking/device-fixes', grant.authenticateGrant, asyncHandler(async (req, res) => {
+  const body = trk.fixesBody.parse(req.body);
+  ok(res, await trk.ingestFixes(A(req), { ...body, deviceId: (req as typeof req & { trackingDeviceId?: string }).trackingDeviceId }, { via: 'NATIVE' }));
+}));
 
 // Recce Sessions + live tracking (read) and Force End (Operations only).
 const P = (req: { params: unknown }) => svc.projectParam.parse(req.params).projectId;
@@ -36,9 +44,10 @@ projectLifecycleRouter.get(`${base}/sessions/export`, ...review, asyncHandler(as
   res.setHeader('Content-Disposition', `attachment; filename="${f.filename}"`);
   res.send(f.buffer);
 }));
+projectLifecycleRouter.get(`${base}/overall-route`, ...review, asyncHandler(async (req, res) => ok(res, await sess.overallRoute(A(req), P(req), sess.overallQuery.parse(req.query)))));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/route`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoute(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/visits`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionVisits(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/alerts`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionAlerts(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/alerts`, ...review, asyncHandler(async (req, res) => ok(res, await sess.sessionAlerts(A(req), P(req)))));
-projectLifecycleRouter.get(`${base}/live`, ...review, asyncHandler(async (req, res) => ok(res, await sess.liveView(A(req), P(req)))));
+projectLifecycleRouter.get(`${base}/live`, ...review, asyncHandler(async (req, res) => ok(res, await sess.liveView(A(req), P(req), z.object({ shopId: objectId.optional() }).parse(req.query).shopId))));
 projectLifecycleRouter.post(`${base}/sessions/:sessionId/force-end`, authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.forceEnd(A(req), p.projectId, p.sessionId, sess.forceEndBody.parse(req.body))); }));
