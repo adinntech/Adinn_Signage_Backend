@@ -6,6 +6,8 @@ import { actorOf } from '../../common/query';
 import * as svc from './costing.service';
 import * as approval from './planApproval.service';
 import * as tracking from './approverTracking.service';
+import { exportPdf } from '../recce-review/recceReview.export';
+import { reportQuery } from '../recce-review/recceReview.report';
 
 const pid = (r: { params: Record<string, unknown> }) => String(r.params.projectId);
 const scopeProj = asyncHandler(async (req, _res, next) => {
@@ -47,6 +49,28 @@ costRouter.get('/plan-approvals/summary', ...approver, asyncHandler(async (_req,
 // Project Tracking (Operation Head / CMD, read only): every project's latest plan, money, bills and progress.
 costRouter.get('/approver-tracking', ...approver, asyncHandler(async (_req, res) => ok(res, await tracking.trackingOverview())));
 costRouter.get('/approver-tracking/projects/:projectId', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingProject(pid(req)))));
+// Project Tracking files (read only, private streams): rate card PDF, the phone's report PDF of a shop version, the recce report.
+const sendPdf = (res: import('express').Response, out: { stream: NodeJS.ReadableStream; header: string; size?: number | undefined }) => {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', out.header);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (out.size) res.setHeader('Content-Length', String(out.size));
+  out.stream.pipe(res);
+};
+costRouter.get('/approver-tracking/projects/:projectId/rate-card', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingRateCard(pid(req)))));
+costRouter.get('/approver-tracking/projects/:projectId/rate-card/:revision/pdf', ...approver, asyncHandler(async (req, res) => sendPdf(res, await tracking.trackingRateCardPdf(pid(req), Number(req.params.revision), reportQuery.parse(req.query).disposition))));
+costRouter.get('/approver-tracking/projects/:projectId/reports/:submissionId/:reportId', ...approver, asyncHandler(async (req, res) => sendPdf(res, await tracking.trackingReportFile(pid(req), String(req.params.submissionId), String(req.params.reportId), reportQuery.parse(req.query).disposition))));
+// The Recce Tracking PDF (all shops, front photo). Its reader allows the review roles only; the Signage Head / CMD read every
+// project anyway, so it is built as the Management view (read only, nothing is changed).
+costRouter.get('/approver-tracking/projects/:projectId/export/pdf', ...approver, asyncHandler(async (req, res) => {
+  const file = await exportPdf({ ...actorOf(req), role: 'MANAGEMENT' }, pid(req));
+  res.setHeader('Content-Type', file.contentType);
+  res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(file.buffer);
+}));
+costRouter.get('/approver-tracking/projects/:projectId/records', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingRecords(pid(req)))));
 costRouter.get(`${P}/vendor-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.vendorWorkload(pid(req)))));
 costRouter.get(`${P}/inhouse-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.inhouseWorkload(pid(req)))));
 costRouter.get(`${P}/approval`, ...read, asyncHandler(async (req, res) => ok(res, await approval.getApproval(pid(req)))));
