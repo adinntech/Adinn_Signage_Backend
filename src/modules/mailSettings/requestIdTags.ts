@@ -2,7 +2,7 @@
  * Request ID tags (pure, no database). New IDs read Adn-Signage-VenReg-13112601 (tag + ddmmyy + serial).
  * Older IDs (ADN-Signage-vnd-13112601 ...) are still in the database and in sent mails, so they are still recognised.
  */
-export const REQUEST_ID_TAGS = { CLIENT_CODE: 'CliCode', PROJECT_CODE: 'ProCode', COMBINED_CODE: 'CliProCode', VENDOR_REGISTRATION: 'VenReg', VENDOR_RATE_APPROVAL: 'VenRate' } as const;
+export const REQUEST_ID_TAGS = { CLIENT_CODE: 'CliCode', PROJECT_CODE: 'ProCode', COMBINED_CODE: 'CliProCode', VENDOR_REGISTRATION: 'VenReg', VENDOR_RATE_APPROVAL: 'VenRate', INHOUSE_ALLOWANCE: 'InhAllow' } as const;
 export type RequestIdType = keyof typeof REQUEST_ID_TAGS;
 export type RequestKind = 'vendor' | 'rate' | 'code';
 
