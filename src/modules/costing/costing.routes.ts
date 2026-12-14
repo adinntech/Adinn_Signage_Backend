@@ -71,6 +71,7 @@ costRouter.get('/approver-tracking/projects/:projectId/export/pdf', ...approver,
   res.setHeader('Cache-Control', 'no-store');
   res.send(file.buffer);
 }));
+costRouter.get('/approver-tracking/projects/:projectId/flow', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingFlow(pid(req)))));
 costRouter.get('/approver-tracking/projects/:projectId/records', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingRecords(pid(req)))));
 costRouter.get(`${P}/vendor-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.vendorWorkload(pid(req)))));
 costRouter.get(`${P}/inhouse-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.inhouseWorkload(pid(req)))));
