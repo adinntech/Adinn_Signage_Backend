@@ -99,13 +99,16 @@ export async function saveProfile(userId: string, bank: Bank, actor: Actor) {
 }
 
 /** What goes into the mail: the PHP template lays it out from this data only (own template, no other mail uses it). */
-export function mailData(i: { rows: { fromDate: string; toDate: string; description: string; days: number; perDay: number; amount: number }[]; total: number; account: Bank | Record<string, string | undefined>; projectCode: string; projectName: string; shopCount: number | null; employee: string; employeeId: string | null; requestedBy: string }) {
+export function mailData(i: { rows: { fromDate: string; toDate: string; description: string; days: number; perDay: number; amount: number }[]; total: number; account: Bank | Record<string, string | undefined>; projectCode: string; projectName: string; shopCount: number | null; employee: string; employeeId: string | null; requestedBy: string; client?: string | null; orderNo?: string | null }) {
   const a = i.account as Record<string, string | undefined>;
+  const from = i.rows.map((r) => r.fromDate).sort()[0];
+  const to = i.rows.map((r) => r.toDate).sort().at(-1);
   return {
     employee: { name: i.employee, employeeId: i.employeeId ?? '' },
-    project: { code: i.projectCode, name: i.projectName, shops: i.shopCount == null ? '' : `${i.shopCount} shop${i.shopCount === 1 ? '' : 's'}` },
-    rows: i.rows.map((r, n) => ({ no: n + 1, from: day(r.fromDate), to: day(r.toDate), description: r.description, days: r.days, perDay: rupees(r.perDay), amount: rupees(r.amount) })),
+    project: { code: i.projectCode, name: i.projectName, shops: i.shopCount == null ? '' : `${i.shopCount} shop${i.shopCount === 1 ? '' : 's'}`, shopCount: i.shopCount ?? '', client: i.client ?? '', orderNo: i.orderNo ?? '', period: from && to ? (from === to ? day(from) : `${day(from)} to ${day(to)}`) : '' },
+    rows: i.rows.map((r, n) => ({ no: n + 1, from: day(r.fromDate), to: day(r.toDate), description: r.description, days: r.days, perDay: rupees(r.perDay), amount: rupees(r.amount), amountValue: r.amount })),
     total: rupees(i.total),
+    totalValue: i.total,
     account: { name: a.name ?? '', mobile: showMobile(a.mobile), holder: a.accountHolderName ?? '', number: a.accountNumber ?? '', ifsc: a.ifsc ?? '', bank: a.bankName ?? '' },
     requestedBy: i.requestedBy,
   };
@@ -118,7 +121,7 @@ const MAX_FILES = 8;
 async function resolve(input: z.infer<typeof draftBody>, actorId: string) {
   const [user, project, saved, by] = await Promise.all([
     inhouseUser(input.userId),
-    Project.findById(input.projectId).select('code name expectedShops').lean(),
+    Project.findById(input.projectId).select('code name expectedShops client salesOrder').populate('client', 'name').populate('salesOrder', 'orderNo').lean(),
     InhouseProfile.findOne({ user: input.userId }).lean(),
     User.findById(actorId).select('name').lean(),
   ]);
@@ -127,12 +130,14 @@ async function resolve(input: z.infer<typeof draftBody>, actorId: string) {
   if (!account) throw AppError.badRequest('Account details are missing. Save them for this person first, or type them in the request.');
   const rows = input.rows.map((r) => ({ ...r, amount: lineAmount(r) }));
   const shops = await Site.countDocuments({ project: project._id }).catch(() => 0);
-  return { user, project, account, rows, total: totalOf(rows), shopCount: shops || project.expectedShops || null, by: by?.name ?? '' };
+  const client = (project.client as unknown as { name?: string } | null)?.name ?? null;
+  const orderNo = (project.salesOrder as unknown as { orderNo?: string } | null)?.orderNo ?? null;
+  return { user, project, account, rows, total: totalOf(rows), shopCount: shops || project.expectedShops || null, by: by?.name ?? '', client, orderNo };
 }
 
 const defaultSubject = (code: string) => `Action Required - Labour Food Allowance & Transport Expenses Request - ${code}`;
 const defaultBody = (r: { project: { code: string; name: string }; shopCount: number | null; total: number }) =>
-  `<p>Dear Sir/Madam,</p><p>Kindly approve the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(r.project.code)} - ${escapeHtml(r.project.name)}</strong>${r.shopCount != null ? ` = <strong>${r.shopCount} shop${r.shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(r.total)}</strong>.</p><p>The allowance lines and the account details are given below.</p>`;
+  `<p>Dear Finance Team,</p><p>CMD has approved the recce travel, food and accommodation allowance for <strong>${escapeHtml(r.project.code)} - ${escapeHtml(r.project.name)}</strong>${r.shopCount != null ? ` = <strong>${r.shopCount} shop${r.shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(r.total)}</strong>.</p><p><strong>Approved for payment under Suspense Account.</strong></p>`;
 
 /** The compose screen: who it goes to (from Admin > Mail settings, still editable), the subject, the message and the Variables. */
 export async function mailDraft(input: z.infer<typeof draftBody>, actor: Actor) {
@@ -176,7 +181,7 @@ export async function sendRequest(input: z.infer<typeof requestBody>, files: Upl
       source: r.by || 'Recce Operations',
       ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
       bodyHtml: body,
-      allowance: mailData({ rows: r.rows, total: r.total, account: r.account, projectCode: r.project.code, projectName: r.project.name, shopCount: r.shopCount, employee: r.user.name, employeeId: r.user.employeeId ?? null, requestedBy: r.by }),
+      allowance: mailData({ rows: r.rows, total: r.total, account: r.account, projectCode: r.project.code, projectName: r.project.name, shopCount: r.shopCount, employee: r.user.name, employeeId: r.user.employeeId ?? null, requestedBy: r.by, client: r.client, orderNo: r.orderNo }),
       attachments,
     });
   } catch (e) {
