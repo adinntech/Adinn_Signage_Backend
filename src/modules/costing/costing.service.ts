@@ -31,7 +31,7 @@ import { PlanVersion, type PlanItem } from './planVersion.model';
 import { ratesAt } from '../recce-cost/recceCost.service';
 import { lookupFare } from '../recce-cost/busFare.service';
 import { BusFare } from '../recce-cost/recceCost.model';
-import { fieldDays, foodSuggestion } from '../recce-cost/recceCost.calc';
+import { fieldDays, foodNoteOf, foodSuggestion } from '../recce-cost/recceCost.calc';
 import { syncLegSuspense, createAllocation, discardAllocation, idempotencyKey, prepareAllocation, suspenseInput } from '../suspense/suspense.service';
 
 const money = z.coerce.number().min(0).max(100_000_000);
@@ -177,9 +177,7 @@ async function masterBusFare(l: LegDoc, projectId?: string): Promise<number | nu
 }
 function scheduledExtras(start: string, end: string, rates: Parameters<typeof foodSuggestion>[2]) {
   const f = foodSuggestion(wallDate(start), wallDate(end), rates);
-  const word = (d: (typeof f.days)[number]) => (d.meals.length ? `${d.meals.map((m) => m.meal).join(" + ")} = ₹${d.suggested}` : `flat ₹${d.suggested}`);
-  const foodNote = f.days.map((d, i) => `Day ${i + 1}: ${word(d)}`).join(" · ");
-  return { foodNote, foodAmount: f.suggested, foodMeals: f.days.reduce((a, d) => a + (d.meals.length || (d.suggested > 0 ? 1 : 0)), 0), stayRate: rates.stayPerNight, stayCap: rates.stayMaxAmount };
+  return { foodNote: foodNoteOf(f.days), foodAmount: f.suggested, foodMeals: f.days.reduce((a, d) => a + (d.meals.length || (d.suggested > 0 ? 1 : 0)), 0), stayRate: rates.stayPerNight, stayCap: rates.stayMaxAmount };
 }
 
 /** The shops grouped by district: how many, how many have a map position, and where they are on average. */

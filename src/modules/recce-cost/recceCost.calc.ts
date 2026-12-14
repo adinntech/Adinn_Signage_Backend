@@ -122,6 +122,32 @@ export function foodSuggestion(start: Date, end: Date | undefined, rates: Rates)
   return { days, suggested: r2(days.reduce((a, d) => a + d.suggested, 0)), durationHours: r2((e - s) / 60) };
 }
 
+const inrText = (n: number) => `₹${r2(n).toLocaleString('en-IN')}`;
+/**
+ * The food of a trip in one short line. Days that cost the same are counted together ("5 full days × ₹300 = ₹1,500") and only the
+ * days that differ are named ("Day 6: breakfast + lunch = ₹200"). The amounts after "=" add up to the food amount.
+ */
+export function foodNoteOf(days: MealDay[]): string {
+  const groups: { from: number; n: number; day: MealDay }[] = [];
+  const same = (a: MealDay, b: MealDay) => a.suggested === b.suggested && a.meals.map((m) => m.meal).join('+') === b.meals.map((m) => m.meal).join('+');
+  days.forEach((day, i) => {
+    const last = groups[groups.length - 1];
+    if (last && same(last.day, day)) last.n += 1;
+    else groups.push({ from: i + 1, n: 1, day });
+  });
+  return groups
+    .map(({ from, n, day }) => {
+      const a = inrText(day.suggested);
+      const total = inrText(day.suggested * n);
+      const names = day.meals.map((m) => m.meal).join(' + ');
+      const limit = day.meals.reduce((s, m) => s + m.amount, 0) > day.suggested + 0.005 ? ' (daily limit)' : '';
+      if (!day.meals.length) return day.suggested > 0 ? (n === 1 ? `Day ${from}: ${a} flat` : `${n} days × ${a} flat = ${total}`) : n === 1 ? `Day ${from}: no meal` : `${n} days: no meal`;
+      if (day.meals.length === 3) return n === 1 ? `Day ${from}: full day = ${a}${limit}` : `${n} full days × ${a}${limit} = ${total}`;
+      return n === 1 ? `Day ${from}: ${names} = ${a}${limit}` : `${n} days (${names}) × ${a}${limit} = ${total}`;
+    })
+    .join(' · ');
+}
+
 /** Calendar nights spent away (start date to end date in IST). */
 export function nightsBetween(start: Date, end: Date | undefined): number {
   if (!end || end <= start) return 0;

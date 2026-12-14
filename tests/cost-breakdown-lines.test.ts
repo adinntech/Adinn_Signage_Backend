@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { DEFAULT_RATES, calculateLeg } from '../src/modules/costing/costing.calc';
 
 describe('in-house cost breakdown lines carry the real working', () => {
-  const base = { shops: 7, distanceKm: 300, firstShopKm: 238.7, routeKm: 647.7, tripStart: '2026-12-12T06:00', tripEnd: '2026-12-13T18:00', busFareMaster: 220, foodAmount: 500, foodMeals: 5, foodNote: 'Day 1: breakfast + lunch + dinner = ₹300 · Day 2: breakfast + lunch = ₹200', stayRate: 800, stayCap: 400 };
+  const base = { shops: 7, distanceKm: 300, firstShopKm: 238.7, routeKm: 647.7, tripStart: '2026-12-12T06:00', tripEnd: '2026-12-13T18:00', busFareMaster: 220, foodAmount: 500, foodMeals: 5, foodNote: 'Day 1: full day = ₹300 · Day 2: breakfast + lunch = ₹200', stayRate: 800, stayCap: 400 };
   it('adds up to the subtotal, and each row says how it was worked out (bus trip)', () => {
     const r = calculateLeg(base, DEFAULT_RATES).inHouse;
     expect(r.lines.reduce((a, l) => a + l.amount, 0)).toBeCloseTo(r.subtotal, 2);
