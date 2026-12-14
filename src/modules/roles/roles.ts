@@ -126,7 +126,8 @@ export const ROLE_PLATFORMS: Record<Role, readonly Platform[]> = {
 // SUPER_ADMIN is only accepted while no active super admin exists (first-run bootstrap); see auth.service register().
 export const SELF_REGISTER_ROLES: Record<Platform, readonly Role[]> = {
   web: ['BD', 'CLIENT_SERVICING', 'OPERATIONS', 'SUPER_ADMIN', 'OPERATION_HEAD', 'CMD'],
-  mobile: ['RECCE_EXECUTIVE', 'VENDOR'],
+  // Vendors are onboarded through the vendor master (vendor logins), never by self-registration.
+  mobile: ['RECCE_EXECUTIVE'],
 };
 
 // The role cards on the sign-in screens. The card a person picks must match the role their account was registered with.

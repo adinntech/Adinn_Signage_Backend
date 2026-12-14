@@ -60,6 +60,10 @@ const schema = z
     /** Browser push (Chrome/Edge/Firefox) for people who have allowed notifications. Generate with `npx web-push generate-vapid-keys`. */
     VAPID_PUBLIC_KEY: optional,
     VAPID_PRIVATE_KEY: optional,
+    /** Mobile push (FCM HTTP v1): Firebase service account. Names only here; values live in the server environment. */
+    FCM_PROJECT_ID: optional,
+    FCM_CLIENT_EMAIL: optional,
+    FCM_PRIVATE_KEY: optional,
     VAPID_SUBJECT: z.string().default('mailto:admin@example.com'),
     /** Read notifications are deleted after this many days (0 keeps them forever). Unread ones are never deleted. */
     NOTIFICATION_READ_RETENTION_DAYS: z.coerce.number().int().min(0).default(7),
@@ -157,6 +161,29 @@ const schema = z
     ZOHO_API_ENABLED: z.enum(['true', 'false']).default('false'),
     /** Shop contact verification before a recce starts (on by default; only the test config switches it off for the older suites). */
     SHOP_CONTACT_VERIFICATION: z.enum(['true', 'false']).default('true'),
+    /** Project Start / End work sessions: shop changes need an active session (on by default; the test config switches it off for the older suites). */
+    PROJECT_LIFECYCLE: z.enum(['true', 'false']).default('true'),
+    /** GPS tracking: minutes without a valid fix before a session is "interrupted" (alert), hours before a session is called long-running, days periodic fixes are kept. */
+    TRACKING_ALERT_MINUTES: z.coerce.number().int().min(5).max(240).default(15),
+    SESSION_LONG_RUNNING_HOURS: z.coerce.number().int().min(1).max(720).default(12),
+    GPS_RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(90),
+    /** The periodic-fix purge only runs when this is "true" (off by default; session metadata and START / END fixes are never purged). */
+    GPS_RETENTION_PURGE: z.enum(['true', 'false']).default('false'),
+    TRACKING_SWEEP_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
+    /** Retention purge: most fixes removed per batch (bounded deletes). */
+    GPS_RETENTION_BATCH: z.coerce.number().int().min(100).max(50000).default(5000),
+    /** Estimated route: samples less accurate than this (metres) or implying a faster speed (km/h) are left out of the distance. */
+    ROUTE_MAX_ACCURACY_M: z.coerce.number().int().min(10).max(5000).default(200),
+    /** Estimated stationary time: points within this radius (m) of the first point of a stay count as the same place; only readings at least this accurate (m) are used; a gap longer than STATIONARY_MAX_GAP_MIN is not counted as time spent. */
+    STATIONARY_RADIUS_M: z.coerce.number().int().min(10).max(1000).default(50),
+    STATIONARY_MAX_ACCURACY_M: z.coerce.number().int().min(5).max(500).default(50),
+    STATIONARY_MAX_GAP_MIN: z.coerce.number().int().min(5).max(240).default(30),
+    /** GPS quality labels (not eligibility rules): accuracy <= PREFERRED = Preferred, <= ACCEPTABLE = Acceptable, above = Low accuracy. */
+    GPS_QUALITY_PREFERRED_M: z.coerce.number().min(1).max(1000).default(20),
+    GPS_QUALITY_ACCEPTABLE_M: z.coerce.number().min(1).max(5000).default(50),
+    /** Lifetime of the Android background-upload permission (re-issued whenever the app opens with an active session). */
+    TRACKING_GRANT_DAYS: z.coerce.number().int().min(1).max(30).default(7),
+    ROUTE_MAX_SPEED_KMH: z.coerce.number().int().min(10).max(1000).default(150),
     /** When true, a plan the client accepted can no longer be edited (the original rule). Off for now so shops can be moved to another login. */
     PLAN_LOCK_AFTER_CLIENT_ACCEPT: z.enum(['true', 'false']).default('false'),
     /** How often the background sync re-reads Zoho while the switch is on (minutes). Each run is only list pages: details are re-read weekly. */
@@ -220,6 +247,7 @@ export const env = {
   /** The ZOHO_API_ENABLED master switch alone (keys may or may not be there). */
   zohoApiOn: parsed.data.ZOHO_API_ENABLED === 'true',
   shopContactVerification: parsed.data.SHOP_CONTACT_VERIFICATION !== 'false',
+  projectLifecycle: parsed.data.PROJECT_LIFECYCLE !== 'false',
   /** Zoho keys are in the environment (whatever the switch says). */
   zohoConfigured: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
   /** CRM customers: keys present AND the switch on. */

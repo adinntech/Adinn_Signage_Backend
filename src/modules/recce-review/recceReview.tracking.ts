@@ -1,5 +1,6 @@
 import { Types } from 'mongoose';
 import { contactBlocks } from '../shop-contact/shopContact.service';
+import { latestRefusals } from '../shop-refusal/shopRefusal.service';
 import { z } from 'zod';
 import { escapeRegex, objectId, pageMeta, type Actor } from '../../common/query';
 import { AuditLog } from '../audit/auditLog.model';
@@ -163,7 +164,9 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
   const detailBy = new Map(details.map((d) => [String(d._id), d]));
   // Shop contact verification of this page's shops (additive): on hold / confirmed / pending and the latest hold reason.
   const contacts = await contactBlocks(page as never, new Set(page.filter((x) => subBy.has(String(x._id))).map((x) => String(x._id))));
+  const refusals = await latestRefusals(page.map((x) => x._id));
   const items = page.map((s) => {
+    const ref = refusals.get(String(s._id));
     const sub = subBy.get(String(s._id));
     const d = sub ? detailBy.get(String(sub._id)) : null;
     const cur = d ? (d.versions ?? []).find((v: Row) => v.version === d.currentVersion) : null;
@@ -181,6 +184,8 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
       photoCount: unitPhotos ?? cur?.photos?.length ?? 0, units, expectedPhotos: units && perUnit ? units * perUnit : null, submittedAt: sub?.submittedAt ?? null,
       cs: cs ? { decision: cs.decision, decidedAt: cs.decidedAt } : null, ops: ops ? { decision: ops.decision, decidedAt: ops.decidedAt } : null,
       contact: s.channel ? (contacts.get(String(s._id)) ?? null) : null,
+      // Shop refusal (additive): latest refusal of the shop, for the badge and the review card.
+      refusal: ref ? { id: String(ref._id), status: ref.status as string, reasonLabel: ref.reasonLabel as string } : null,
     };
   });
   const districts = [...new Set(sites.map((s) => s.district).filter(Boolean).map(String))].sort();

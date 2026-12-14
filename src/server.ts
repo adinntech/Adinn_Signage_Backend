@@ -5,6 +5,7 @@ import { initConnectSocket } from './modules/connect/connect.hub';
 import { startZohoAutoSync } from './modules/zoho/zoho.sync';
 import { startReplyPoller } from './modules/mailReplies/replyMailbox';
 import { startOrphanCleanup, watchProjectDeletes } from './modules/files/orphans';
+import { startTrackingSweep, startFixRetention } from './modules/project-lifecycle/tracking.service';
 import { startNotificationCleanup, startNotificationRetry } from './modules/notifications/notification.service';
 
 async function main() {
@@ -13,6 +14,8 @@ async function main() {
   initConnectSocket(server); // Adinn Connect live messages
   if (env.STORAGE_ORPHAN_WATCH === 'true') watchProjectDeletes(); // clears leftovers seconds after a project is deleted anywhere
   startOrphanCleanup(); // off unless STORAGE_ORPHAN_CLEANUP_HOURS is set
+  startTrackingSweep();
+  startFixRetention();
   startNotificationCleanup(); // deletes read notifications after NOTIFICATION_READ_RETENTION_DAYS
   startNotificationRetry(); // re-sends emails that failed or were interrupted by a restart
   startZohoAutoSync(); // only with ZOHO_API_ENABLED=true: copies Zoho customers + vendors into the database; with it off Zoho is never called

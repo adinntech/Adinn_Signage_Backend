@@ -308,7 +308,19 @@ export async function refresh(token: string, meta: ClientMeta) {
 export async function logout(token?: string) {
   if (!token) return;
   const stored = await RefreshToken.findOne({ tokenHash: sha256(token) });
-  if (stored) await RefreshToken.updateMany({ family: stored.family, revokedAt: null }, { revokedAt: new Date() });
+  // A field person with a running project session cannot sign out normally (the token is left valid when refused).
+  // Security revocation, expiry and suspension do not go through here.
+  if (stored && !stored.revokedAt && stored.expiresAt > new Date()) {
+    const { assertNoActiveSessions } = await import('../project-lifecycle/tracking.service');
+    const u = await User.findById(stored.user).select('role').lean();
+    if (u && (u.role === 'VENDOR' || u.role === 'RECCE_EXECUTIVE')) await assertNoActiveSessions(String(stored.user));
+  }
+  if (stored) {
+    await RefreshToken.updateMany({ family: stored.family, revokedAt: null }, { revokedAt: new Date() });
+    // The Android background tracking permission ends with the sign out too.
+    const { revokeUserGrants } = await import('../project-lifecycle/tracking.grant');
+    await revokeUserGrants(String(stored.user));
+  }
 }
 
 // ---- Forgot MPIN / password (emailed 6-digit code) ----
