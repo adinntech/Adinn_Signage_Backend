@@ -141,7 +141,11 @@ describe('allowance request mail', () => {
     expect((await send({ requestKey: 'key-0008-hhhh', account: BANK, rows: [{ ...ROWS[0], fromDate: plus(0), toDate: plus(0) }] })).status).toBe(201); // today is allowed
     expect((await send({ requestKey: 'key-0005-eeee', rows: [] })).status).toBe(422);
     const { mailData } = await import('../src/modules/inhouse-allowance/inhouseAllowance.service');
-    const d = mailData({ rows: [{ ...ROWS[0], amount: 600 }], total: 600, account: BANK, projectCode: '22072803', projectName: 'X', shopCount: 1, employee: 'Deva', employeeId: 'EMP77', requestedBy: 'OPS' });
+    const d = mailData({ rows: [{ ...ROWS[0], amount: 600 }], total: 600, account: BANK, projectCode: '22072803', projectName: 'X', shopCount: 1, employee: 'Deva', employeeId: 'EMP77', requestedBy: 'OPS', client: 'DEEPA SILKS', orderNo: '20261214ORD#1' });
+    expect(d.project).toMatchObject({ client: 'DEEPA SILKS', orderNo: '20261214ORD#1', shopCount: 1 });
+    expect(d.project.period).toBe(plus(2).split('-').reverse().join('-') + ' to ' + plus(3).split('-').reverse().join('-'));
+    expect(d).toMatchObject({ totalValue: 600 });
+    expect(d.rows[0]).toMatchObject({ amountValue: 600 });
     expect(d.rows[0]).toMatchObject({ from: plus(2).split('-').reverse().join('-'), perDay: '₹300', amount: '₹600' });
     expect(d.account.mobile).toBe('+91 8838000173');
     expect(d.project.shops).toBe('1 shop');
