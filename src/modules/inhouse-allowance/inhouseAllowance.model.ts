@@ -63,6 +63,12 @@ const requestSchema = new Schema(
     error: String,
     sentBy: { type: Schema.Types.ObjectId, ref: 'User' },
     idempotencyKey: String,
+    /** MANUAL = sent from the In-house allowance screen; CMD_APPROVAL = sent by itself when CMD approved the person's line. */
+    source: { type: String, enum: ['MANUAL', 'CMD_APPROVAL'], default: 'MANUAL' },
+    lineKey: String,
+    versionNo: Number,
+    /** One mail can carry several people (bulk approval): the Request ID printed in that mail. */
+    mailRequestId: String,
   },
   { timestamps: true },
 );

@@ -18,6 +18,7 @@ import { calculateLeg } from './costing.calc';
 import { CostPlan } from './costing.model';
 import { autoAssignApproved, getPlan, getPolicy, legInput, legShopFilter, personTrip, ratesOf, requireProject, syncInhouseSuspense, tripContext, vendorKmForLeg, withLiveTravel, type LegDoc } from './costing.service';
 import { PlanVersion, type ItemStatus, type PlanItem } from './planVersion.model';
+import { mailCmdApprovedSafe } from '../inhouse-allowance/inhouseAllowance.service';
 
 /**
  * Recce plan approval by the Operation Head (and CMD for in-house amounts above the limit). Replaces the Finance special
@@ -329,8 +330,10 @@ async function headOne(projectId: string, b: z.infer<typeof headBody>, actor: Ac
 
 export async function cmdDecision(projectId: string, b: z.infer<typeof cmdBody>, actor: Actor) {
   const r = await cmdOne(projectId, b, actor);
-  if (r.status === 'APPROVED') await autoAssignApproved(projectId, actor); // final approval: straight to the phone
-  return getApproval(projectId);
+  if (r.status !== 'APPROVED') return getApproval(projectId);
+  await autoAssignApproved(projectId, actor); // final approval: straight to the phone
+  const allowanceMail = await mailCmdApprovedSafe(projectId, b.versionNo, [b.itemKey], actor); // in-house: the allowance mail to Accounts
+  return { ...(await getApproval(projectId)), allowanceMail };
 }
 
 async function cmdOne(projectId: string, b: z.infer<typeof cmdBody>, actor: Actor, quiet = false) {
@@ -360,10 +363,13 @@ export const bulkBody = z.object({
 async function bulkApprove(projectId: string, b: z.infer<typeof bulkBody>, actor: Actor, stage: 'HEAD' | 'CMD') {
   const done: Awaited<ReturnType<typeof headOne>>[] = [];
   const skipped: { itemKey: string; reason: string }[] = [];
+  const cmdApproved: string[] = [];
   for (const it of b.items) {
     const line = { itemKey: it.itemKey, versionNo: b.versionNo, fingerprint: it.fingerprint, decision: 'APPROVE' as const, ...(b.comment ? { comment: b.comment } : {}) };
     try {
-      done.push(stage === 'HEAD' ? await headOne(projectId, line, actor, true) : await cmdOne(projectId, line, actor, true));
+      const r = stage === 'HEAD' ? await headOne(projectId, line, actor, true) : await cmdOne(projectId, line, actor, true);
+      done.push(r);
+      if (stage === 'CMD' && r.status === 'APPROVED') cmdApproved.push(it.itemKey);
     } catch (e) {
       if (!(e instanceof AppError)) throw e;
       skipped.push({ itemKey: it.itemKey, reason: e.message });
@@ -387,7 +393,9 @@ async function bulkApprove(projectId: string, b: z.infer<typeof bulkBody>, actor
     }
   }
   if (done.some((d) => d.status === 'APPROVED')) await autoAssignApproved(projectId, actor);
-  return { approved: done.length, skipped, view: await getApproval(projectId) };
+  // CMD: every in-house person approved together goes to Accounts in one allowance mail.
+  const allowanceMail = cmdApproved.length ? await mailCmdApprovedSafe(projectId, b.versionNo, cmdApproved, actor) : null;
+  return { approved: done.length, skipped, view: await getApproval(projectId), allowanceMail };
 }
 export const headBulk = (projectId: string, b: z.infer<typeof bulkBody>, actor: Actor) => bulkApprove(projectId, b, actor, 'HEAD');
 export const cmdBulk = (projectId: string, b: z.infer<typeof bulkBody>, actor: Actor) => bulkApprove(projectId, b, actor, 'CMD');

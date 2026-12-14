@@ -15,6 +15,9 @@ import { Project } from '../projects/project.model';
 import { Site } from '../sites/site.model';
 import { User } from '../users/user.model';
 import { InhouseAllowanceRequest, InhouseProfile } from './inhouseAllowance.model';
+import { CostPlan } from '../costing/costing.model';
+import { PlanVersion, type PlanItem } from '../costing/planVersion.model';
+import { notify } from '../notifications/notification.service';
 
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const text = (min: number, max: number, what: string) => z.string().trim().min(min, `Enter ${what}`).max(max, `${what} is too long`);
@@ -188,6 +191,102 @@ export async function sendRequest(input: z.infer<typeof requestBody>, files: Upl
   await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: row._id, reason: `Allowance request ${requestId} sent for ${r.project.code}: ${rupees(r.total)}`, changes: [] });
   return row.toObject();
 }
+
+// ---------- 2026-12-12: CMD's final approval of in-house lines mails Accounts by itself ----------
+
+const r2 = (n: number) => Math.round(n * 100) / 100;
+const ymdOf = (s?: string | null) => (s && /^\d{4}-\d{2}-\d{2}/.test(s) ? s.slice(0, 10) : todayIst());
+/** One approved line, once: a line carried into a later version unchanged keeps its fingerprint, so it is never mailed again. */
+const cmdKey = (projectId: string, i: PlanItem) => `cmd:${projectId}:${i.key}:${i.fingerprint}`;
+
+/** The approved line's own trip, head by head (Travel / Labour Food / Accommodation / Local / Other); a zero head is left out. */
+function linesOf(i: PlanItem) {
+  const from = ymdOf(i.tripStart);
+  const to = ymdOf(i.tripEnd ?? i.tripStart);
+  const days = Math.max(1, Math.round(i.days ?? 1));
+  const nights = Math.max(1, Math.round(i.nights || days));
+  const heads: [string, number, number][] = [
+    ['Travel', i.travel ?? 0, days], ['Labour Food', i.food ?? 0, days], ['Accommodation (Stay)', i.stay ?? 0, nights], ['Local conveyance', i.local ?? 0, days], ['Other expenses', i.other ?? 0, 1],
+  ];
+  return heads.filter(([, amt]) => amt > 0).map(([description, amount, d]) => ({ fromDate: from, toDate: to, description: `${description} · ${i.legName ?? i.legKey}`, days: d, perDay: r2(amount / d), amount: r2(amount) }));
+}
+
+/**
+ * After CMD approves in-house lines: one mail to Accounts (Admin > Mail settings: INHOUSE_ALLOWANCE) for all the people
+ * approved together, each with their trip lines and their saved bank details. Never fails the approval: a problem is
+ * saved as a FAILED request and told to Operations. Returns what happened for the CMD's toast.
+ */
+export async function mailCmdApproved(projectId: string, versionNo: number, itemKeys: string[], actor: Actor): Promise<{ sent: number; people: string[]; missingBank: string[]; error?: string } | null> {
+  const v = await PlanVersion.findOne({ project: projectId, versionNo }).lean();
+  const items = ((v?.items ?? []) as PlanItem[]).filter((i) => itemKeys.includes(i.key) && i.kind === 'IN_HOUSE' && i.status === 'APPROVED' && i.employee);
+  const todo: PlanItem[] = [];
+  for (const i of items) if (!(await InhouseAllowanceRequest.exists({ idempotencyKey: cmdKey(projectId, i) }))) todo.push(i);
+  if (!todo.length) return null;
+  const [project, plan, by, users, profiles, routing] = await Promise.all([
+    Project.findById(projectId).select('code name assignedTo').lean(),
+    CostPlan.findOne({ project: projectId }).select('requestedBy').lean(),
+    User.findById(actor.id).select('name').lean(),
+    User.find({ _id: { $in: todo.map((i) => i.employee) } }).select('name employeeId').lean(),
+    InhouseProfile.find({ user: { $in: todo.map((i) => i.employee) } }).lean(),
+    routingOf('INHOUSE_ALLOWANCE'),
+  ]);
+  if (!project) return null;
+  const userOf = new Map(users.map((u) => [String(u._id), u]));
+  const bankOf = new Map(profiles.map((p) => [String(p.user), p.bank]));
+  const cmdName = by?.name ?? 'CMD';
+  const people = todo.map((i) => {
+    const u = userOf.get(String(i.employee));
+    const bank = bankOf.get(String(i.employee));
+    const rows = linesOf(i);
+    return {
+      item: i, userId: i.employee!, name: u?.name ?? i.employeeName ?? 'Person', employeeId: u?.employeeId ?? null,
+      account: (bank?.accountNumber ? bank : {}) as Record<string, string | undefined>, hasBank: !!bank?.accountNumber,
+      rows, total: r2(rows.reduce((n, r) => n + r.amount, 0)), shops: i.shops ?? null,
+    };
+  });
+  const grand = r2(people.reduce((n, p) => n + p.total, 0));
+  const missingBank = people.filter((p) => !p.hasBank).map((p) => p.name);
+  const requestId = await newRequestId('INHOUSE_ALLOWANCE');
+  const subject = defaultSubject(project.code).slice(0, 200);
+  const shopCount = people.reduce((n, p) => n + (p.shops ?? 0), 0) || null;
+  const who = people.map((p) => escapeHtml(p.name)).join(', ');
+  const body = `<p>Dear Sir/Madam,</p><p>CMD (${escapeHtml(cmdName)}) has approved the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>: <strong>${who}</strong>${shopCount ? ` = <strong>${shopCount} shop${shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(grand)}</strong>.</p><p>The allowance lines and the account details are given below.</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}`;
+  const dataOf = (p: (typeof people)[number]) => mailData({ rows: p.rows, total: p.total, account: p.account, projectCode: project.code, projectName: project.name, shopCount: p.shops, employee: p.name, employeeId: p.employeeId, requestedBy: cmdName });
+  // One person: the usual layout. Several: `people` (the PHP template draws a block per person and the grand total).
+  const allowance = people.length === 1 ? dataOf(people[0]!) : { project: dataOf(people[0]!).project, requestedBy: cmdName, total: rupees(grand), people: people.map(dataOf) };
+  const record = (p: (typeof people)[number], n: number, status: 'SENT' | 'FAILED', error?: string) => ({
+    requestId: people.length === 1 ? requestId : `${requestId}-${n + 1}`, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name,
+    ...(p.shops != null ? { shopCount: p.shops } : {}), user: p.userId, userName: p.name, ...(p.employeeId ? { employeeId: p.employeeId } : {}),
+    rows: p.rows, totalAmount: p.total, account: p.account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id,
+    source: 'CMD_APPROVAL', lineKey: p.item.key, versionNo, status,
+    ...(status === 'SENT' ? { sentAt: new Date(), idempotencyKey: cmdKey(projectId, p.item) } : { error }),
+  });
+  const tell = (title: string, text: string) => notify({
+    kind: 'COST_APPROVAL', recipients: [plan?.requestedBy, project.assignedTo].filter(Boolean) as never[], actorId: actor.id,
+    title, body: text, project: { _id: project._id, code: project.code }, dedupe: (r) => `allow-cmd:${projectId}:${requestId}:${r}`,
+  }).catch(() => undefined);
+  try {
+    if (!routing.to.length) throw new Error('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
+    await postSignageMail({
+      mailtype: 'allowance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}),
+      subject, requestId, requestDate: new Date().toISOString(), source: 'CMD Approval', ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
+      bodyHtml: sanitizeHtml(body), allowance, attachments: [],
+    });
+  } catch (e) {
+    const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
+    await InhouseAllowanceRequest.insertMany(people.map((p, n) => record(p, n, 'FAILED', error))).catch((x) => console.error('allowance record failed', x));
+    await tell(`Allowance mail not sent: ${project.code}`, `CMD approved ${people.map((p) => p.name).join(', ')}, but the allowance mail to Accounts failed: ${error}. Send it from In-house allowance.`);
+    return { sent: 0, people: people.map((p) => p.name), missingBank, error };
+  }
+  await InhouseAllowanceRequest.insertMany(people.map((p, n) => record(p, n, 'SENT'))).catch((x) => console.error('allowance record failed', x));
+  await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: requestId, project: projectId, reason: `Allowance mail ${requestId} sent on CMD approval for ${people.map((p) => p.name).join(', ')}: ${rupees(grand)}`, changes: [] }).catch(() => undefined);
+  if (missingBank.length) await tell(`Save bank details: ${project.code}`, `The allowance mail went to Accounts without account details for ${missingBank.join(', ')}. Save them in In-house allowance and share them with Accounts.`);
+  return { sent: people.length, people: people.map((p) => p.name), missingBank };
+}
+
+/** Same, never throwing: the approval is already saved. */
+export const mailCmdApprovedSafe = (projectId: string, versionNo: number, itemKeys: string[], actor: Actor) =>
+  mailCmdApproved(projectId, versionNo, itemKeys, actor).catch((e) => { console.error('allowance mail after CMD approval failed', e); return { sent: 0, people: [] as string[], missingBank: [] as string[], error: 'The allowance mail could not be prepared' }; });
 
 export async function listRequests(filter: { projectId?: string; userId?: string }) {
   return InhouseAllowanceRequest.find({ ...(filter.projectId ? { project: filter.projectId } : {}), ...(filter.userId ? { user: filter.userId } : {}) }).sort({ createdAt: -1, _id: -1 }).limit(200).lean();
