@@ -1,0 +1,241 @@
+import { Schema, model } from 'mongoose';
+
+/**
+ * Project work-session lifecycle of ONE person on ONE project (in-house recce executive or vendor login).
+ * Kept apart from the recce / review status: it only decides when the person may change shop evidence and when
+ * they may close their part of the project. One document per (project, assignee, channel).
+ */
+export const LIFECYCLES = ['ACTIVE', 'REWORK_REQUIRED', 'COMPLETED'] as const;
+export const SESSION_STATES = ['NOT_STARTED', 'IN_PROGRESS', 'ENDED'] as const;
+export type Lifecycle = (typeof LIFECYCLES)[number];
+export type SessionState = (typeof SESSION_STATES)[number];
+
+const transitionSchema = new Schema(
+  { at: { type: Date, default: Date.now }, kind: { type: String, required: true }, from: String, to: String, by: { type: Schema.Types.ObjectId, ref: 'User', default: null }, note: String },
+  { _id: false },
+);
+
+const lifecycleSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    assignee: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    channel: { type: String, enum: ['VENDOR', 'IN_HOUSE'], required: true },
+    vendor: { type: Schema.Types.ObjectId, ref: 'Vendor', default: null },
+    lifecycle: { type: String, enum: LIFECYCLES, default: 'ACTIVE' },
+    sessionState: { type: String, enum: SESSION_STATES, default: 'NOT_STARTED' },
+    activeSession: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', default: null },
+    lastSession: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', default: null },
+    /** Stable ids of the shops (assignedTo = this person) the last evaluation counted. */
+    scopeSiteIds: { type: [Schema.Types.ObjectId], default: [] },
+    startedAt: { type: Date, default: null },
+    endedAt: { type: Date, default: null },
+    completedAt: { type: Date, default: null },
+    completedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    /** Compare-and-set counter: every transition is `updateOne({_id, rev})`. */
+    rev: { type: Number, default: 0 },
+    transitions: { type: [transitionSchema], default: [] },
+  },
+  { timestamps: true },
+);
+lifecycleSchema.index({ project: 1, assignee: 1, channel: 1 }, { unique: true });
+lifecycleSchema.index({ assignee: 1, lifecycle: 1 });
+export const ProjectLifecycle = model('ProjectLifecycle', lifecycleSchema);
+
+/** One Start -> End cycle. Never edited after it ends and never deleted (history). */
+const gpsSchema = new Schema(
+  {
+    lat: { type: Number, required: true },
+    lng: { type: Number, required: true },
+    accuracy: { type: Number, required: true },
+    /** The phone's own clock for the fix (device data, informational). */
+    deviceTime: { type: Date, default: null },
+    /** `UNVERIFIED` when the accuracy is worse than 50 m (the rule the photos use); `WEAK` when worse than 200 m. */
+    flags: { type: [String], default: [] },
+  },
+  { _id: false },
+);
+const sessionSchema = new Schema(
+  {
+    lifecycle: { type: Schema.Types.ObjectId, ref: 'ProjectLifecycle', required: true },
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    assignee: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    channel: { type: String, enum: ['VENDOR', 'IN_HOUSE'], required: true },
+    startedAt: { type: Date, default: Date.now },
+    startedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    startGps: { type: gpsSchema, required: true },
+    startKey: { type: String, required: true },
+    endedAt: { type: Date, default: null },
+    endedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    endKind: { type: String, enum: ['END', 'COMPLETE_END', 'FORCE_END', null], default: null },
+    endKey: { type: String, default: null },
+    /** End location: the fix, or why there is none (never invented, never the Start fix). */
+    endGps: { type: gpsSchema, default: undefined },
+    endLocation: { type: new Schema({ unavailable: Boolean, reason: String, attemptedAt: Date }, { _id: false }), default: undefined },
+    /** Shops (stable ids) the person had on this project when the session started / ended. Never rewritten later. */
+    assignedAtStart: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
+    assignedAtEnd: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
+    deviceId: { type: String, default: null },
+    /** Force End by Recce Operations. */
+    forcedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    forceReason: { type: String, default: null },
+    /**
+     * GPS tracking health, kept apart from the work session: a GPS problem never ends, completes or reopens the session.
+     * `lastFixAt` = capture time of the newest accepted fix; `lastSyncAt` = when the server last accepted anything for it.
+     */
+    tracking: {
+      type: new Schema(
+        {
+          health: { type: String, enum: ['TRACKING', 'DELAYED', 'INTERRUPTED', 'STOPPED', 'UNKNOWN'], default: 'UNKNOWN' },
+          lastFixAt: Date,
+          lastSyncAt: Date,
+          lastFix: new Schema({ lat: Number, lng: Number, accuracy: Number }, { _id: false }),
+          failure: new Schema({ reason: String, at: Date }, { _id: false }),
+          fixCount: { type: Number, default: 0 },
+          longRunningAlertedAt: Date,
+        },
+        { _id: false },
+      ),
+      default: () => ({ health: 'UNKNOWN', fixCount: 0 }),
+    },
+    /** What the person had when the session closed (server counted). */
+    endSummary: { type: Schema.Types.Mixed, default: null },
+  },
+  { timestamps: { createdAt: true, updatedAt: false } },
+);
+sessionSchema.index({ assignee: 1, startKey: 1 }, { unique: true });
+sessionSchema.index({ lifecycle: 1, startedAt: -1 });
+sessionSchema.index({ project: 1, startedAt: -1 });
+export const ProjectWorkSession = model('ProjectWorkSession', sessionSchema);
+
+/**
+ * Server-issued permission to upload ONE photo after the session was ended: created while the session was active, bound to the
+ * person, shop, session and the photo's `clientId`. Without it a write on an inactive session is refused.
+ */
+const intentSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    site: { type: Schema.Types.ObjectId, ref: 'Site', required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    clientId: { type: String, required: true },
+    expiresAt: { type: Date, required: true },
+    consumedAt: { type: Date, default: null },
+  },
+  { timestamps: { createdAt: true, updatedAt: false } },
+);
+intentSchema.index({ user: 1, site: 1, clientId: 1 }, { unique: true });
+intentSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 30 * 24 * 3600 });
+export const UploadIntent = model('UploadIntent', intentSchema);
+
+export const FIX_SOURCES = ['START', 'PERIODIC', 'END'] as const;
+export const FAULT_REASONS = ['GPS_DISABLED', 'PERMISSION_DENIED', 'TIMEOUT', 'POOR_ACCURACY', 'SERVICE_INTERRUPTED', 'UNKNOWN'] as const;
+
+/**
+ * One physical GPS reading of a person's phone. Stored once; `sessions` = the person's work sessions it belongs to, decided by the
+ * server from the session boundaries (client session ids are only candidates). Unique per (user, eventId): a retry is a no-op.
+ */
+const fixSchema = new Schema(
+  {
+    eventId: { type: String, required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, default: null },
+    capturedAt: { type: Date, required: true },
+    receivedAt: { type: Date, default: Date.now },
+    lat: { type: Number, required: true },
+    lng: { type: Number, required: true },
+    accuracy: { type: Number, required: true },
+    provider: { type: String, default: null },
+    source: { type: String, enum: FIX_SOURCES, required: true },
+    /** Sessions the server accepted (never raw client input). */
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    projects: { type: [Schema.Types.ObjectId], default: [] },
+    verification: { type: String, enum: ['ACCEPTED', 'ACCEPTED_LATE', 'CLOCK_SUSPECT', 'OTHER_DEVICE'], default: 'ACCEPTED' },
+    /** Phone's monotonic clock reading (device data, informational: used to spot a changed clock). */
+    elapsedMs: { type: Number, default: null },
+    batchId: { type: String, default: null },
+    /** Device data when the phone reported it (null = not reported, never guessed). */
+    speed: { type: Number, default: null },
+    bearing: { type: Number, default: null },
+    mock: { type: Boolean, default: null },
+    /** Age of the reading when the phone took it (a stale cached reading is refused on the phone). */
+    fixAgeMs: { type: Number, default: null },
+    /** Derived on the server from `accuracy` (GPS_QUALITY_PREFERRED_M / GPS_QUALITY_ACCEPTABLE_M). A label only, not an eligibility rule. */
+    quality: { type: String, enum: ['PREFERRED', 'ACCEPTABLE', 'LOW', null], default: null },
+    captureReason: { type: String, default: null },
+    /** Which part of the app sent it: the app screen ('APP') or the Android background service ('NATIVE'). */
+    via: { type: String, enum: ['APP', 'NATIVE', null], default: null },
+  },
+  { timestamps: false },
+);
+fixSchema.index({ user: 1, eventId: 1 }, { unique: true });
+fixSchema.index({ sessions: 1, capturedAt: 1 });
+fixSchema.index({ user: 1, capturedAt: -1 });
+fixSchema.index({ source: 1, capturedAt: 1 });
+fixSchema.index({ projects: 1 });
+export const LocationFix = model('LocationFix', fixSchema);
+
+/** One tracking interruption (or long-running warning) of one session: opened once, resolved by a recent fix. */
+const alertSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    type: { type: String, enum: ['TRACKING_INTERRUPTED', 'LONG_RUNNING'], required: true },
+    reason: { type: String, default: 'UNKNOWN' },
+    openedAt: { type: Date, default: Date.now },
+    resolvedAt: { type: Date, default: null },
+    lastFixAt: { type: Date, default: null },
+    lastSyncAt: { type: Date, default: null },
+  },
+  { timestamps: false },
+);
+alertSchema.index({ session: 1, type: 1, resolvedAt: 1 });
+alertSchema.index({ project: 1, openedAt: -1 });
+export const TrackingAlert = model('TrackingAlert', alertSchema);
+
+export const SHOP_EVENT_KINDS = ['OPEN', 'CLOSE'] as const;
+export const SHOP_EVENT_REASONS = ['OPENED', 'CLOSED', 'BACKGROUND', 'RESUMED', 'SESSION_ENDED'] as const;
+
+/**
+ * Shop interaction events from the phone: the shop screen was opened / closed (or the app went to the background and came back).
+ * They show interaction time in the app, NOT a confirmed physical arrival or departure. Unique per (user, eventId).
+ */
+const shopEventSchema = new Schema(
+  {
+    eventId: { type: String, required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    site: { type: Schema.Types.ObjectId, ref: 'Site', required: true },
+    kind: { type: String, enum: SHOP_EVENT_KINDS, required: true },
+    reason: { type: String, enum: SHOP_EVENT_REASONS, required: true },
+    at: { type: Date, required: true },
+    receivedAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false },
+);
+shopEventSchema.index({ user: 1, eventId: 1, session: 1 }, { unique: true });
+shopEventSchema.index({ session: 1, at: 1 });
+shopEventSchema.index({ project: 1 });
+export const ShopInteraction = model('ShopInteraction', shopEventSchema);
+
+/**
+ * Permission for the Android background service to send THIS person's GPS points without the app screen: an opaque random token,
+ * stored only as a SHA-256 hash, limited to the tracking upload endpoint, bound to one phone (deviceId), short-lived and revoked on
+ * sign out, re-issue and account deactivation. It is not an access token and cannot call any other API.
+ */
+const grantSchema = new Schema(
+  {
+    tokenHash: { type: String, required: true, unique: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, required: true },
+    expiresAt: { type: Date, required: true },
+    revokedAt: { type: Date, default: null },
+    revokedReason: { type: String, default: null },
+    lastUsedAt: { type: Date, default: null },
+  },
+  { timestamps: true },
+);
+grantSchema.index({ user: 1, deviceId: 1, revokedAt: 1 });
+grantSchema.index({ expiresAt: 1 });
+export const TrackingGrant = model('TrackingGrant', grantSchema);

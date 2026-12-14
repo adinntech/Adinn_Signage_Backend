@@ -6,7 +6,7 @@ import { getStorageFor, type StorageType } from '../files/storage';
 import { discardStoredFiles, eraseStoredFile, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
 import { Project } from '../projects/project.model';
 import { assertCanSeeProject, assertProjectOpen, clientNameFor, logEvent } from './recceReview.common';
-import { assertFullyEditable, ensureSubmission, mySite, presentSalesManager } from './recceReview.field';
+import { assertFullyEditable, ensureSubmission, mySite, mySiteWrite, presentSalesManager } from './recceReview.field';
 import { RecceSubmission } from './recceReview.model';
 
 /**
@@ -45,7 +45,7 @@ export async function mySalesManager(actor: Actor, siteId: string) {
 
 /** Saves the given text fields only. Returns what is stored. */
 export async function saveSalesManager(actor: Actor, siteId: string, input: z.infer<typeof salesManagerBody>) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   assertFullyEditable(sub);
@@ -65,7 +65,7 @@ export async function saveSalesManager(actor: Actor, siteId: string, input: z.in
 
 /** Stores (or replaces) the visiting card. The previous card is erased only after the record points at the new one. */
 export async function saveCard(actor: Actor, siteId: string, file: UploadedFile | undefined) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   assertFullyEditable(sub);
@@ -95,7 +95,7 @@ export async function saveCard(actor: Actor, siteId: string, file: UploadedFile 
 
 /** Removes the card only; name, email and phone stay. */
 export async function removeCard(actor: Actor, siteId: string) {
-  const site = await mySite(actor, siteId);
+  const site = await mySiteWrite(actor, siteId);
   await assertProjectOpen(site.project);
   const sub = await ensureSubmission(actor, site);
   assertFullyEditable(sub);
