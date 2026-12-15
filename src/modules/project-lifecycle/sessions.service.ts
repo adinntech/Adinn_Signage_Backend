@@ -16,6 +16,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert } from './lifecycle.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
+import { buildRoadRoute } from './road-route';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const MAX_ROUTE_POINTS = 1500;
@@ -205,6 +206,34 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
     totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
     distanceNote: `Estimated from GPS samples (straight lines between accepted points), not road distance. Points less accurate than ${r.rules.maxAccuracyM} m, repeated readings and jumps faster than ${r.rules.maxSpeedKmh} km/h are left out; missing intervals are not filled in.`,
     tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, lastFix: s.tracking?.lastFix ?? null, failure: s.tracking?.failure ?? null, nextCaptureAt: s.endedAt || !s.tracking?.lastFixAt ? null : new Date(+s.tracking.lastFixAt + 10 * 60_000), stale: !s.endedAt && +now - +(s.tracking?.lastFixAt ?? s.startedAt) > env.TRACKING_ALERT_MINUTES * 60_000 },
+  };
+}
+
+/**
+ * Estimated road route of ONE session (web History view). Same access rule and the same accepted points as `sessionRoute`; the road
+ * path between two recorded points is reconstructed geometry for display only (never stored, never a visit, never money).
+ * TRACKING_ROAD_ROUTE=OFF (default) answers `enabled:false` and sends no request to any map service.
+ */
+export async function sessionRoadRoute(actor: Actor, projectId: string, sessionId: string) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  const off = env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_KEY;
+  const base = { sessionId: String(s._id), enabled: !off, provider: off ? null : 'GOOGLE_ROUTES', travelMode: env.GOOGLE_TRAVEL_MODE,
+    // The real transport is not known from GPS samples: the road rules of the configured mode are an assumption.
+    modeAssumed: true,
+    note: 'Estimated Road Route: a plausible road path between two recorded GPS points. The person may have taken a different road. Recorded points are unchanged; gaps over 30 minutes are never joined.' };
+  if (off) return { ...base, segments: [], gaps: [], roadDistanceM: null, coverage: null, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
+  const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
+  const pts = routeOf(fixes).points.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.capturedAt }));
+  const last = pts[pts.length - 1];
+  const key = `${String(s._id)}|${pts.length}|${last ? +last.capturedAt : 0}|${env.GOOGLE_TRAVEL_MODE}`;
+  const r = await buildRoadRoute(key, pts, env.GOOGLE_TRAVEL_MODE);
+  const count = (k: string) => r.segments.filter((x) => x.kind === k).length;
+  return {
+    ...base,
+    segments: r.segments, gaps: r.gaps,
+    roadDistanceM: r.segments.reduce((n, x) => n + (x.kind === 'ROAD' ? x.roadM ?? 0 : 0), 0),
+    coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), requests: r.requests, notRequested: r.notRequested },
+    issue: r.issue,
   };
 }
 

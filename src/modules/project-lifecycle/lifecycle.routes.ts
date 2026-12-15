@@ -46,7 +46,8 @@ projectLifecycleRouter.get(`${base}/sessions/export`, ...review, asyncHandler(as
   res.send(f.buffer);
 }));
 projectLifecycleRouter.get(`${base}/overall-route`, ...review, asyncHandler(async (req, res) => ok(res, await sess.overallRoute(A(req), P(req), sess.overallQuery.parse(req.query)))));
-projectLifecycleRouter.get(`${base}/sessions/:sessionId/route`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoute(A(req), p.projectId, p.sessionId)); }));
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/road-route`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoadRoute(A(req), p.projectId, p.sessionId)); }));
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/route`,...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoute(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/visits`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionVisits(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/alerts`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionAlerts(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/alerts`, ...review, asyncHandler(async (req, res) => ok(res, await sess.sessionAlerts(A(req), P(req)))));

@@ -56,6 +56,15 @@ const schema = z
     GOOGLE_MAPS_API_KEY: z.string().default(''),
     /** Route type used with the Google key. TWO_WHEELER matches a recce person on a bike. */
     GOOGLE_TRAVEL_MODE: z.enum(['TWO_WHEELER', 'DRIVE']).default('TWO_WHEELER'),
+    /**
+     * Estimated road route between recorded tracking points (web History view). OFF by default: GOOGLE turns on extra paid Google
+     * Routes API requests and needs business approval first. The stored GPS points are never changed.
+     */
+    TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE']).default('OFF'),
+    /** Upper bound of Routes API requests for one session route (each request covers up to 25 recorded points). */
+    TRACKING_ROAD_ROUTE_MAX_REQUESTS: z.coerce.number().int().min(1).max(100).default(20),
+    /** In-memory cache of a computed session road route (hours). Nothing is written to the database. */
+    TRACKING_ROAD_ROUTE_CACHE_HOURS: z.coerce.number().min(0).max(24).default(6),
     /** Email notifications. Leave SMTP_HOST empty to keep notifications in-app only (deliveries are recorded as SKIPPED). */
     /** Browser push (Chrome/Edge/Firefox) for people who have allowed notifications. Generate with `npx web-push generate-vapid-keys`. */
     VAPID_PUBLIC_KEY: optional,
