@@ -38,7 +38,8 @@ describe('cost of one area', () => {
 
   it('vendor = ₹300 a shop (far rate from the far distance); a bargained price above ₹400 needs approval', () => {
     expect(calculateLeg({ shops: 10, distanceKm: 50 }, DEFAULT_RATES).vendor).toMatchObject({ perShopRate: 300, total: 3000, far: false });
-    expect(calculateLeg({ shops: 10, distanceKm: 150 }, DEFAULT_RATES).vendor).toMatchObject({ perShopRate: 350, far: true });
+    expect(calculateLeg({ shops: 10, distanceKm: 150 }, DEFAULT_RATES).vendor).toMatchObject({ perShopRate: 300, far: false, farAvailable: true });
+    expect(calculateLeg({ shops: 10, distanceKm: 150, farPrice: true }, DEFAULT_RATES).vendor).toMatchObject({ perShopRate: 350, far: true });
     const ok = calculateLeg({ shops: 10, distanceKm: 50, vendorRate: 400 }, DEFAULT_RATES);
     expect(ok.vendor).toMatchObject({ perShop: 400, negotiated: true });
     expect(ok.needsApproval.VENDOR).toBe(false);

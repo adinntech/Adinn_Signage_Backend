@@ -14,8 +14,32 @@ describe('bike or bus by one-way distance', () => {
 
   it('above the limit: bus suggested, fare there and back + local costs, no fuel', () => {
     const r = calculateLeg({ shops: 5, distanceKm: 151, routeKm: 400, ...day }, R);
-    // Tier 1 normal 150, there and back = 300; local = 1 day x 250 + 150 at the home end
-    expect(r.inHouse).toMatchObject({ transport: 'BUS', suggestedTransport: 'BUS', busFarePerSeat: 150, bus: 300, fuel: 0, local: 400 });
+    // Tier 1 normal 150, there and back = 300; local = 400 km x Rs 1 (bus + local rate, NOT the Rs 3 fuel rate) + 1 day x 250 + 150 at the home end
+    expect(r.inHouse).toMatchObject({ transport: 'BUS', suggestedTransport: 'BUS', busFarePerSeat: 150, bus: 300, fuel: 0, local: 400 + 400 });
+    expect(r.inHouse.lines.find((l) => l.key === 'busLocalKm')).toMatchObject({ amount: 400, label: 'Bus + local running' });
+    expect(r.inHouse.lines.find((l) => l.key === 'fuel')).toBeUndefined();
+    expect(r.inHouse.lines.reduce((a, l) => a + l.amount, 0)).toBeCloseTo(r.inHouse.subtotal, 2);
+  });
+
+  it('the bus + local rate per km is its own Admin value, separate from the fuel rate', () => {
+    const r = calculateLeg({ shops: 5, distanceKm: 151, routeKm: 400, ...day }, { ...R, busLocalPerKm: 2, fuelRatePerKm: 9 });
+    expect(r.inHouse).toMatchObject({ fuel: 0, local: 800 + 400 });
+  });
+
+  it('forcing the bike above the limit (with a reason) uses the fuel rate, not the bus + local rate', () => {
+    const r = calculateLeg({ shops: 5, distanceKm: 200, routeKm: 400, transport: 'BIKE', transportReason: 'Bus not available', ...day }, R);
+    expect(r.inHouse).toMatchObject({ transport: 'BIKE', bus: 0, fuel: 400 * R.fuelRatePerKm });
+    expect(r.inHouse.lines.find((l) => l.key === 'busLocalKm')).toBeUndefined();
+  });
+
+  it('"Counted as: whole claim distance" judges the km of the whole route, not the first shop', () => {
+    // First shop 59 km away (bike by the one-way rule), but the whole tour is 342.7 km.
+    const input = { shops: 41, distanceKm: 69, firstShopKm: 59, routeKm: 342.7, ...day };
+    expect(calculateLeg(input, R).inHouse).toMatchObject({ transport: 'BIKE', fuel: 1028.1 });
+    const whole = calculateLeg(input, { ...R, bikeMaxKm: 300, bikeLimitWholeTrip: 1 }).inHouse;
+    expect(whole).toMatchObject({ transport: 'BUS', suggestedTransport: 'BUS', fuel: 0 });
+    expect(whole.lines.find((l) => l.key === 'busLocalKm')).toMatchObject({ amount: 342.7 });
+    expect(calculateLeg({ ...input, routeKm: 290 }, { ...R, bikeMaxKm: 300, bikeLimitWholeTrip: 1 }).inHouse.transport).toBe('BIKE');
   });
 
   it('the limit is changed with a number only', () => {
@@ -80,5 +104,16 @@ describe('lunch only when the trip runs past 13:00 + grace', () => {
     const early = calculateLeg({ shops: 5, distanceKm: 50, tripStart: '2026-11-05T08:00', tripEnd: '2026-11-05T13:30' }, R);
     expect(early.inHouse.meals).toBe(1);
     expect(calculateLeg({ shops: 5, distanceKm: 50, tripStart: '2026-11-05T08:00', tripEnd: '2026-11-05T13:30' }, { ...R, lunchGraceMinutes: 0 }).inHouse.meals).toBe(2);
+  });
+});
+
+describe('bike limit judged on the Nth nearest shop', () => {
+  const day = { tripStart: '2026-12-14T06:00', tripEnd: '2026-12-14T18:00' };
+  it('the reason names the shop that decided it', () => {
+    const first = calculateLeg({ shops: 4, distanceKm: 100, firstShopKm: 160, ...day }, R).reasons.join(' ');
+    expect(first).toMatch(/the first shop is 160 km/);
+    const second = calculateLeg({ shops: 4, distanceKm: 100, firstShopKm: 180, ...day }, { ...R, bikeCheckShops: 2 });
+    expect(second.inHouse.transport).toBe('BUS');
+    expect(second.reasons.join(' ')).toMatch(/the 2nd nearest shop is 180 km/);
   });
 });

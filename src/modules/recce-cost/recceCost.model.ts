@@ -50,6 +50,7 @@ const rateConfigSchema = new Schema(
     stayRule: { type: String, enum: STAY_RULES },
     bikeMaxKm: { type: Number, min: 1 },
     bikeKmBasis: { type: String, enum: ['ONE_WAY', 'DAY_TOTAL'] },
+    bikeCheckShops: { type: Number, min: 1, max: 5 },
     foodMode: { type: String, enum: ['MEAL_WINDOWS', 'DAILY_FLAT'] },
     foodFlatPerDay: { type: Number, min: 0 },
     receiptRequiredModes: [String],
@@ -59,6 +60,7 @@ const rateConfigSchema = new Schema(
     avgSpeedKmph: { type: Number, min: 5 },
     localBusPerDay: { type: Number, min: 0 },
     busHomeLocalPerTrip: { type: Number, min: 0 },
+    busLocalPerKm: { type: Number, min: 0 },
     // Policy fields (all optional so versions saved before this change stay valid).
     longDistanceWarnKm: { type: Number, min: 0 },
     transportModes: [String],

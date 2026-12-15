@@ -24,6 +24,10 @@ export interface CostRates {
   overVendorPercent: number;
   /** Bike is allowed up to this ONE-WAY distance (km); beyond it the bus is suggested (a person may override, with a reason). */
   bikeMaxKm: number;
+  /** 0 = the bike limit is judged on the first shop's one-way distance; 1 = on the km of the whole route (Admin "Counted as: whole claim distance"). */
+  bikeLimitWholeTrip: number;
+  /** One-way basis: the bike limit is judged on the Nth nearest shop (1 = nearest). */
+  bikeCheckShops: number;
   /** Stay is allowed only for an area with at least this many shops; fewer shops: no stay (compare with a vendor, or override with a reason). */
   stayMinShops: number;
   /** Lunch counts only when the trip is still running this many minutes after 13:00 (back by 13:00 = no lunch). */
@@ -31,6 +35,8 @@ export interface CostRates {
   /** By bus: local expenses at the shop area per field day (auto / Rapido / bike taxi), and once per trip between the office (start location) and the bus stand (bike parking, local bus or auto, both ends). */
   localBusPerDay: number;
   busHomeLocalPerTrip: number;
+  /** By bus: approximate bus + local running for every km of the route (the fuel rate per km is NOT used on a bus trip). */
+  busLocalPerKm: number;
   /**
    * Bus fare table by ONE-WAY distance, per seat: a tier covers up to its km; the last tier covers everything above.
    * Normal / Deluxe / Superfast fares differ, e.g. Madurai to Coimbatore ₹150 to ₹160+.
@@ -53,10 +59,13 @@ export const DEFAULT_RATES: CostRates = {
   worstCasePerShop: 450,
   overVendorPercent: 25,
   bikeMaxKm: 150,
+  bikeLimitWholeTrip: 0,
+  bikeCheckShops: 1,
   stayMinShops: 3,
   lunchGraceMinutes: 60,
   localBusPerDay: 250,
   busHomeLocalPerTrip: 150,
+  busLocalPerKm: 1,
   // Sample fares: Admin edits them in Cost rates.
   busTier1Km: 200, busTier1Normal: 150, busTier1Deluxe: 160, busTier1Super: 180,
   busTier2Km: 300, busTier2Normal: 220, busTier2Deluxe: 240, busTier2Super: 270,
@@ -132,6 +141,8 @@ export interface LegInput {
   /** Vendor price per shop agreed for this area (after bargaining). Blank = the vendor's rate card, or the company rate. */
   vendorRate?: number | null | undefined;
   vendorOther?: number | undefined;
+  /** The vendor's far (travelling) price counts only when a person switched it on for this area AND the vendor really is far; never by distance alone. */
+  farPrice?: boolean | null | undefined;
   /** The chosen vendor's own rate card, when they have one. */
   cardRate?: number | null | undefined;
   cardFarRate?: number | null | undefined;
@@ -161,7 +172,7 @@ export interface LegInput {
 export interface BreakdownLine { key: string; label: string; how: string; amount: number; /** Set when a person changed the figure. */ edited?: string }
 
 export interface LegResult {
-  vendor: { perShopRate: number; far: boolean; negotiated: boolean; shopCost: number; other: number; total: number; perShop: number };
+  vendor: { perShopRate: number; /** The per-shop price without and with the travelling (far) cost, so a screen can show both. */ normalRate: number; farRate: number; far: boolean; farAvailable: boolean; negotiated: boolean; shopCost: number; other: number; total: number; perShop: number };
   inHouse: {
     meals: number; days: number; nights: number; datesAssumed: boolean; routeKm: number; food: number; stay: number; stayAuto: number; fuel: number; local: number; other: number; subtotal: number; total: number; perShop: number;
     /** Bus fare for the whole team trip (there and back), 0 when going by bike. */
@@ -194,10 +205,14 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   const shared = Math.max(1, Math.floor(nn(input.clientsShared) || 1));
 
   // The far price is for a vendor who has to travel far: judged on the vendor's own distance to the shops when it is known.
-  const far = (input.vendorKm != null ? nn(input.vendorKm) : nn(input.distanceKm)) >= rates.vendorFarKm;
+  // The far price is never applied by distance alone: the vendor must be far AND Operations must have switched "Travelling cost" on for the area.
+  const farAvailable = (input.vendorKm != null ? nn(input.vendorKm) : nn(input.distanceKm)) >= rates.vendorFarKm;
+  const far = farAvailable && input.farPrice === true;
   const negotiated = nn(input.vendorRate) > 0;
   const card = far ? nn(input.cardFarRate) || nn(input.cardRate) : nn(input.cardRate);
   const perShopRate = negotiated ? nn(input.vendorRate) : card || (far ? rates.vendorFarRatePerShop : rates.vendorRatePerShop);
+  const normalRate = negotiated ? nn(input.vendorRate) : nn(input.cardRate) || rates.vendorRatePerShop;
+  const farRate = negotiated ? nn(input.vendorRate) : nn(input.cardFarRate) || nn(input.cardRate) || rates.vendorFarRatePerShop;
   const vShop = r2(shops * perShopRate);
   const vOther = r2(nn(input.vendorOther));
   const vTotal = r2(vShop + vOther);
@@ -208,9 +223,14 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   const reasons: string[] = [];
 
   // Transport: judged on the ONE-WAY distance. Suggested by the bike limit; a person may choose the other, with a reason.
-  const bikeKm = nn(input.firstShopKm) || nn(input.distanceKm);
+  // Admin "Counted as": one way = the first shop's distance from the start; whole claim distance = the km of the whole route.
+  const wholeTrip = nn(rates.bikeLimitWholeTrip) > 0;
+  const nth = Math.max(1, Math.min(5, Math.round(nn(rates.bikeCheckShops) || 1)));
+  const bikeKm = wholeTrip ? routeKm : nn(input.firstShopKm) || nn(input.distanceKm);
   const suggestedTransport: Transport = bikeKm > rates.bikeMaxKm ? 'BUS' : 'BIKE';
-  if (suggestedTransport === 'BUS') reasons.push(`In-house: bike is not allowed because the first shop is ${r2(bikeKm)} km from the start (limit ${rates.bikeMaxKm} km one way). Bus is suggested; choose bike only with a reason.`);
+  if (suggestedTransport === 'BUS') reasons.push(wholeTrip
+    ? `In-house: bike is not allowed because the whole route is ${r2(bikeKm)} km (limit ${rates.bikeMaxKm} km for the whole trip). Bus is suggested; choose bike only with a reason.`
+    : `In-house: bike is not allowed because ${nth > 1 ? `the ${nth === 2 ? '2nd' : nth === 3 ? '3rd' : `${nth}th`} nearest shop` : 'the first shop'} is ${r2(bikeKm)} km from the start (limit ${rates.bikeMaxKm} km one way). Bus is suggested; choose bike only with a reason.`);
   const transport: Transport = input.transport ?? suggestedTransport;
   if (transport !== suggestedTransport && !input.transportReason?.trim()) missing.push(`Give the reason for going by ${transport === 'BUS' ? 'bus' : 'bike'} (the suggestion is ${suggestedTransport === 'BUS' ? 'bus' : 'bike'})`);
   const busClass: BusClass = input.busClass ?? 'NORMAL';
@@ -235,7 +255,9 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   const stay = r2(!stayOn ? 0 : input.stayAmountOverride != null ? nn(input.stayAmountOverride) : input.stayCap != null ? Math.min(byNights, input.stayCap) : byNights);
   const bus = transport === 'BUS' ? r2(2 * busFarePerSeat) : 0;
   const fuel = transport === 'BIKE' ? r2(routeKm * rates.fuelRatePerKm) : 0;
-  const local = r2(transport === 'BUS' ? trip.days * nn(rates.localBusPerDay) + nn(rates.busHomeLocalPerTrip) : trip.days * nn(rates.localPerDay));
+  // By bus the km are charged at the bus + local rate (not the fuel rate); the per-day and per-trip local amounts are added on top.
+  const busLocalKm = transport === 'BUS' ? r2(routeKm * nn(rates.busLocalPerKm)) : 0;
+  const local = r2(transport === 'BUS' ? busLocalKm + trip.days * nn(rates.localBusPerDay) + nn(rates.busHomeLocalPerTrip) : trip.days * nn(rates.localPerDay));
   const other = r2(nn(input.otherAmount));
   const subtotal = r2(food + stay + fuel + bus + local + other);
   const hTotal = r2(subtotal / shared);
@@ -246,6 +268,7 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   const lines: BreakdownLine[] = [
     ...(transport === "BUS"
       ? [
+          ...(busLocalKm > 0 ? [{ key: "busLocalKm", label: "Bus + local running", how: `${r2(routeKm)} km × ${inr0(nn(rates.busLocalPerKm))} per km (the ${inr0(rates.fuelRatePerKm)} fuel rate is not used by bus)`, amount: busLocalKm }] : []),
           ...(trip.days * nn(rates.localBusPerDay) > 0 ? [{ key: "local", label: "Auto / bike taxi at the shops", how: `${plural(trip.days, "day")} × ${inr0(nn(rates.localBusPerDay))} a day`, amount: r2(trip.days * nn(rates.localBusPerDay)) }] : []),
           ...(nn(rates.busHomeLocalPerTrip) > 0 ? [{ key: "busStand", label: "Bus stand / start location to office", how: `Once per trip, both ends: ${inr0(nn(rates.busHomeLocalPerTrip))}`, amount: r2(nn(rates.busHomeLocalPerTrip)) }] : []),
         ]
@@ -282,7 +305,7 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   if (flags.vendorOverThreshold) reasons.push(`Vendor price per shop (₹${vendorPerShop}) is above the ₹${rates.thresholdPerShop} limit.`);
 
   return {
-    vendor: { perShopRate, far, negotiated, shopCost: vShop, other: vOther, total: vTotal, perShop: vendorPerShop },
+    vendor: { perShopRate, normalRate, farRate, far, farAvailable, negotiated, shopCost: vShop, other: vOther, total: vTotal, perShop: vendorPerShop },
     inHouse: { meals, days: trip.days, nights: trip.nights, datesAssumed: !trip.valid, routeKm: r2(routeKm), food, stay, stayAuto, fuel, local, other, subtotal, total: hTotal, perShop: hPerShop, bus, transport, suggestedTransport, busClass, busFarePerSeat, busFareSource, stayBlockedNights, lines, sharedBy: shared },
     missing,
     comparison: { difference, inHouseSavingPercent: vTotal > 0 ? r2((difference / vTotal) * 100) : 0, inHouseOverVendorPercent: overVendorPct, cheaper },

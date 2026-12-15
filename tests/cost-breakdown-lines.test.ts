@@ -34,8 +34,17 @@ describe('in-house cost breakdown lines carry the real working', () => {
 describe('vendor far price judged on the vendor distance', () => {
   it('near vendor is not far even when the shops are far from the start point; far vendor is', () => {
     const base = { shops: 5, distanceKm: 400, cardRate: 300, cardFarRate: 450 };
-    expect(calculateLeg({ ...base, vendorKm: 40 }, DEFAULT_RATES).vendor).toMatchObject({ far: false, perShopRate: 300 });
-    expect(calculateLeg({ ...base, vendorKm: 150 }, DEFAULT_RATES).vendor).toMatchObject({ far: true, perShopRate: 450 });
-    expect(calculateLeg({ ...base, vendorKm: 149 }, DEFAULT_RATES).vendor.far).toBe(false);
+    const on = { ...base, farPrice: true };
+    expect(calculateLeg({ ...on, vendorKm: 40 }, DEFAULT_RATES).vendor).toMatchObject({ far: false, perShopRate: 300 });
+    expect(calculateLeg({ ...on, vendorKm: 150 }, DEFAULT_RATES).vendor).toMatchObject({ far: true, perShopRate: 450 });
+    expect(calculateLeg({ ...on, vendorKm: 149 }, DEFAULT_RATES).vendor.far).toBe(false);
+  });
+  it('a far vendor keeps the normal price until the travelling cost is switched on', () => {
+    const base = { shops: 5, distanceKm: 400, cardRate: 300, cardFarRate: 450, vendorKm: 300 };
+    expect(calculateLeg(base, DEFAULT_RATES).vendor).toMatchObject({ far: false, farAvailable: true, perShopRate: 300, total: 1500 });
+    expect(calculateLeg({ ...base, farPrice: false }, DEFAULT_RATES).vendor).toMatchObject({ far: false, perShopRate: 300 });
+    expect(calculateLeg({ ...base, farPrice: true }, DEFAULT_RATES).vendor).toMatchObject({ far: true, perShopRate: 450, total: 2250 });
+    // Switched on for a near vendor: nothing is added (the vendor is not far).
+    expect(calculateLeg({ ...base, vendorKm: 40, farPrice: true }, DEFAULT_RATES).vendor).toMatchObject({ far: false, farAvailable: false, perShopRate: 300 });
   });
 });

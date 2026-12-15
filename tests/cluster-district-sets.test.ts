@@ -18,3 +18,16 @@ describe('district sets', () => {
     expect(by).toEqual({ Ariyalur: 3, Perambalur: 2 });
   });
 });
+
+describe('nearest shops of a route (for the bike limit)', () => {
+  it('lists the road km of the nearest shops, nearest first, and firstKm is the nearest', () => {
+    const [set] = clusterShops([
+      shop('n1', 'Dindigul', 10.36, 77.98), // near
+      shop('n2', 'Dindigul', 10.45, 77.52), // a little further
+      shop('n3', 'Dindigul', 10.1, 77.9),
+    ], origin, 100000); // whole district as one set
+    expect(set!.nearKms).toHaveLength(3);
+    expect([...set!.nearKms].sort((a, b) => a - b)).toEqual(set!.nearKms);
+    expect(set!.firstKm).toBe(set!.nearKms[0]);
+  });
+});

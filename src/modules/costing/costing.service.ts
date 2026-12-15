@@ -95,7 +95,7 @@ export const ratesOf = (d: Record<string, unknown> | null | undefined): CostRate
 export async function withLiveTravel(r: CostRates): Promise<CostRates> {
   const live = await ratesAt();
   // Once Recce cost rates were saved, the bike limit, the local travel by bus, the night rate and the food per day also follow them (one place for Admin to set).
-  return live.version ? { ...r, fuelRatePerKm: live.rates.kmRate, bikeMaxKm: live.rates.bikeMaxKm, localBusPerDay: live.rates.localBusPerDay, busHomeLocalPerTrip: live.rates.busHomeLocalPerTrip, stayPerNight: live.rates.stayPerNight, foodPerDay: live.rates.foodMode === 'DAILY_FLAT' ? live.rates.foodFlatPerDay : live.rates.dailyFoodMax } : r;
+  return live.version ? { ...r, fuelRatePerKm: live.rates.kmRate, bikeMaxKm: live.rates.bikeMaxKm, bikeLimitWholeTrip: live.rates.bikeKmBasis === 'DAY_TOTAL' ? 1 : 0, bikeCheckShops: live.rates.bikeCheckShops ?? 1, localBusPerDay: live.rates.localBusPerDay, busHomeLocalPerTrip: live.rates.busHomeLocalPerTrip, busLocalPerKm: live.rates.busLocalPerKm, stayPerNight: live.rates.stayPerNight, foodPerDay: live.rates.foodMode === 'DAILY_FLAT' ? live.rates.foodFlatPerDay : live.rates.dailyFoodMax } : r;
 }
 
 export async function getPolicy() {
@@ -129,13 +129,13 @@ export type LegDoc = {
   channel?: Channel | null; vendor?: Types.ObjectId | null; vendorName?: string | null; vendorRate?: number | null; cardRate?: number | null; cardFarRate?: number | null;
   vendorOther?: number | null; tripStart?: string | null; tripEnd?: string | null; clientsShared?: number | null; otherAmount?: number | null; clustered?: boolean | null; autoSelected?: boolean | null;
   transport?: Transport | null; busClass?: BusClass | null; transportReason?: string | null; busFareOverride?: number | null; stayOverride?: boolean | null; stayReason?: string | null;
-  stayAmountOverride?: number | null; scheduled?: boolean | null; splitFrom?: string | null;
+  stayAmountOverride?: number | null; scheduled?: boolean | null; splitFrom?: string | null; farPrice?: boolean | null;
 };
 export const legInput = (l: LegDoc): LegInput => ({
   shops: l.shops, distanceKm: l.distanceKm ?? 0, firstShopKm: l.firstShopKm, vendorKm: l.vendorKm, routeKm: l.routeKm, tripStart: l.tripStart, tripEnd: l.tripEnd, clientsShared: l.clientsShared ?? 1,
   otherAmount: l.otherAmount ?? 0, vendorRate: l.vendorRate, vendorOther: l.vendorOther ?? 0, cardRate: l.cardRate, cardFarRate: l.cardFarRate,
   transport: l.transport, busClass: l.busClass, transportReason: l.transportReason, busFareOverride: l.busFareOverride, stayOverride: l.stayOverride, stayReason: l.stayReason,
-  stayAmountOverride: l.stayAmountOverride,
+  stayAmountOverride: l.stayAmountOverride, farPrice: l.farPrice,
 });
 
 const wallDate = (wall: string) => new Date(`${wall}:00+05:30`);
@@ -844,6 +844,8 @@ export const suggestBody = z.object({
   overrides: z.record(z.string().max(120), z.string().regex(/^(IN_HOUSE|[a-f\d]{24}|zoho:\d{10,25})$/i, 'Invalid vendor')).default({}),
   /** Areas where Operations switched accommodation on: the team stays overnight (at least one night) even when the trip fits one day. Area key -> true. */
   stayAreas: z.record(z.string().max(120), z.boolean()).default({}),
+  /** Areas where Operations switched the vendor's travelling (far) price on. Without it a far vendor is priced at the normal rate. Area key -> true. */
+  farAreas: z.record(z.string().max(120), z.boolean()).default({}),
 });
 
 /**
@@ -957,6 +959,10 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
     if (g.located === 0) warnings.push('None of these shops are on the map, so travel is not counted. Use "Locate shops from address" in Shop Allocation.');
     else if (g.located < count) warnings.push(`${count - g.located} of ${count} shops are not on the map; their travel is not counted.`);
     const forceStay = body.stayAreas[g.key] === true;
+    // The bike limit is judged on the Nth nearest shop (Admin "Check the nearest shops"); the drive time still uses the nearest one.
+    const nth = Math.max(1, Math.min(5, Math.round(live.rates.bikeCheckShops ?? 1)));
+    const bikeKm = g.nearKms.length ? g.nearKms[Math.min(nth, g.nearKms.length) - 1]! : g.firstKm;
+    const farOn = body.farAreas[g.key] === true;
     // Switching accommodation on runs the field engine for that area even before Admin has saved Recce cost rates.
     const engine = useRecce || forceStay;
     const est = engine ? estimateFieldTrip(count, g.firstKm || g.distanceKm, g.routeKm || undefined, startDay, live.rates, { stay: forceStay }) : { ...estimateTrip(count, g.distanceKm, g.routeKm || undefined, startDay), plan: null };
@@ -966,7 +972,7 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
       est.tripStart = w.start; est.tripEnd = w.end;
       if (w.short) warnings.push(`This area needs about ${est.days} day(s) but the recce window has ${w.windowDays}. Extend the end date or give it to a vendor.`);
     }
-    const inHouse = calculateLeg({ shops: count, distanceKm: g.distanceKm, firstShopKm: g.firstKm || null, routeKm: est.routeKm, tripStart: est.tripStart, tripEnd: est.tripEnd, ...(engine ? scheduledExtras(est.tripStart, est.tripEnd, live.rates) : {}), ...(forceStay ? { stayOverride: true, stayReason: "Accommodation switched on by Operations" } : {}) }, rates);
+    const inHouse = calculateLeg({ shops: count, distanceKm: g.distanceKm, firstShopKm: bikeKm || null, routeKm: est.routeKm, tripStart: est.tripStart, tripEnd: est.tripEnd, ...(engine ? scheduledExtras(est.tripStart, est.tripEnd, live.rates) : {}), ...(forceStay ? { stayOverride: true, stayReason: "Accommodation switched on by Operations" } : {}) }, rates);
 
     const all = vendors
       .map((v) => {
@@ -977,9 +983,9 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
         const skillMatch = wanted.length === 0 || wanted.every((w) => have.some((h) => h.includes(w)));
         const at = hasCoords(v) ? { lat: v.lat as number, lng: v.lng as number } : (vendorPlace.get(String(v._id)) ?? null);
         // The vendor's "far" rate depends on how far the vendor is from these shops, not on how far the shops are from ADINN.
-        const calc = calculateLeg({ shops: count, distanceKm: vendorKm(local, at, g.centre), cardRate: v.ratePerShop, cardFarRate: v.farRatePerShop }, rates);
+        const calc = calculateLeg({ shops: count, distanceKm: vendorKm(local, at, g.centre), cardRate: v.ratePerShop, cardFarRate: v.farRatePerShop, farPrice: farOn }, rates);
         const awayKm = vendorKm(local, at, g.centre);
-        return { point: at, place: v.district ?? null, hasCost: !!v.zohoContactId && v.ratePerShop != null, approvalTag: approvalTag(v.zohoContactId), nearKm: null as number | null, rateSource: (v.ratePerShop != null ? 'VENDOR' : 'COMPANY') as 'VENDOR' | 'COMPANY', pendingRate: pending.get(String(v._id))?.requested ?? null, vendorId: String(v._id), name: v.name, covers, local, skillMatch, skills: v.skills ?? [], perShopRate: calc.vendor.perShopRate, far: calc.vendor.far, awayKm, total: calc.vendor.total, perShop: calc.vendor.perShop, needsApproval: calc.needsApproval.VENDOR, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null, shopsPerDay: v.shopsPerDay ?? null, days: v.shopsPerDay ? Math.ceil(count / v.shopsPerDay) : null };
+        return { point: at, place: v.district ?? null, hasCost: !!v.zohoContactId && v.ratePerShop != null, approvalTag: approvalTag(v.zohoContactId), nearKm: null as number | null, rateSource: (v.ratePerShop != null ? 'VENDOR' : 'COMPANY') as 'VENDOR' | 'COMPANY', pendingRate: pending.get(String(v._id))?.requested ?? null, vendorId: String(v._id), name: v.name, covers, local, skillMatch, skills: v.skills ?? [], perShopRate: calc.vendor.perShopRate, normalRate: calc.vendor.normalRate, farRate: calc.vendor.farRate, far: calc.vendor.far, farAvailable: calc.vendor.farAvailable, awayKm, total: calc.vendor.total, perShop: calc.vendor.perShop, needsApproval: calc.needsApproval.VENDOR, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null, shopsPerDay: v.shopsPerDay ?? null, days: v.shopsPerDay ? Math.ceil(count / v.shopsPerDay) : null };
       });
     const rank = (a: (typeof all)[number], b: (typeof all)[number]) => Number(a.needsApproval) - Number(b.needsApproval) || Number(b.skillMatch) - Number(a.skillMatch) || a.total - b.total || Number(b.local) - Number(a.local);
     // Only vendors with a price saved are offered. Shown: the one that works in the area (cheapest), the nearest ones, the lowest cost.
@@ -1005,8 +1011,8 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
         const have = (z.skills ?? []).map((s) => s.toLowerCase());
         const skillMatch = wanted.length === 0 || wanted.every((w) => have.some((h) => h.includes(w)));
         const km = hasCoords(z) ? Math.round(haversineKm(from, { lat: z.lat as number, lng: z.lng as number }) * ROAD_FACTOR) : null;
-        const calc = calculateLeg({ shops: count, distanceKm: covers ? 0 : km ?? 0, cardRate: z.ratePerShop, cardFarRate: z.farRatePerShop }, rates);
-        return { vendorId: `zoho:${z.zohoContactId}`, name: z.name ?? 'Zoho vendor', place: z.city ?? null, registered: false, covers, local: covers, skillMatch, skills: z.skills ?? [], perShopRate: calc.vendor.perShopRate, far: calc.vendor.far, awayKm: covers ? 0 : km ?? 0, total: calc.vendor.total, perShop: calc.vendor.perShop, needsApproval: calc.needsApproval.VENDOR, cardRate: z.ratePerShop ?? null, cardFarRate: z.farRatePerShop ?? null, shopsPerDay: null, days: null, rateSource: 'VENDOR' as const, pendingRate: null, nearKm: km, tags: [approvalTag(z.zohoContactId)].filter(Boolean) };
+        const calc = calculateLeg({ shops: count, distanceKm: covers ? 0 : km ?? 0, cardRate: z.ratePerShop, cardFarRate: z.farRatePerShop, farPrice: farOn }, rates);
+        return { vendorId: `zoho:${z.zohoContactId}`, name: z.name ?? 'Zoho vendor', place: z.city ?? null, registered: false, covers, local: covers, skillMatch, skills: z.skills ?? [], perShopRate: calc.vendor.perShopRate, normalRate: calc.vendor.normalRate, farRate: calc.vendor.farRate, far: calc.vendor.far, farAvailable: calc.vendor.farAvailable, awayKm: covers ? 0 : km ?? 0, total: calc.vendor.total, perShop: calc.vendor.perShop, needsApproval: calc.needsApproval.VENDOR, cardRate: z.ratePerShop ?? null, cardFarRate: z.farRatePerShop ?? null, shopsPerDay: null, days: null, rateSource: 'VENDOR' as const, pendingRate: null, nearKm: km, tags: [approvalTag(z.zohoContactId)].filter(Boolean) };
       })
       .filter((o) => o.skillMatch || !body.requireSkills)
       .sort((a, b) => (a.nearKm ?? 1e9) - (b.nearKm ?? 1e9) || a.total - b.total)
@@ -1049,8 +1055,8 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
     if (channel === 'IN_HOUSE' && inHouse.needsApproval.IN_HOUSE) reasons.push(...inHouse.reasons.filter((r) => /In-house/.test(r)));
     const chosenTotal = channel === 'IN_HOUSE' ? inHouse.inHouse.total : best!.total;
     return {
-      key: g.key, name: g.name, district: g.district, towns: g.towns, shops: count, located: g.located, distanceKm: g.distanceKm, firstKm: g.firstKm, routeKm: est.routeKm, siteIds: g.shops.map((s) => s.id),
-      stayForced: forceStay,
+      key: g.key, name: g.name, district: g.district, towns: g.towns, shops: count, located: g.located, distanceKm: g.distanceKm, firstKm: g.firstKm, bikeKm, routeKm: est.routeKm, siteIds: g.shops.map((s) => s.id),
+      stayForced: forceStay, farOn,
       fieldPlan: est.plan ? { ...est.plan, stayNeeded: fieldDays(count, g.firstKm || g.distanceKm, live.rates).stay, minutesPerShop: live.rates.minutesPerShop, workStart: live.rates.workStart, workEnd: live.rates.workEnd } : null,
       tripStart: est.tripStart, tripEnd: est.tripEnd,
       inHouse: { total: inHouse.inHouse.total, perShop: inHouse.inHouse.perShop, needsApproval: inHouse.needsApproval.IN_HOUSE, days: inHouse.inHouse.days, nights: inHouse.inHouse.nights, travel: inHouse.inHouse.fuel, local: inHouse.inHouse.local, food: inHouse.inHouse.food, stay: inHouse.inHouse.stay, bus: inHouse.inHouse.bus, transport: inHouse.inHouse.transport, busFarePerSeat: inHouse.inHouse.busFarePerSeat, lines: inHouse.inHouse.lines, sharedBy: inHouse.inHouse.sharedBy },
@@ -1095,12 +1101,12 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
       } else vendorRecord = new Types.ObjectId(v.vendorId);
     }
     return {
-      key: p.key, name: p.name, district: p.district, shops: p.shops, distanceKm: p.distanceKm, firstShopKm: p.firstKm, routeKm: p.routeKm, deadline: isoDay(project.targetDate),
+      key: p.key, name: p.name, district: p.district, shops: p.shops, distanceKm: p.distanceKm, firstShopKm: p.bikeKm, routeKm: p.routeKm, deadline: isoDay(project.targetDate),
       channel, vendor: vendorRecord, vendorKm: channel === 'VENDOR' ? (v?.awayKm ?? null) : null, vendorName: v?.name ?? null, cardRate: v?.cardRate ?? null, cardFarRate: v?.cardFarRate ?? null,
-      vendorOther: 0, tripStart: p.tripStart, tripEnd: p.tripEnd, clientsShared: 1, otherAmount: 0, clustered: body.groupBy === 'area', autoSelected: !pick, scheduled: useRecce || p.stayForced, ...(p.stayForced ? { stayOverride: true, stayReason: "Accommodation switched on by Operations" } : {}),
+      farPrice: p.farOn, vendorOther: 0, tripStart: p.tripStart, tripEnd: p.tripEnd, clientsShared: 1, otherAmount: 0, clustered: body.groupBy === 'area', autoSelected: !pick, scheduled: useRecce || p.stayForced, ...(p.stayForced ? { stayOverride: true, stayReason: "Accommodation switched on by Operations" } : {}),
     };
   };
-  const legs = [];
+  const legs: Awaited<ReturnType<typeof legOf>>[] = [];
   for (const p of proposals) legs.push(await legOf(p));
   // Shops carry their area so that "Confirm and assign" gives each group to its team or vendor.
   await Site.updateMany({ project: projectId, deletedAt: null }, { $unset: { planArea: 1 } });
@@ -1108,7 +1114,19 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
   plan.set({ legs, schedule: body.schedule ?? undefined, updatedBy: actor.id });
   reopen(plan);
   await plan.save();
-  await recordAudit({ actor, action: 'COST_SUGGEST_APPLY', entity: 'CostPlan', entityId: plan._id, project: projectId, reason: `${body.schedule ? `Recce ${body.schedule.start.replace('T', ' ')} to ${body.schedule.end.replace('T', ' ')}; ` : ''}${body.mode} mode, ${legs.length} area(s): ${totals.inHouseShops} shops in-house, ${totals.vendorShops} to vendors, ₹${totals.suggested}` });
+  // What a person changed against the engine's own suggestion goes to the history: accommodation, travelling (far) price, and a different vendor.
+  const edits = proposals.flatMap((p, i) => {
+    const leg = legs[i]!;
+    const pick = body.overrides[p.key];
+    const suggested = p.recommended.channel === 'VENDOR' ? p.recommended.vendorName ?? 'Vendor' : 'In-house team';
+    const chosen = leg.channel === 'VENDOR' ? leg.vendorName ?? 'Vendor' : 'In-house team';
+    return [
+      ...(p.stayForced ? [{ field: `${p.name}: Accommodation`, oldValue: 'Follows the rule', newValue: 'Switched on by Operations' }] : []),
+      ...(p.farOn ? [{ field: `${p.name}: Travelling cost (far price)`, oldValue: 'Off', newValue: 'On' }] : []),
+      ...(pick && chosen !== suggested ? [{ field: `${p.name}: Who does it`, oldValue: `${suggested} (engine suggestion)`, newValue: chosen }] : []),
+    ];
+  });
+  await recordAudit({ actor, action: 'COST_SUGGEST_APPLY', entity: 'CostPlan', entityId: plan._id, project: projectId, ...(edits.length ? { changes: edits } : {}), reason: `${body.schedule ? `Recce ${body.schedule.start.replace('T', ' ')} to ${body.schedule.end.replace('T', ' ')}; ` : ''}${body.mode} mode, ${legs.length} area(s): ${totals.inHouseShops} shops in-house, ${totals.vendorShops} to vendors, ₹${totals.suggested}` });
   return { applied: true, groupBy: body.groupBy, proposals: slim, totals, verification: readiness, base, unlocated, plan: await getPlan(projectId) };
 }
 
@@ -1340,6 +1358,36 @@ export async function splitShareToVendor(projectId: string, body: z.infer<typeof
   return getPlan(projectId);
 }
 
+export const farPriceBody = z.object({ on: z.boolean(), reason: z.string().trim().min(3, 'Say why the travelling cost is changed').max(300) });
+/** Switches the chosen vendor's travelling (far) price on or off for one area. Off by default; only a vendor that really is far gets it. The old and new price go to the history. */
+export async function setFarPrice(projectId: string, key: string, body: z.infer<typeof farPriceBody>, actor: Actor) {
+  const plan = await loadEditable(projectId, actor, false);
+  const leg = plan.legs.find((l) => l.key === key);
+  if (!leg) throw AppError.notFound('That area is not in the plan');
+  if (leg.channel !== 'VENDOR' || !leg.vendor) throw AppError.conflict('Travelling cost applies to a vendor. Choose the vendor for this area first');
+  const locked = (await lockedLines(projectId)).get(leg.key);
+  if (locked) throw AppError.conflict(`${leg.name} is ${locked}. Only a rejected area can be changed.`);
+  const rates = plan.rates ? await withLiveTravel(ratesOf(plan.rates as unknown as Record<string, unknown>)) : await getPolicy();
+  const was = leg.toObject() as unknown as LegDoc;
+  const before = calculateLeg(await legCalcInput(was, projectId), rates).vendor;
+  if (body.on && !before.farAvailable) throw AppError.conflict(`${leg.vendorName ?? 'This vendor'} is not far from these shops (under ${rates.vendorFarKm} km), so there is no travelling cost to add`);
+  if ((was.farPrice === true) === body.on) throw AppError.conflict('Nothing was changed');
+  leg.set({ farPrice: body.on });
+  const after = calculateLeg(await legCalcInput({ ...was, farPrice: body.on }, projectId), rates).vendor;
+  plan.updatedBy = actor.id as never;
+  reopen(plan);
+  await plan.save();
+  await recordAudit({
+    actor, action: 'PLAN_FAR_PRICE', entity: 'CostPlan', entityId: plan._id, project: projectId, reason: `${leg.name}: ${body.reason}`,
+    changes: [
+      { field: `${leg.name}: Travelling cost (far price)`, oldValue: was.farPrice === true ? 'On' : 'Off', newValue: body.on ? 'On' : 'Off' },
+      { field: `${leg.name}: Price per shop ₹`, oldValue: before.perShopRate, newValue: after.perShopRate },
+      { field: `${leg.name}: Vendor cost ₹`, oldValue: before.total, newValue: after.total },
+    ],
+  });
+  return getPlan(projectId);
+}
+
 export const chooseBody = z.object({ areaKey: z.string().trim().min(1).max(120), channel: z.enum(CHANNELS), vendorId: z.string().regex(/^([a-f\d]{24}|zoho:\d{10,25})$/i, 'Invalid vendor').optional() });
 
 /** Operations picks who does one area (the in-house team or a given vendor) after seeing the comparison. */
@@ -1359,9 +1407,10 @@ export async function chooseArea(projectId: string, body: z.infer<typeof chooseB
     await withOwnPrices([v]);
     if (v.status !== 'ACTIVE') throw AppError.conflict(`${v.name} is not an active vendor`);
     if (v.ratePerShop == null) throw AppError.conflict(`Add ${v.name}'s cost in Vendors with cost first`);
-    leg.set({ vendorKm: await vendorKmForLeg(String(v._id), leg, projectId), channel: 'VENDOR', vendor: v._id, vendorName: v.name, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null, autoSelected: false });
+    // A new vendor starts at the normal price: the travelling cost is switched on again by a person, for this vendor.
+    leg.set({ vendorKm: await vendorKmForLeg(String(v._id), leg, projectId), channel: 'VENDOR', vendor: v._id, vendorName: v.name, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null, autoSelected: false, farPrice: false });
   } else {
-    leg.set({ channel: 'IN_HOUSE', vendor: null, vendorName: null, cardRate: null, cardFarRate: null, autoSelected: false });
+    leg.set({ channel: 'IN_HOUSE', vendor: null, vendorName: null, cardRate: null, cardFarRate: null, autoSelected: false, farPrice: false });
   }
   const now = body.channel === 'VENDOR' ? `Vendor: ${leg.vendorName}` : 'In-house';
   plan.set({ updatedBy: actor.id });
@@ -1424,9 +1473,9 @@ export async function legOptions(projectId: string, legKey: string, q: z.infer<t
     const covers = local || (v.serviceAreas ?? []).some((a) => towns.some((t) => sameName(a, t)));
     // Each option is priced at its own distance to these shops, never at the area's current vendor's saved km.
     const at = hasCoords(v) ? { lat: v.lat as number, lng: v.lng as number } : await districtPoint(v.district);
-    const c = calculateLeg(await legCalcInput({ ...leg, channel: 'VENDOR', vendor: v._id, vendorKm: vendorKm(covers, at, centre), vendorRate: null, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null }), rates).vendor;
+    const c = calculateLeg(await legCalcInput({ ...leg, channel: 'VENDOR', vendor: v._id, vendorKm: vendorKm(covers, at, centre), vendorRate: null, farPrice: false, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null }), rates).vendor;
     const nearKm = centre && hasCoords(v) ? Math.round(haversineKm(centre, { lat: v.lat as number, lng: v.lng as number }) * ROAD_FACTOR) : null;
-    list.push({ vendorId: String(v._id), name: v.name, place: v.district ?? null, covers, nearKm, busy: v.availability === 'BUSY', perShopRate: c.perShopRate, total: c.total, perShop: c.perShop, hasRate: v.ratePerShop != null, rateTag: rateTag(v.zohoContactId), serviceAreas: (v.serviceAreas ?? []).slice(0, 8) });
+    list.push({ vendorId: String(v._id), name: v.name, place: v.district ?? null, covers, nearKm, busy: v.availability === 'BUSY', perShopRate: c.perShopRate, normalRate: c.normalRate, farRate: c.farRate, farAvailable: c.farAvailable, total: c.total, perShop: c.perShop, hasRate: v.ratePerShop != null, rateTag: rateTag(v.zohoContactId), serviceAreas: (v.serviceAreas ?? []).slice(0, 8) });
   }
   list.sort((a, b) => Number(b.covers) - Number(a.covers) || (a.nearKm ?? 1e9) - (b.nearKm ?? 1e9) || a.total - b.total);
   const lowest = [...list].sort((a, b) => a.total - b.total)[0]?.vendorId;

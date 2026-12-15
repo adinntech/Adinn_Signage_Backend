@@ -41,7 +41,7 @@ describe('bike rule on the FIRST shop, stay needs a night, edited stay shows the
     expect(r.inHouse.transport).toBe('BUS');
     expect(r.reasons.join(' ')).toMatch(/bike is not allowed because the first shop is 160 km/);
     expect(r.inHouse.fuel).toBe(0);
-    expect(r.inHouse.local).toBe(1 * 250 + 150); // local bus / auto / bike taxi, approximate
+    expect(r.inHouse.local).toBe(1 * 250 + 150 + r.inHouse.routeKm * 1); // local bus / auto / bike taxi (approximate) + bus + local running at Rs 1 a km
     expect(r.inHouse.bus).toBeGreaterThan(0);
   });
   it('first shop 120 km away but the centre is 200 km: bike stays allowed', () => {
@@ -174,15 +174,37 @@ describe('far vendor price follows the vendor own distance to the shops', () => 
     ]);
     const p = (await suggest({})).body.data.proposals[0];
     const by = Object.fromEntries(p.vendors.map((v: { name: string }) => [v.name, v]));
-    expect(by['Dindigul Crew']).toMatchObject({ far: false, perShopRate: 300 });
-    expect(by['Chennai Crew']).toMatchObject({ far: true, perShopRate: 450 });
+    // Without the "Travelling cost" switch nobody gets the far price, even a vendor that really is far.
+    expect(by['Dindigul Crew']).toMatchObject({ far: false, farAvailable: false, perShopRate: 300 });
+    expect(by['Chennai Crew']).toMatchObject({ far: false, farAvailable: true, perShopRate: 300 });
     expect(by['Chennai Crew'].awayKm).toBeGreaterThan(150);
-    expect(by['Unplaced Crew']).toMatchObject({ far: false, perShopRate: 300 });
+    expect(by['Unplaced Crew']).toMatchObject({ far: false, farAvailable: false, perShopRate: 300 });
+    // Switched on for the area: only the far vendor changes.
+    const on = (await suggest({ farAreas: { [p.key]: true } })).body.data.proposals[0];
+    const byOn = Object.fromEntries(on.vendors.map((v: { name: string }) => [v.name, v]));
+    expect(on.farOn).toBe(true);
+    expect(byOn['Chennai Crew']).toMatchObject({ far: true, perShopRate: 450 });
+    expect(byOn['Dindigul Crew']).toMatchObject({ far: false, perShopRate: 300 });
+    expect(byOn['Unplaced Crew']).toMatchObject({ far: false, perShopRate: 300 });
     const chennai = await Vendor.findOne({ code: 'VND-F2' }).lean();
-    expect((await suggest({ apply: true, overrides: { [p.key]: String(chennai!._id) } })).status).toBe(200);
-    const leg = (await api().get(`/api/v1/projects/${projectId}/cost`).set(as('ADMIN'))).body.data.plan.legs[0];
+    expect((await suggest({ apply: true, overrides: { [p.key]: String(chennai!._id) }, farAreas: { [p.key]: true }, stayAreas: { [p.key]: true } })).status).toBe(200);
+    const plan = () => api().get(`/api/v1/projects/${projectId}/cost`).set(as('ADMIN'));
+    let leg = (await plan()).body.data.plan.legs[0];
     expect(leg.vendorKm).toBeGreaterThan(150);
+    expect(leg.farPrice).toBe(true);
     expect(leg.calc.vendor.far).toBe(true);
     expect(leg.calc.vendor.perShopRate).toBe(450);
+    // The history keeps what the person changed against the engine: accommodation, travelling cost and the vendor.
+    const history = JSON.stringify((await api().get(`/api/v1/projects/${projectId}/cost/history`).set(as('ADMIN'))).body.data);
+    expect(history).toMatch(/Accommodation/);
+    expect(history).toMatch(/Travelling cost \(far price\)/);
+    // Switching it off later is a recorded change and brings the normal price back.
+    expect((await api().put(`/api/v1/projects/${projectId}/cost/legs/${leg.key}/far-price`).set(as('ADMIN')).send({ on: false })).status).toBe(422); // a reason is mandatory
+    const off = await api().put(`/api/v1/projects/${projectId}/cost/legs/${leg.key}/far-price`).set(as('ADMIN')).send({ on: false, reason: 'Vendor agreed the normal price' });
+    expect(off.status).toBe(200);
+    leg = (await plan()).body.data.plan.legs[0];
+    expect(leg).toMatchObject({ farPrice: false });
+    expect(leg.calc.vendor).toMatchObject({ far: false, farAvailable: true, perShopRate: 300 });
+    expect(JSON.stringify((await api().get(`/api/v1/projects/${projectId}/cost/history`).set(as('ADMIN'))).body.data)).toMatch(/Vendor agreed the normal price/);
   });
 });

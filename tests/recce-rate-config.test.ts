@@ -79,7 +79,11 @@ describe('rate versions', () => {
   it('server-side validation: reason, overlapping meal windows, stay maximum, empty transport modes', async () => {
     const { reason: _r, ...noReason } = base;
     expect((await rates().set(as('FIN')).send(noReason)).status).toBe(422);
-    expect((await rates().set(as('FIN')).send({ ...base, reason: 'abc' })).status).toBe(422);
+    const blank = await rates().set(as('FIN')).send({ ...base, reason: '   ' });
+    expect(blank.status).toBe(422);
+    expect(JSON.stringify(blank.body)).toContain('Please enter a reason for this change');
+    // A short reason is fine: only an empty one is refused (checked on the preview so nothing is saved).
+    expect((await api().post('/api/v1/recce-cost/rates/preview').set(as('FIN')).send({ ...base, kmRate: 7, reason: 'GST' })).status).toBe(200);
     const overlap = await rates().set(as('FIN')).send({ ...base, lunch: { from: '09:00', to: '12:00', amount: 100 } });
     expect(overlap.status).toBe(422);
     expect(JSON.stringify(overlap.body)).toContain('overlaps');

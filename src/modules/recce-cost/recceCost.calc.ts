@@ -20,6 +20,8 @@ export const DEFAULT_RATES = {
   /** Bike is allowed up to this distance (see bikeKmBasis); beyond it the claim is flagged and Bus / Train is expected. */
   bikeMaxKm: 150,
   bikeKmBasis: 'ONE_WAY' as 'ONE_WAY' | 'DAY_TOTAL',
+  /** One-way basis: the bike limit is judged on the Nth nearest shop of a route (1 = the nearest shop, 2 = the second nearest, up to 5). */
+  bikeCheckShops: 1,
   /** MEAL_WINDOWS = meals counted from the time windows (the behaviour claims always had). DAILY_FLAT = one fixed amount for every recce day. */
   foodMode: 'MEAL_WINDOWS' as 'MEAL_WINDOWS' | 'DAILY_FLAT',
   foodFlatPerDay: 300,
@@ -33,6 +35,8 @@ export const DEFAULT_RATES = {
   /** By bus: local travel (auto / bike taxi / local bus) at the shop area per field day, and once per trip between the office (start location) and the bus stand. Approximate. */
   localBusPerDay: 250,
   busHomeLocalPerTrip: 150,
+  /** By bus: approximate bus + local running per km of the route, charged instead of the own-vehicle km rate. */
+  busLocalPerKm: 1,
 };
 export type Rates = typeof DEFAULT_RATES;
 

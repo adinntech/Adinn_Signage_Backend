@@ -15,6 +15,7 @@ export interface Cluster {
   distanceKm: number;
   /** One-way road km from the start point to the nearest shop of the area (where the team reaches first). */
   firstKm: number;
+  nearKms: number[];
   /** One trip from the start point through the located shops (nearest next) and back. */
   routeKm: number;
   towns: string[];
@@ -94,6 +95,8 @@ export function clusterShops(shops: ClusterShop[], origin: LatLng | null, radius
         centre,
         distanceKm: origin && centre ? roadKm(origin, centre) : 0,
         firstKm: origin && pts.length ? Math.round(Math.min(...pts.map((p) => roadKm(origin, p))) * 10) / 10 : 0,
+        // Road km from the start point to the 5 nearest shops, nearest first (the bike limit may be judged on the 2nd or 3rd nearest).
+        nearKms: origin ? pts.map((p) => Math.round(roadKm(origin, p) * 10) / 10).sort((a, b) => a - b).slice(0, 5) : [],
         routeKm: Math.round(routeKm * 10) / 10,
         towns,
         pincodes: [...new Set(g.map((s) => (s.pincode ?? '').replace(/[^0-9]/g, '')).filter((p) => p.length === 6))].slice(0, 5),

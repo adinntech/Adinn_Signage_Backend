@@ -39,6 +39,8 @@ const legSchema = new Schema(
     cardRate: Number,
     cardFarRate: Number,
     vendorOther: { type: Number, default: 0 },
+    /** Operations switched the vendor's travelling (far) price on for this area. Never on by distance alone. */
+    farPrice: { type: Boolean, default: false },
     tripStart: String, // yyyy-mm-ddThh:mm, wall-clock time
     tripEnd: String,
     /** True when the area is a group of nearby shops made by the smart plan (shops carry it as Site.planArea), not a whole district. */
