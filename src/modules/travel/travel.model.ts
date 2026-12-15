@@ -6,7 +6,12 @@ import { storedFileSchema } from '../files/storedFile.schema';
  * It never touches suspense, bills, returns, vendor payment or the cost plan: nothing here is a payment or an expense.
  * Money is integer paise; distance is stored in hundredths of a km (no float drift).
  */
-export const TRAVEL_MODES = ['BIKE', 'PUBLIC_TRANSPORT', 'BOTH'] as const;
+/**
+ * BIKE / PUBLIC_TRANSPORT / BOTH: first selector (2026-12-15), kept for history and old apps.
+ * WITH_BIKE / WITHOUT_BIKE: two-option selector (2026-12-16). Both allow independent bike journeys during the session;
+ * WITHOUT_BIKE says nothing about public transport (the person may walk, take a bus, or ride later).
+ */
+export const TRAVEL_MODES = ['BIKE', 'PUBLIC_TRANSPORT', 'BOTH', 'WITH_BIKE', 'WITHOUT_BIKE'] as const;
 export type TravelMode = (typeof TRAVEL_MODES)[number];
 export const TRAVEL_STATES = ['TRAVEL_IN_PROGRESS', 'RETURN_TRAVEL_PENDING', 'TRAVEL_COMPLETED'] as const;
 export const REVIEW_STATUSES = ['VERIFIED', 'CORRECTION_REQUIRED', 'REJECTED'] as const;

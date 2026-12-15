@@ -22,6 +22,8 @@ const sendFile = (res: Response, out: { stream: NodeJS.ReadableStream; mimeType:
   res.setHeader('Cache-Control', 'private, no-store');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   if (out.size) res.setHeader('Content-Length', String(out.size));
+  // A storage error mid-stream must end the response instead of leaving it hanging with a wrong Content-Length.
+  out.stream.on('error', () => { if (!res.headersSent) res.status(502).end(); else res.destroy(); });
   out.stream.pipe(res);
 };
 const A = actorOf;

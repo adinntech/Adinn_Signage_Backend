@@ -342,3 +342,50 @@ describe('in-house travel: Force End, review and financial isolation', () => {
     expect(await RecceBill.countDocuments({})).toBe(0);
   });
 });
+
+describe('in-house travel: two-option selector (Start with Bike / Start without Bike)', () => {
+  it('Start with Bike needs the odometer and opens a journey that can be parked and restarted', async () => {
+    const p = await makeProject(1);
+    expect((await startT('EXEC', p.projectId, 'WITH_BIKE')).body.error.code).toBe('ODOMETER_REQUIRED');
+    const s = await startT('EXEC', p.projectId, 'WITH_BIKE', odo(10));
+    expect(s.status).toBe(200);
+    expect(s.body.data.travel).toMatchObject({ currentSessionMode: 'WITH_BIKE', can: { endProjectJourney: true } });
+    const j = s.body.data.travel.activeJourney.id;
+    expect((await jEnd('EXEC', p.projectId, j, 14)).status).toBe(200);
+    expect((await api().get(`/api/v1/recce/projects/${p.projectId}/lifecycle`).set(as('EXEC'))).body.data.sessionState).toBe('IN_PROGRESS');
+    const again = await jStart('EXEC', p.projectId, 'PROJECT', 14);
+    expect(again.status).toBe(201);
+    const e = await endT('EXEC', p.projectId, odo(20));
+    expect(e.body.data.travel.record.totals).toMatchObject({ distanceKm: 10, amount: 35, closedJourneys: 2 });
+  });
+
+  it('Start without Bike: no odometer, not public transport, no claim until a bike journey is recorded', async () => {
+    const p = await makeProject(1);
+    expect((await startT('EXEC', p.projectId, 'WITHOUT_BIKE', odo(5))).status).toBe(400);
+    const s = await startT('EXEC', p.projectId, 'WITHOUT_BIKE');
+    expect(s.status).toBe(200);
+    expect(s.body.data.travel.record).toMatchObject({ mode: 'WITHOUT_BIKE', status: 'NOT_APPLICABLE', journeys: [] });
+    expect(s.body.data.travel.can).toMatchObject({ startProjectJourney: true, declareReturn: false });
+    const js = await jStart('EXEC', p.projectId, 'PROJECT', 40);
+    expect(js.status).toBe(201);
+    expect(js.body.data.record.status).toBe('INCOMPLETE_TRAVEL');
+    expect((await jEnd('EXEC', p.projectId, js.body.data.activeJourney.id, 52)).body.data.record.totals.amount).toBe(42);
+    // a later return journey is allowed because a bike journey exists
+    await submitAll(p.ids);
+    const c = await endT('EXEC', p.projectId, undefined, { returnTravelPending: true }, k(), 'complete-end');
+    expect(c.body.data.travel.record.state).toBe('RETURN_TRAVEL_PENDING');
+    // the plain lifecycle End is not blocked when no journey is open
+    const q = await makeProject(1);
+    await startT('EXEC', q.projectId, 'WITHOUT_BIKE');
+    expect((await api().post(`/api/v1/recce/projects/${q.projectId}/lifecycle/end`).set(as('EXEC')).send({ idempotencyKey: k() })).status).toBe(200);
+  });
+
+  it('shop detail gives the saved shop coordinates and their quality (for Get Directions); other people cannot read it', async () => {
+    const p = await makeProject(1);
+    const { Site } = await import('../src/modules/sites/site.model');
+    await Site.updateOne({ _id: p.ids[0] }, { $set: { geoQuality: 'ADDRESS' } });
+    const d = await api().get(`/api/v1/recce/shops/${p.ids[0]}`).set(as('EXEC'));
+    expect(d.body.data).toMatchObject({ lat: 9.9, lng: 78.1, geoQuality: 'ADDRESS' });
+    expect((await api().get(`/api/v1/recce/shops/${p.ids[0]}`).set(as('EXEC2'))).status).toBe(404);
+  });
+});

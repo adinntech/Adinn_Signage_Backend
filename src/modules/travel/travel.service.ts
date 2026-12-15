@@ -30,7 +30,10 @@ export const MAX_PHOTO_AGE_MS = 24 * 3600 * 1000;
 const MAX_FUTURE_MS = 5 * 60 * 1000;
 
 export const REVIEW_ROLES = ['OPERATIONS', 'RECCE_COORDINATOR', 'SUPER_ADMIN'];
-const BIKE_MODES: TravelMode[] = ['BIKE', 'BOTH'];
+/** Modes whose Start needs the starting odometer (a bike journey begins with the session). */
+const BIKE_MODES: TravelMode[] = ['BIKE', 'BOTH', 'WITH_BIKE'];
+/** Modes that allow separate bike journeys while the project continues. */
+const JOURNEY_MODES: TravelMode[] = ['BOTH', 'WITH_BIKE', 'WITHOUT_BIKE'];
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const rupees = (p: number) => Math.round(p) / 100;
 const key = z.string().trim().min(8).max(100);
@@ -161,7 +164,9 @@ interface RecordLean {
   createdAt?: Date; updatedAt?: Date;
 }
 
-const isBikeRecord = (r: RecordLean) => r.sessions.some((s) => BIKE_MODES.includes(s.mode)) || BIKE_MODES.includes(r.mode);
+/** A record has bike travel when a session started with the bike, or any bike journey was recorded (e.g. Start without Bike, ride later). */
+const isBikeRecord = (r: RecordLean, journeys = 0) => journeys > 0 || r.sessions.some((s) => BIKE_MODES.includes(s.mode)) || BIKE_MODES.includes(r.mode);
+const bikeCapable = async (r: RecordLean) => isBikeRecord(r) || !!(await BikeJourney.exists({ record: r._id }));
 
 async function activeSessionIds(r: RecordLean) {
   if (!r.sessions.length) return new Set<string>();
@@ -191,7 +196,7 @@ function totalsOf(js: JourneyLean[]) {
 
 /** What Recce Operations sees as the verification status (derived; only the review decision itself is stored). */
 function claimStatusOf(r: RecordLean, js: JourneyLean[], live: Set<string>) {
-  if (!isBikeRecord(r)) return 'NOT_APPLICABLE';
+  if (!isBikeRecord(r, js.length)) return 'NOT_APPLICABLE';
   const st = r.review?.status ?? null;
   if (st === 'VERIFIED' && r.review?.verifiedEvidenceVersion === r.evidenceVersion) return 'VERIFIED';
   if (st === 'CORRECTION_REQUIRED' || st === 'REJECTED') return st;
@@ -208,7 +213,7 @@ async function presentRecord(r: RecordLean, withHistory = true) {
   const js = (await BikeJourney.find({ record: r._id }).sort({ seq: 1 }).lean()) as unknown as JourneyLean[];
   const live = await activeSessionIds(r);
   const t = totalsOf(js);
-  const engine = isBikeRecord(r) ? await engineFor(String(r.project), String(r.user)) : null;
+  const engine = isBikeRecord(r, js.length) ? await engineFor(String(r.project), String(r.user)) : null;
   const status = claimStatusOf(r, js, live);
   const odometerAmount = t.amountPaise;
   const comparable = !!engine && t.closedJourneys > 0 && status !== 'NOT_APPLICABLE';
@@ -267,9 +272,9 @@ async function stateOf(actor: Actor, projectId: string) {
     currentSessionMode: currentMode,
     activeJourney: rec?.journeys.find((j) => j.status === 'ACTIVE') ?? null,
     can: {
-      startProjectJourney: sessionActive && currentMode === 'BOTH' && !activeAny,
-      endProjectJourney: sessionActive && currentMode === 'BOTH' && !!activeAny && String(activeAny.project) === projectId && !!activeAny.session,
-      declareReturn: !!r && isBikeRecord(r) && !r.returnTravel?.declared && !!r.sessions.length,
+      startProjectJourney: sessionActive && !!currentMode && JOURNEY_MODES.includes(currentMode) && !activeAny,
+      endProjectJourney: sessionActive && !!currentMode && JOURNEY_MODES.includes(currentMode) && !!activeAny && String(activeAny.project) === projectId && !!activeAny.session,
+      declareReturn: !!r && isBikeRecord(r, rec?.journeys.length ?? 0) && !r.returnTravel?.declared && !!r.sessions.length,
       startReturnJourney: pendingReturn && !activeAny,
       endReturnJourney: !!activeAny && String(activeAny.project) === projectId && !activeAny.session,
       finishTravel: pendingReturn && !activeAny && !sessionActive,
@@ -441,7 +446,7 @@ export async function endWithTravel(actor: Actor, projectId: string, meta: z.inf
     if (end) await discardStoredFiles([end.photo]);
     if ((e as { code?: string }).code !== 'JOURNEY_ALREADY_CLOSED') throw e;
   }
-  if (rec && meta.returnTravelPending && isBikeRecord(rec) && !rec.returnTravel?.declared) {
+  if (rec && meta.returnTravelPending && (await bikeCapable(rec)) && !rec.returnTravel?.declared) {
     await TravelRecord.updateOne({ _id: rec._id }, { $set: { 'returnTravel.declared': true, 'returnTravel.declaredAt': new Date(), 'returnTravel.closedAt': null, 'returnTravel.noFurther': false }, $inc: { rev: 1 }, $push: { history: { $each: [push('RETURN_TRAVEL_DECLARED', actor)], $slice: -300 } } });
   }
   return { lifecycle: view, travel: await stateOf(actor, projectId) };
@@ -473,14 +478,14 @@ export async function onSessionForceEnded(sessionId: string) {
 export async function startJourney(actor: Actor, projectId: string, meta: z.infer<typeof journeyStartMeta>, files: (UploadedFile & { fieldname: string })[]) {
   await assertInhouse(actor, projectId);
   const rec = await ownRecord(actor.id, projectId);
-  if (!rec || !isBikeRecord(rec)) throw new AppError(409, 'TRAVEL_MODE_NOT_BIKE', 'Bike journeys need Bike or Both travel mode.');
+  if (!rec) throw new AppError(409, 'TRAVEL_MODE_NOT_BIKE', 'Start the project first.');
   const dup = await BikeJourney.findOne({ user: oid(actor.id), startKey: meta.idempotencyKey }).lean();
   if (dup) { if (String(dup.project) !== projectId) throw AppError.conflict('This request key was already used for another project'); return stateOf(actor, projectId); }
   let session: Types.ObjectId | null = null;
   if (meta.kind === 'PROJECT') {
     session = await activeSessionOf(actor, projectId);
     const mode = session ? rec.sessions.find((s) => String(s.session) === String(session))?.mode : null;
-    if (!session || mode !== 'BOTH') throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', 'A separate bike journey during the project needs Both travel mode and an active project.');
+    if (!session || !mode || !JOURNEY_MODES.includes(mode)) throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', 'A separate bike journey needs an active project started with or without the bike (old Bike-only sessions close their journey at End).');
   } else {
     if (!rec.returnTravel?.declared || rec.returnTravel.closedAt) throw new AppError(409, 'RETURN_TRAVEL_NOT_PENDING', 'Return travel is not pending for this project.');
   }
@@ -505,7 +510,7 @@ export async function endJourney(actor: Actor, projectId: string, journeyId: str
     // The project journey of a session is closed with the session (End) or while the project continues (Both mode only).
     const rec = await ownRecord(actor.id, projectId);
     const mode = rec?.sessions.find((s) => String(s.session) === String(j.session))?.mode;
-    if (mode !== 'BOTH') throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', 'In Bike mode the journey is closed when the project ends.');
+    if (!mode || !JOURNEY_MODES.includes(mode)) throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', 'In Bike mode the journey is closed when the project ends.');
   }
   if (hundredths(meta.odometer.km) < j.start.kmHundredths) throw new AppError(422, 'ODOMETER_LOWER_THAN_START', 'The ending reading cannot be lower than the starting reading.');
   const project = await projectInfo(projectId);
@@ -517,7 +522,7 @@ export async function endJourney(actor: Actor, projectId: string, journeyId: str
 export async function declareReturn(actor: Actor, projectId: string) {
   await assertInhouse(actor, projectId);
   const rec = await ownRecord(actor.id, projectId);
-  if (!rec || !isBikeRecord(rec)) throw new AppError(409, 'TRAVEL_MODE_NOT_BIKE', 'Return bike travel needs Bike or Both travel mode.');
+  if (!rec || !(await bikeCapable(rec))) throw new AppError(409, 'TRAVEL_MODE_NOT_BIKE', 'Return bike travel needs at least one bike journey or a start with the bike.');
   if (!rec.returnTravel?.declared) {
     await TravelRecord.updateOne({ _id: rec._id }, { $set: { 'returnTravel.declared': true, 'returnTravel.declaredAt': new Date(), 'returnTravel.closedAt': null, 'returnTravel.noFurther': false }, $inc: { rev: 1 }, $push: { history: { $each: [push('RETURN_TRAVEL_DECLARED', actor)], $slice: -300 } } });
     await bumpEvidence(rec._id, 'RETURN_TRAVEL_PENDING', actor);
