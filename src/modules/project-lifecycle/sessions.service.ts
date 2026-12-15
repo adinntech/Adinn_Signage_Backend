@@ -16,7 +16,8 @@ import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert } from './lifecycle.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
-import { buildRoadRoute } from './road-route';
+import { buildRoadRoute, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
+import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -220,23 +221,51 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
 export async function sessionRoadRoute(actor: Actor, projectId: string, sessionId: string) {
   const s = await sessionOf(actor, projectId, sessionId);
   const off = env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_KEY;
-  const base = { sessionId: String(s._id), enabled: !off, provider: off ? null : 'GOOGLE_ROUTES', travelMode: env.GOOGLE_TRAVEL_MODE,
-    // The real transport is not known from GPS samples: the road rules of the configured mode are an assumption.
-    modeAssumed: true,
-    note: 'Estimated Road Route: a plausible road path between two recorded GPS points. The person may have taken a different road. Recorded points are unchanged; gaps over 30 minutes are never joined.' };
-  if (off) return { ...base, segments: [], gaps: [], roadDistanceM: null, coverage: null, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
+  // TWO_WHEELER is used only inside CONFIRMED bike journeys (odometer evidence); every other interval stays sampled GPS.
+  const base = { sessionId: String(s._id), enabled: !off, provider: off ? null : 'GOOGLE_ROUTES', travelMode: 'PER_SEGMENT', modeAssumed: false,
+    note: 'Estimated Road Route: a plausible road path between two recorded GPS points (two-wheeler for a confirmed journey, declared bike mode or — when the travel mode was not recorded — an explicitly labelled assumption; ordinary roads for public transport / Without Bike). The person may have taken a different road. Recorded points are unchanged; gaps over 30 minutes are never joined. It is not proof of the road actually travelled or of the vehicle used.' };
+  if (off) return { ...base, segments: [], gaps: [], roadDistanceM: null, coverage: null, bikeJourneys: 0, bikeBasis: 'NONE', usage: null, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
   const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
   // The cleaned path (stationary jitter collapsed to one place, single outliers left out): no request is spent on GPS noise.
-  const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at }));
-  const last = pts[pts.length - 1];
-  const key = `${String(s._id)}|${pts.length}|${last ? +last.capturedAt : 0}|${env.GOOGLE_TRAVEL_MODE}`;
-  const r = await buildRoadRoute(key, pts, env.GOOGLE_TRAVEL_MODE);
+  const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
+  const first = pts[0], last = pts[pts.length - 1];
+  const grace = 5 * 60_000;
+  const journeys = first && last
+    ? await BikeJourney.find({ user: s.assignee, status: { $in: ['ACTIVE', 'CLOSED'] }, 'start.capturedAt': { $lte: new Date(+last.capturedAt + grace) }, $or: [{ status: 'ACTIVE' }, { 'end.capturedAt': { $gte: new Date(+first.capturedAt - grace) } }] }).select('status start.capturedAt end.capturedAt').lean()
+    : [];
+  // Travel-mode resolver (route display only; petrol claim evidence and travel records are never changed). Precedence per pair:
+  //  A confirmed bike journey -> TWO_WHEELER / JOURNEY (always wins, only its own interval)
+  //  B declared BIKE / WITH_BIKE -> TWO_WHEELER / DECLARED_MODE (whole session; no odometer needed)
+  //  C travel mode genuinely unknown (vendor / legacy: no record) -> TWO_WHEELER / ASSUMED (labelled)
+  //  D explicit PUBLIC_TRANSPORT / WITHOUT_BIKE -> DRIVE / PUBLIC_TRANSPORT_ESTIMATE (a road estimate, not proof of a car or bus)
+  //  E BOTH -> journeys TWO_WHEELER, every other interval DRIVE / PUBLIC_TRANSPORT_ESTIMATE
+  const record = await TravelRecord.findOne({ project: s.project, user: s.assignee }).select('mode sessions').lean();
+  const entry = record?.sessions?.find((x) => String(x.session) === String(s._id));
+  const declared = entry?.mode ?? record?.mode ?? null;
+  const intervals = journeys.map((j) => ({ from: j.start.capturedAt, to: j.status === 'ACTIVE' ? null : j.end?.capturedAt ?? new Date(+j.start.capturedAt) }));
+  const whole: PairPlan = declared === 'BIKE' || declared === 'WITH_BIKE' ? { mode: 'TWO_WHEELER', basis: 'DECLARED_MODE' }
+    : declared === 'PUBLIC_TRANSPORT' || declared === 'WITHOUT_BIKE' || declared === 'BOTH' ? { mode: 'DRIVE', basis: 'PUBLIC_TRANSPORT_ESTIMATE' }
+    : { mode: 'TWO_WHEELER', basis: 'ASSUMED' };
+  const bikeBasis = journeys.length ? 'JOURNEY' : whole.basis;
+  const rule = travelPairRule(intervals, new Date(), { ...whole, from: s.startedAt, to: s.endedAt ?? null });
+  const key = `${String(s._id)}|${pts.length}|${last ? +last.capturedAt : 0}`;
+  const r = await buildRoadRoute(key, pts, ROAD_MODE, rule);
   const count = (k: string) => r.segments.filter((x) => x.kind === k).length;
+  const notBike = r.segments.filter((x) => x.reason === 'NOT_BIKE_JOURNEY').length;
+  const byBasis = (k: string) => r.segments.filter((x) => x.kind === 'ROAD' && x.basis === k).length;
+  const moving = r.segments.filter((x) => x.kind !== 'STATIONARY');
+  const unroutedM = r.segments.filter((x) => x.kind === 'UNRESOLVED').reduce((n, x) => n + x.straightM, 0);
+  const byConfidence = (k: string) => r.segments.filter((x) => x.kind === 'ROAD' && x.confidence === k).length;
+  const gapMs = r.gaps.reduce((n, g) => n + (+g.toAt - +g.fromAt), 0);
   return {
     ...base,
     segments: r.segments, gaps: r.gaps,
     roadDistanceM: r.segments.reduce((n, x) => n + (x.kind === 'ROAD' ? x.roadM ?? 0 : 0), 0),
-    coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), requests: r.requests, notRequested: r.notRequested },
+    coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), notBike, roadByBasis: { JOURNEY: byBasis('JOURNEY'), DECLARED_MODE: byBasis('DECLARED_MODE'), ASSUMED: byBasis('ASSUMED'), PUBLIC_TRANSPORT_ESTIMATE: byBasis('PUBLIC_TRANSPORT_ESTIMATE') },
+      // Routed share of the MOVING intervals; unrouted distance is the straight sampled distance of unresolved pairs (kept out of the road total).
+      confidence: { HIGH: byConfidence('HIGH'), ACCEPTABLE: byConfidence('ACCEPTABLE'), LOW: byConfidence('LOW') }, maxSnapM: Math.max(0, ...r.segments.map((x) => Math.max(x.snapStartM ?? 0, x.snapEndM ?? 0))),
+      roadSharePercent: moving.length ? Math.round((count('ROAD') / moving.length) * 100) : null, unroutedStraightM: Math.round(unroutedM), gapMs, requests: r.requests, notRequested: r.notRequested },
+    bikeJourneys: journeys.length, bikeBasis, usage: roadUsage(),
     issue: r.issue,
   };
 }

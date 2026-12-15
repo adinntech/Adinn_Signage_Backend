@@ -22,6 +22,7 @@ let counter = 0;
 const contact = { name: 'Suresh Kumar', email: 'suresh@client.example', phone: '9876543210' };
 type Leg = { distanceM: number; path: [number, number][] } | null;
 let calls = 0;
+let modes: string[] = [];
 let mode: 'ok' | 'far' | 'fail' = 'ok';
 let envRef: Record<string, unknown>;
 
@@ -43,8 +44,8 @@ beforeAll(async () => {
   envRef = (await import('../src/config/env')).env as unknown as Record<string, unknown>;
   const { setRoadProviderForTests } = await import('../src/modules/project-lifecycle/road-route');
   const { metres } = await import('../src/modules/project-lifecycle/tracking.service');
-  setRoadProviderForTests(async (w) => {
-    calls++;
+  setRoadProviderForTests(async (w, m) => {
+    calls++; modes.push(m);
     if (mode === 'fail') throw new Error('Road service answered 429 RESOURCE_EXHAUSTED');
     return w.slice(1).map((b, i): Leg => {
       const a = w[i]!;
@@ -72,7 +73,7 @@ afterAll(async () => {
 
 let seq = 0;
 const k = () => `road-key-${Date.now()}-${++seq}`;
-async function sessionWithFixes() {
+async function sessionWithFixes(bike: [number, number] | null = [-1, 90]) {
   counter++;
   const projectId = (await api().post('/api/v1/projects').set(as('BD')).send({ clientId, campaign: `Road ${counter}`, status: 'DRAFT', requirementType: 'SHOP_DETAILS', expectedShops: 1, startDate: '2026-11-01', targetDate: '2026-12-01', district: 'Madurai', contacts: [contact] })).body.data._id as string;
   await api().post(`/api/v1/projects/${projectId}/assign`).set(as('BD')).send({ assigneeId: uid.OPS });
@@ -83,10 +84,29 @@ async function sessionWithFixes() {
   const { LocationFix, ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
   const s = await ProjectWorkSession.findById(sid).lean();
   const t0 = +s!.startedAt;
+  // The same rider is used for every test session at the same real time: forget earlier journeys so each case is independent.
+  await (await import('../src/modules/travel/travel.model')).BikeJourney.collection.deleteMany({});
   // Test data shaping: recorded points after the Start fix. B -> C is GPS jitter (stationary), C -> D is a 45 min gap.
   const pts = [[10, 9.905], [20, 9.90501], [65, 9.92], [75, 9.925]] as const;
   await LocationFix.insertMany(pts.map(([m, lat], i) => ({ eventId: `rr-${counter}-${i}`, user: uid.EXEC, capturedAt: new Date(t0 + m * 60_000), receivedAt: new Date(t0 + m * 60_000), lat, lng: 78.1, accuracy: 12, source: 'PERIODIC', sessions: [sid], projects: [projectId] })));
+  // Confirmed bike journey (odometer evidence), minutes relative to Start. Raw insert: the evidence files are not what is under test.
+  if (bike) {
+    const { BikeJourney } = await import('../src/modules/travel/travel.model');
+    const { Types } = await import('mongoose');
+    const ev = (m: number) => ({ kmHundredths: 1000, capturedAt: new Date(t0 + m * 60_000), receivedAt: new Date(t0 + m * 60_000), gps: { lat: 9.9, lng: 78.1, accuracy: 10, fixAt: new Date(t0 + m * 60_000) }, flags: [] });
+    await BikeJourney.collection.insertOne({ record: new Types.ObjectId(), project: new Types.ObjectId(projectId), user: new Types.ObjectId(uid.EXEC), session: new Types.ObjectId(sid), kind: 'PROJECT', seq: counter, status: 'CLOSED', start: ev(bike[0]), end: ev(bike[1]), startKey: `jk-${counter}`, endKey: `je-${counter}`, flags: [], superseded: [], rev: 0 });
+  }
   return { projectId, sid };
+}
+/** Test data only: the shaped fixes lie after a just-started session, so end the session after them. */
+async function endLater(sid: string) {
+  const { ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
+  await ProjectWorkSession.updateOne({ _id: sid }, { $set: { endedAt: new Date(Date.now() + 3 * 3_600_000) } });
+}
+async function declare(projectId: string, sid: string, m: string) {
+  const { TravelRecord } = await import('../src/modules/travel/travel.model');
+  const { Types } = await import('mongoose');
+  await TravelRecord.collection.insertOne({ project: new Types.ObjectId(projectId), user: new Types.ObjectId(uid.EXEC), mode: m, sessions: [{ session: new Types.ObjectId(sid), mode: m }] });
 }
 const road = (u: string, p: string, s: string) => api().get(`/api/v1/recce-review/tracking/projects/${p}/sessions/${s}/road-route`).set(as(u));
 
@@ -101,7 +121,7 @@ describe('estimated road route (mocked road service)', () => {
     expect(calls).toBe(0);
   });
 
-  it('ON: road legs between recorded points, stationary jitter and gaps never routed, fixes unchanged, answer cached', async () => {
+  it('ON: road legs between recorded points inside a bike journey, stationary jitter and gaps never routed, fixes unchanged, nothing cached', async () => {
     envRef.TRACKING_ROAD_ROUTE = 'GOOGLE';
     envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real';
     mode = 'ok';
@@ -114,7 +134,11 @@ describe('estimated road route (mocked road service)', () => {
       expect(r.status).toBe(200);
       const d = r.body.data;
       expect(d.enabled).toBe(true);
-      expect(d.modeAssumed).toBe(true);
+      expect(d.modeAssumed).toBe(false);
+      expect(d.travelMode).toBe('PER_SEGMENT');
+      expect(modes.every((m) => m === 'TWO_WHEELER')).toBe(true);
+      expect(d.bikeJourneys).toBe(1);
+      expect(JSON.stringify(d)).not.toContain('test-key-not-real');
       expect(d.segments.map((x: { kind: string }) => x.kind)).toEqual(['ROAD', 'STATIONARY', 'ROAD']);
       expect(d.gaps.length).toBe(1);
       expect(calls).toBe(2); // two windows: Start -> B, and D -> E (the gap and the jitter cut the run)
@@ -124,9 +148,10 @@ describe('estimated road route (mocked road service)', () => {
       expect(d.coverage).toMatchObject({ road: 2, unresolved: 0, stationary: 1 });
       // Recorded evidence untouched, no fix added.
       expect(JSON.stringify(await LocationFix.find({ sessions: sid }).sort({ capturedAt: 1 }).select('lat lng capturedAt').lean())).toBe(before);
-      // Same data again: served from the cache, no new request.
+      // Same data again: route geometry is NOT cached by the server (Google terms), the request is sent again and counted.
       await road('OPS', projectId, sid);
-      expect(calls).toBe(2);
+      expect(calls).toBe(4);
+      expect(d.usage.requests).toBeGreaterThanOrEqual(2);
     } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
   });
 
@@ -153,6 +178,88 @@ describe('estimated road route (mocked road service)', () => {
       await road('OPS', projectId, sid);
       expect(calls).toBe(2); // not cached: the next open tries again
     } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; mode = 'ok'; }
+  });
+
+  it('explicit public transport and the historical Without Bike: DRIVE road estimate, basis PUBLIC_TRANSPORT_ESTIMATE, never bike evidence', async () => {
+    envRef.TRACKING_ROAD_ROUTE = 'GOOGLE'; envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real'; mode = 'ok';
+    try {
+      for (const m of ['PUBLIC_TRANSPORT', 'WITHOUT_BIKE']) {
+        const { projectId, sid } = await sessionWithFixes(null);
+        await endLater(sid); await declare(projectId, sid, m); // a completed (historical) session
+        calls = 0; modes = [];
+        const d = (await road('OPS', projectId, sid)).body.data;
+        expect(calls).toBe(2);
+        expect(modes.every((x) => x === 'DRIVE')).toBe(true);
+        expect(d.bikeBasis).toBe('PUBLIC_TRANSPORT_ESTIMATE');
+        expect(d.coverage.roadByBasis).toMatchObject({ PUBLIC_TRANSPORT_ESTIMATE: 2, JOURNEY: 0, ASSUMED: 0 });
+        expect(d.segments.filter((x: { kind: string }) => x.kind === 'ROAD').every((x: { basis: string; mode: string }) => x.basis === 'PUBLIC_TRANSPORT_ESTIMATE' && x.mode === 'DRIVE')).toBe(true);
+        expect(d.coverage.roadSharePercent).toBe(100);
+        const { BikeJourney } = await import('../src/modules/travel/travel.model');
+        expect(await BikeJourney.countDocuments({})).toBe(0);
+      }
+    } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
+  });
+
+  it('travel mode genuinely unknown (legacy / vendor: no record, no journey): routed as TWO_WHEELER, every road segment labelled ASSUMED', async () => {
+    envRef.TRACKING_ROAD_ROUTE = 'GOOGLE'; envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real'; mode = 'ok';
+    try {
+      const { projectId, sid } = await sessionWithFixes(null);
+      await endLater(sid);
+      calls = 0; modes = [];
+      const d = (await road('OPS', projectId, sid)).body.data;
+      expect(d.bikeBasis).toBe('ASSUMED');
+      expect(calls).toBe(2);
+      expect(modes.every((m) => m === 'TWO_WHEELER')).toBe(true);
+      expect(d.coverage.roadByBasis).toEqual({ JOURNEY: 0, DECLARED_MODE: 0, ASSUMED: 2, PUBLIC_TRANSPORT_ESTIMATE: 0 });
+      expect(d.segments.filter((x: { kind: string }) => x.kind === 'ROAD').every((x: { basis: string }) => x.basis === 'ASSUMED')).toBe(true);
+      const { BikeJourney } = await import('../src/modules/travel/travel.model');
+      expect(await BikeJourney.countDocuments({})).toBe(0); // no fake journey was created
+    } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
+  });
+
+  it('declared bike mode without journey evidence (older session): routed as TWO_WHEELER, labelled DECLARED_MODE, odometer data untouched', async () => {
+    envRef.TRACKING_ROAD_ROUTE = 'GOOGLE'; envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real'; mode = 'ok';
+    try {
+      const { projectId, sid } = await sessionWithFixes(null);
+      const { BikeJourney } = await import('../src/modules/travel/travel.model');
+      await declare(projectId, sid, 'WITH_BIKE'); await endLater(sid);
+      calls = 0; modes = [];
+      const d = (await road('OPS', projectId, sid)).body.data;
+      expect(d.bikeBasis).toBe('DECLARED_MODE');
+      expect(calls).toBe(2);
+      expect(modes.every((m) => m === 'TWO_WHEELER')).toBe(true);
+      expect(await BikeJourney.countDocuments({})).toBe(0); // no travel evidence was created or changed
+    } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
+  });
+
+  it('Both mode split by interval: the bike journey is TWO_WHEELER, the other road interval is DRIVE', async () => {
+    envRef.TRACKING_ROAD_ROUTE = 'GOOGLE'; envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real'; mode = 'ok';
+    try {
+      const { projectId, sid } = await sessionWithFixes([-1, 30]); // journey ends before the 65 -> 75 min pair
+      await endLater(sid); await declare(projectId, sid, 'BOTH');
+      calls = 0; modes = [];
+      const d = (await road('OPS', projectId, sid)).body.data;
+      expect(calls).toBe(2);
+      expect(modes).toEqual(['TWO_WHEELER', 'DRIVE']);
+      expect(d.segments.map((x: { kind: string; basis: string | null }) => `${x.kind}:${x.basis ?? ''}`)).toEqual(['ROAD:JOURNEY', 'STATIONARY:', 'ROAD:PUBLIC_TRANSPORT_ESTIMATE']);
+      expect(d.gaps.length).toBe(1); // the 45 minute gap is never routed
+    } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
+  });
+
+  it('daily request budget: once reached no further request is sent and the GPS stays as recorded', async () => {
+    envRef.TRACKING_ROAD_ROUTE = 'GOOGLE'; envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real'; mode = 'ok';
+    const before = envRef.TRACKING_ROAD_ROUTE_DAILY_BUDGET;
+    const { resetRoadUsageForTests } = await import('../src/modules/project-lifecycle/road-route');
+    try {
+      resetRoadUsageForTests();
+      envRef.TRACKING_ROAD_ROUTE_DAILY_BUDGET = 1;
+      const { projectId, sid } = await sessionWithFixes();
+      calls = 0;
+      const d = (await road('OPS', projectId, sid)).body.data;
+      expect(calls).toBe(1);
+      expect(d.issue).toBe('DAILY_BUDGET_REACHED');
+      expect(d.segments.filter((x: { kind: string }) => x.kind === 'ROAD').length).toBe(1);
+    } finally { envRef.TRACKING_ROAD_ROUTE_DAILY_BUDGET = before; resetRoadUsageForTests(); envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
   });
 
   it('route API carries the derived timeline (additive): jitter = one stay, the gap = unknown, raw points unchanged', async () => {

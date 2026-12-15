@@ -63,8 +63,8 @@ const schema = z
     TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE']).default('OFF'),
     /** Upper bound of Routes API requests for one session route (each request covers up to 25 recorded points). */
     TRACKING_ROAD_ROUTE_MAX_REQUESTS: z.coerce.number().int().min(1).max(100).default(20),
-    /** In-memory cache of a computed session road route (hours). Nothing is written to the database. */
-    TRACKING_ROAD_ROUTE_CACHE_HOURS: z.coerce.number().min(0).max(24).default(6),
+    /** Routes API requests the server may send per UTC day (counter in memory; a restart resets it). Route geometry is never cached or stored. */
+    TRACKING_ROAD_ROUTE_DAILY_BUDGET: z.coerce.number().int().min(1).max(100000).default(300),
     /** Email notifications. Leave SMTP_HOST empty to keep notifications in-app only (deliveries are recorded as SKIPPED). */
     /** Browser push (Chrome/Edge/Firefox) for people who have allowed notifications. Generate with `npx web-push generate-vapid-keys`. */
     VAPID_PUBLIC_KEY: optional,
