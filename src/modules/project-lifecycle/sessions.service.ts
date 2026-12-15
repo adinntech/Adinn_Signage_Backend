@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import { onSessionForceEnded } from '../travel/travel.service';
 import { Types } from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
@@ -449,6 +450,7 @@ export async function forceEnd(actor: Actor, projectId: string, sessionId: strin
   const ev = await Site.find({ project: s.project, assignedTo: s.assignee, deletedAt: null }).select('_id').lean();
   await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: now, endedBy: oid(actor.id), endKind: 'FORCE_END', forcedBy: oid(actor.id), forceReason: input.reason, endKey: input.idempotencyKey ?? `force-${String(s._id)}`, assignedAtEnd: { count: ev.length, ids: ev.map((x) => x._id) }, endLocation: { unavailable: true, reason: 'FORCE_ENDED', attemptedAt: now }, 'tracking.health': 'STOPPED' } });
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
+  await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence is invented)
   await recordAudit({ actor, action: 'PROJECT_FORCE_ENDED', entity: 'ProjectLifecycle', entityId: String(rec._id), project: s.project, reason: input.reason }).catch(() => undefined);
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'ACTIVITY', title: 'Project session ended by Operations', body: `Recce Operations ended your session on ${project?.code ?? 'the project'}. Reason: ${input.reason}`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), actorId: actor.id, dedupe: () => `force-end:${String(s._id)}` });

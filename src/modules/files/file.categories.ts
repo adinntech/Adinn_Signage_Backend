@@ -42,6 +42,7 @@ export const FILE_CATEGORIES = [
   'RECCE_RETURN_VOICE_NOTE',
   'RECCE_REFUSAL_PHOTO',
   'RECCE_REFUSAL_VOICE_NOTE',
+  'RECCE_ODOMETER_PHOTO',
 ] as const;
 export type FileCategory = (typeof FILE_CATEGORIES)[number];
 
@@ -124,6 +125,8 @@ export const CATEGORY_RULES: Record<FileCategory, CategoryRule> = {
   // Shop refusal visit proof (one original camera photo of the shop) and optional voice remarks. Kept on the ShopRefusal record; never erased.
   RECCE_REFUSAL_PHOTO: { folder: (c, p) => `Recce/${c}/${p}/Shop_Refusal/Photos`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: IMAGES, evidence: true, standalone: true },
   RECCE_REFUSAL_VOICE_NOTE: { folder: (c, p) => `Recce/${c}/${p}/Shop_Refusal/Voice_Notes`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: ['audio'], evidence: true, standalone: true },
+  // In-house bike travel: odometer photo (start / end of one bike journey). Kept on the BikeJourney; never erased, only superseded by a correction.
+  RECCE_ODOMETER_PHOTO: { folder: (c, p) => `Recce/${c}/${p}/Travel/Odometer`, write: 'field:execute', read: ['sites:read'], kinds: IMAGES, evidence: true, standalone: true },
   TEMPLATE_COMPANY_PROFILE: { folder: () => 'BD/Templates/Company_Profile', write: 'templates:manage', read: ['sales:read', 'templates:manage'], kinds: ['document'], evidence: false, standalone: true },
 };
 
@@ -161,6 +164,7 @@ export const SECTION_LABEL: Record<FileCategory, string> = {
   RECCE_RETURN_VOICE_NOTE: 'Recce - Cash Return Voice Notes',
   RECCE_REFUSAL_PHOTO: 'Recce - Shop Refusal Visit Photos',
   RECCE_REFUSAL_VOICE_NOTE: 'Recce - Shop Refusal Voice Notes',
+  RECCE_ODOMETER_PHOTO: 'Recce - Travel Odometer Photos',
 };
 
 const EXT_KIND: Record<string, FileKind> = {
