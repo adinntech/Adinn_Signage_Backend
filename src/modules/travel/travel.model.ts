@@ -8,7 +8,10 @@ import { storedFileSchema } from '../files/storedFile.schema';
  */
 /**
  * BIKE / PUBLIC_TRANSPORT / BOTH: first selector (2026-12-15), kept for history and old apps.
- * WITH_BIKE / WITHOUT_BIKE: two-option selector (2026-12-16). Both allow independent bike journeys during the session;
+ * Current selector (2026-12-16, three options): WITH_BIKE (start odometer), PUBLIC_TRANSPORT (no odometer, no bike journey),
+ * BOTH (odometer at Start only when starting on the bike; separate bike journeys while the session runs).
+ * WITH_BIKE / WITHOUT_BIKE: two-option selector of the previous app version. WITHOUT_BIKE no longer starts a new bike journey
+ * (an already open one can still be ended);
  * WITHOUT_BIKE says nothing about public transport (the person may walk, take a bus, or ride later).
  */
 export const TRAVEL_MODES = ['BIKE', 'PUBLIC_TRANSPORT', 'BOTH', 'WITH_BIKE', 'WITHOUT_BIKE'] as const;

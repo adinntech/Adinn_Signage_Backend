@@ -359,27 +359,80 @@ describe('in-house travel: two-option selector (Start with Bike / Start without 
     expect(e.body.data.travel.record.totals).toMatchObject({ distanceKm: 10, amount: 35, closedJourneys: 2 });
   });
 
-  it('Start without Bike: no odometer, not public transport, no claim until a bike journey is recorded', async () => {
-    const p = await makeProject(1);
-    expect((await startT('EXEC', p.projectId, 'WITHOUT_BIKE', odo(5))).status).toBe(400);
-    const s = await startT('EXEC', p.projectId, 'WITHOUT_BIKE');
-    expect(s.status).toBe(200);
-    expect(s.body.data.travel.record).toMatchObject({ mode: 'WITHOUT_BIKE', status: 'NOT_APPLICABLE', journeys: [] });
-    expect(s.body.data.travel.can).toMatchObject({ startProjectJourney: true, declareReturn: false });
-    const js = await jStart('EXEC', p.projectId, 'PROJECT', 40);
-    expect(js.status).toBe(201);
-    expect(js.body.data.record.status).toBe('INCOMPLETE_TRAVEL');
-    expect((await jEnd('EXEC', p.projectId, js.body.data.activeJourney.id, 52)).body.data.record.totals.amount).toBe(42);
-    // a later return journey is allowed because a bike journey exists
-    await submitAll(p.ids);
-    const c = await endT('EXEC', p.projectId, undefined, { returnTravelPending: true }, k(), 'complete-end');
-    expect(c.body.data.travel.record.state).toBe('RETURN_TRAVEL_PENDING');
-    // the plain lifecycle End is not blocked when no journey is open
-    const q = await makeProject(1);
-    await startT('EXEC', q.projectId, 'WITHOUT_BIKE');
-    expect((await api().post(`/api/v1/recce/projects/${q.projectId}/lifecycle/end`).set(as('EXEC')).send({ idempotencyKey: k() })).status).toBe(200);
+  it('Public Transport (new app) and older Without Bike: no odometer, no new bike journey, no claim; plain End works', async () => {
+    for (const mode of ['PUBLIC_TRANSPORT', 'WITHOUT_BIKE']) {
+      const p = await makeProject(1);
+      expect((await startT('EXEC', p.projectId, mode, odo(5))).status).toBe(400);
+      const s = await startT('EXEC', p.projectId, mode);
+      expect(s.status).toBe(200);
+      expect(s.body.data.travel.record).toMatchObject({ mode, status: 'NOT_APPLICABLE', journeys: [] });
+      expect(s.body.data.travel.can).toMatchObject({ startProjectJourney: false, endProjectJourney: false, declareReturn: false });
+      // a direct API call cannot add a bike journey (the hidden app button is not the only guard)
+      const js = await jStart('EXEC', p.projectId, 'PROJECT', 40);
+      expect(js.status).toBe(409);
+      expect(js.body.error.code).toBe('TRAVEL_MODE_NOT_BOTH');
+      const { BikeJourney } = await import('../src/modules/travel/travel.model');
+      expect(await BikeJourney.countDocuments({ project: p.projectId })).toBe(0);
+      // no return travel either
+      expect((await api().post(`${T(p.projectId)}/return-travel/declare`).set(as('EXEC'))).status).toBe(409);
+      expect((await api().post(`/api/v1/recce/projects/${p.projectId}/lifecycle/end`).set(as('EXEC')).send({ idempotencyKey: k() })).status).toBe(200);
+      expect((await claims('OPS', p.projectId)).body.data.summary.odometerAmount).toBe(0);
+    }
   });
 
+  it('older Without Bike session with a legitimate open journey: it can still be ended and stays a bike claim', async () => {
+    const p = await makeProject(1);
+    await startT('EXEC', p.projectId, 'WITHOUT_BIKE');
+    // a journey opened by the previous app version (when Without Bike allowed it): history is kept as it is
+    const { BikeJourney, TravelRecord } = await import('../src/modules/travel/travel.model');
+    const rec = await TravelRecord.findOne({ project: p.projectId }).lean();
+    const session = rec!.sessions[0]!.session;
+    const at = new Date();
+    const j = await BikeJourney.create({ record: rec!._id, project: p.projectId, user: uid.EXEC, session, kind: 'PROJECT', seq: 1, status: 'ACTIVE', startKey: k(), start: { photo: { fileId: new (await import('mongoose')).Types.ObjectId(), key: 'k', storage: 'local', name: 'odo.png', size: 1, mimeType: 'image/png', kind: 'image', sha256: 'x' }, kmHundredths: 4000, capturedAt: at, receivedAt: at, gps: { lat: 9.91, lng: 78.11, accuracy: 10, fixAt: at } } } as never);
+    const st = (await state('EXEC', p.projectId)).body.data;
+    expect(st.can).toMatchObject({ startProjectJourney: false, endProjectJourney: true });
+    const e = await jEnd('EXEC', p.projectId, String(j._id), 52);
+    expect(e.status).toBe(200);
+    expect(e.body.data.record.journeys[0]).toMatchObject({ status: 'CLOSED', distanceKm: 12, amount: 42 });
+    expect(e.body.data.record.status).not.toBe('NOT_APPLICABLE');
+    // but a NEW journey is refused in this older session
+    expect((await jStart('EXEC', p.projectId, 'PROJECT', 52)).body.error.code).toBe('TRAVEL_MODE_NOT_BOTH');
+  });
+
+  it('Both: start on public transport (no odometer) then separate bike journeys; start on the bike carries the odometer', async () => {
+    const p = await makeProject(1);
+    const s = await startT('EXEC', p.projectId, 'BOTH');
+    expect(s.status).toBe(200);
+    expect(s.body.data.travel).toMatchObject({ currentSessionMode: 'BOTH', activeJourney: null });
+    expect(s.body.data.travel.record).toMatchObject({ mode: 'BOTH', status: 'NOT_APPLICABLE', journeys: [] }); // no bike used yet = no claim
+    expect(s.body.data.travel.can.startProjectJourney).toBe(true);
+    // home -> bus stand, bus stand -> bike again: each journey has its own start and end evidence
+    const a = await jStart('EXEC', p.projectId, 'PROJECT', 100);
+    expect(a.status).toBe(201);
+    expect((await jStart('EXEC', p.projectId, 'PROJECT', 101)).body.error.code).toBe('BIKE_JOURNEY_ACTIVE'); // no overlap
+    await jEnd('EXEC', p.projectId, a.body.data.activeJourney.id, 104);
+    const b = await jStart('EXEC', p.projectId, 'PROJECT', 104);
+    const e = await endT('EXEC', p.projectId, odo(110));
+    expect(e.status).toBe(200);
+    expect(b.status).toBe(201);
+    expect(e.body.data.travel.record.totals).toMatchObject({ distanceKm: 10, amount: 35, closedJourneys: 2 });
+    // Both + photo without a reading (or a reading without a photo) is refused, nothing started
+    const q = await makeProject(1);
+    expect((await post('EXEC', `${T(q.projectId)}/start`, { idempotencyKey: k(), mode: 'BOTH', gps: GPS })).status).toBe(400);
+    expect((await startT('EXEC', q.projectId, 'BOTH', odo(10), k(), false)).body.error.code).toBe('ODOMETER_PHOTO_REQUIRED');
+    expect(await sessionsOf(q.projectId)).toHaveLength(0);
+    // With Bike still needs the odometer
+    expect((await startT('EXEC', q.projectId, 'WITH_BIKE')).body.error.code).toBe('ODOMETER_REQUIRED');
+    const w = await startT('EXEC', q.projectId, 'BOTH', odo(200));
+    expect(w.body.data.travel.activeJourney).toMatchObject({ status: 'ACTIVE' });
+  });
+
+  it('a vendor cannot use any travel mode route', async () => {
+    const p = await makeProject(1);
+    expect((await startT('VEND', p.projectId, 'PUBLIC_TRANSPORT')).status).toBe(403);
+    expect((await jStart('VEND', p.projectId, 'PROJECT', 5)).status).toBe(403);
+    expect((await startT('EXEC', p.projectId, 'CAR')).status).toBe(422); // unknown mode
+  });
   it('shop detail gives the saved shop coordinates and their quality (for Get Directions); other people cannot read it', async () => {
     const p = await makeProject(1);
     const { Site } = await import('../src/modules/sites/site.model');

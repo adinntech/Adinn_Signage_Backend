@@ -31,9 +31,18 @@ const MAX_FUTURE_MS = 5 * 60 * 1000;
 
 export const REVIEW_ROLES = ['OPERATIONS', 'RECCE_COORDINATOR', 'SUPER_ADMIN'];
 /** Modes whose Start needs the starting odometer (a bike journey begins with the session). */
-const BIKE_MODES: TravelMode[] = ['BIKE', 'BOTH', 'WITH_BIKE'];
+/** The Start of these modes always carries the odometer (the session starts on the bike). */
+const BIKE_MODES: TravelMode[] = ['BIKE', 'WITH_BIKE'];
+/** Both = Bike + Public Transport: the Start carries the odometer only when the person starts on the bike (optional). */
+const OPTIONAL_ODOMETER_MODES: TravelMode[] = ['BOTH'];
 /** Modes that allow separate bike journeys while the project continues. */
-const JOURNEY_MODES: TravelMode[] = ['BOTH', 'WITH_BIKE', 'WITHOUT_BIKE'];
+/**
+ * A NEW separate bike journey can be started only in these session modes. Public Transport (and the older Without Bike, which the
+ * app now shows as public transport) never start one (2026-12-16 decision).
+ */
+const JOURNEY_MODES: TravelMode[] = ['BOTH', 'WITH_BIKE'];
+/** An already open journey of these sessions can still be ended while the project runs (older Without Bike sessions included). */
+const JOURNEY_END_MODES: TravelMode[] = ['BOTH', 'WITH_BIKE', 'WITHOUT_BIKE'];
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const rupees = (p: number) => Math.round(p) / 100;
 const key = z.string().trim().min(8).max(100);
@@ -273,7 +282,7 @@ async function stateOf(actor: Actor, projectId: string) {
     activeJourney: rec?.journeys.find((j) => j.status === 'ACTIVE') ?? null,
     can: {
       startProjectJourney: sessionActive && !!currentMode && JOURNEY_MODES.includes(currentMode) && !activeAny,
-      endProjectJourney: sessionActive && !!currentMode && JOURNEY_MODES.includes(currentMode) && !!activeAny && String(activeAny.project) === projectId && !!activeAny.session,
+      endProjectJourney: sessionActive && !!currentMode && JOURNEY_END_MODES.includes(currentMode) && !!activeAny && String(activeAny.project) === projectId && !!activeAny.session,
       declareReturn: !!r && isBikeRecord(r, rec?.journeys.length ?? 0) && !r.returnTravel?.declared && !!r.sessions.length,
       startReturnJourney: pendingReturn && !activeAny,
       endReturnJourney: !!activeAny && String(activeAny.project) === projectId && !activeAny.session,
@@ -367,9 +376,9 @@ async function upsertRecord(actor: Actor, projectId: string, mode: TravelMode) {
 
 export async function startWithTravel(actor: Actor, projectId: string, meta: z.infer<typeof startMeta>, files: (UploadedFile & { fieldname: string })[]) {
   await assertInhouse(actor, projectId);
-  const bike = BIKE_MODES.includes(meta.mode);
-  if (bike && !meta.odometer) throw new AppError(422, 'ODOMETER_REQUIRED', 'Starting odometer photo, reading and location are required for bike travel.', [{ path: 'odometer', message: 'Required' }]);
-  if (!bike && (meta.odometer || files.length)) throw AppError.badRequest('Public transport does not use an odometer');
+  const bike = BIKE_MODES.includes(meta.mode) || (OPTIONAL_ODOMETER_MODES.includes(meta.mode) && !!meta.odometer);
+  if (BIKE_MODES.includes(meta.mode) && !meta.odometer) throw new AppError(422, 'ODOMETER_REQUIRED', 'Starting odometer photo, reading and location are required for bike travel.', [{ path: 'odometer', message: 'Required' }]);
+  if (!bike && (meta.odometer || files.length)) throw AppError.badRequest(OPTIONAL_ODOMETER_MODES.includes(meta.mode) ? 'Send the odometer reading together with its photo' : 'Public transport does not use an odometer');
   const existing = await ownRecord(actor.id, projectId);
   // Replay of the same Start: the session already has its travel entry.
   if (existing?.sessions.some((s) => s.startKey === meta.idempotencyKey)) return { lifecycle: await lifecycle.myLifecycle(actor, projectId), travel: await stateOf(actor, projectId) };
@@ -485,7 +494,7 @@ export async function startJourney(actor: Actor, projectId: string, meta: z.infe
   if (meta.kind === 'PROJECT') {
     session = await activeSessionOf(actor, projectId);
     const mode = session ? rec.sessions.find((s) => String(s.session) === String(session))?.mode : null;
-    if (!session || !mode || !JOURNEY_MODES.includes(mode)) throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', 'A separate bike journey needs an active project started with or without the bike (old Bike-only sessions close their journey at End).');
+    if (!session || !mode || !JOURNEY_MODES.includes(mode)) throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', mode === 'PUBLIC_TRANSPORT' || mode === 'WITHOUT_BIKE' ? 'This session was started with Public Transport: bike journeys are not used. End the project and start again with Both to record bike journeys.' : 'A separate bike journey needs an active project started With Bike or with Both (old Bike-only sessions close their journey at End).');
   } else {
     if (!rec.returnTravel?.declared || rec.returnTravel.closedAt) throw new AppError(409, 'RETURN_TRAVEL_NOT_PENDING', 'Return travel is not pending for this project.');
   }
@@ -510,7 +519,7 @@ export async function endJourney(actor: Actor, projectId: string, journeyId: str
     // The project journey of a session is closed with the session (End) or while the project continues (Both mode only).
     const rec = await ownRecord(actor.id, projectId);
     const mode = rec?.sessions.find((s) => String(s.session) === String(j.session))?.mode;
-    if (!mode || !JOURNEY_MODES.includes(mode)) throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', 'In Bike mode the journey is closed when the project ends.');
+    if (!mode || !JOURNEY_END_MODES.includes(mode)) throw new AppError(409, 'TRAVEL_MODE_NOT_BOTH', 'In Bike mode the journey is closed when the project ends.');
   }
   if (hundredths(meta.odometer.km) < j.start.kmHundredths) throw new AppError(422, 'ODOMETER_LOWER_THAN_START', 'The ending reading cannot be lower than the starting reading.');
   const project = await projectInfo(projectId);
