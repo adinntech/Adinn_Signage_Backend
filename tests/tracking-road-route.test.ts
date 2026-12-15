@@ -155,6 +155,18 @@ describe('estimated road route (mocked road service)', () => {
     } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; mode = 'ok'; }
   });
 
+  it('route API carries the derived timeline (additive): jitter = one stay, the gap = unknown, raw points unchanged', async () => {
+    const { projectId, sid } = await sessionWithFixes();
+    const r = await api().get(`/api/v1/recce-review/tracking/projects/${projectId}/sessions/${sid}/route`).set(as('OPS'));
+    expect(r.status).toBe(200);
+    const a = r.body.data.analysis;
+    expect(r.body.data.points.length).toBe(5); // raw accepted points still served as before
+    expect(a.episodes).toHaveLength(1); // B + C (jitter) = one stay
+    expect(a.intervals.map((i: { kind: string }) => i.kind)).toEqual(['TRAVEL', 'STATIONARY', 'UNKNOWN', 'TRAVEL']);
+    expect(a.summary.travelMs + a.summary.stationaryMs + a.summary.unknownMs).toBe(+new Date(a.summary.observedTo) - +new Date(a.summary.observedFrom));
+    expect((await api().get(`/api/v1/recce-review/tracking/projects/${projectId}/overall-route`).set(as('OPS'))).body.data.sessions[0].analysis.episodes).toHaveLength(1);
+  });
+
   it('access: field and finance users refused, another project id refused, no key in the answer', async () => {
     const a = await sessionWithFixes();
     const b = await sessionWithFixes();

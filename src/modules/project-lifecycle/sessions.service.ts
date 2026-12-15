@@ -17,6 +17,7 @@ import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, Tra
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
 import { buildRoadRoute } from './road-route';
+import { timelineOf } from './timeline';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const MAX_ROUTE_POINTS = 1500;
@@ -204,6 +205,8 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
     sessionDurationMs: fullMs(s, now),
     latestAccepted: r.points.length ? { at: r.points[r.points.length - 1]!.capturedAt, lat: r.points[r.points.length - 1]!.lat, lng: r.points[r.points.length - 1]!.lng, accuracy: r.points[r.points.length - 1]!.accuracy } : null,
     totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
+    // Additive, derived (never stored): stationary episodes, travel / stationary / unknown intervals and the cleaned path to draw.
+    analysis: analysisOf(timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null }), MAX_ROUTE_POINTS),
     distanceNote: `Estimated from GPS samples (straight lines between accepted points), not road distance. Points less accurate than ${r.rules.maxAccuracyM} m, repeated readings and jumps faster than ${r.rules.maxSpeedKmh} km/h are left out; missing intervals are not filled in.`,
     tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, lastFix: s.tracking?.lastFix ?? null, failure: s.tracking?.failure ?? null, nextCaptureAt: s.endedAt || !s.tracking?.lastFixAt ? null : new Date(+s.tracking.lastFixAt + 10 * 60_000), stale: !s.endedAt && +now - +(s.tracking?.lastFixAt ?? s.startedAt) > env.TRACKING_ALERT_MINUTES * 60_000 },
   };
@@ -223,7 +226,8 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
     note: 'Estimated Road Route: a plausible road path between two recorded GPS points. The person may have taken a different road. Recorded points are unchanged; gaps over 30 minutes are never joined.' };
   if (off) return { ...base, segments: [], gaps: [], roadDistanceM: null, coverage: null, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
   const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
-  const pts = routeOf(fixes).points.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.capturedAt }));
+  // The cleaned path (stationary jitter collapsed to one place, single outliers left out): no request is spent on GPS noise.
+  const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at }));
   const last = pts[pts.length - 1];
   const key = `${String(s._id)}|${pts.length}|${last ? +last.capturedAt : 0}|${env.GOOGLE_TRAVEL_MODE}`;
   const r = await buildRoadRoute(key, pts, env.GOOGLE_TRAVEL_MODE);
@@ -235,6 +239,11 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
     coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), requests: r.requests, notRequested: r.notRequested },
     issue: r.issue,
   };
+}
+
+/** The timeline with its drawn path thinned to max points (episodes, intervals and the summary always come from every accepted point). */
+function analysisOf(t: ReturnType<typeof timelineOf>, max: number) {
+  return { ...t, path: sample(t.path, max), thinned: t.path.length > max };
 }
 
 const VISIT_MERGE_GAP_MS = 10 * 60_000; // app back in front within 10 min on the same shop = the same visit
@@ -432,6 +441,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       end: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy } : null,
       distanceM: Math.round(r.distanceM), acceptedPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy,
       stationaryMs: st.episodes.reduce((n, e) => n + e.durationMs, 0), missingIntervals: st.missingIntervals,
+      analysis: analysisOf(timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null }), MAX_POINTS_PER_SESSION),
       points: sample(r.points, MAX_POINTS_PER_SESSION).map((x) => ({ at: x.capturedAt, lat: x.lat, lng: x.lng, accuracy: x.accuracy, source: x.source, legM: Math.round(x.legM), quality: x.quality ?? null, sync: +x.receivedAt - +x.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME' })),
       lastLocation: s.tracking?.lastFix?.lat != null ? { lat: s.tracking.lastFix.lat, lng: s.tracking.lastFix.lng, accuracy: s.tracking.lastFix.accuracy, at: lastAt, stale, live: !stale && !s.endedAt } : null,
       tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },
