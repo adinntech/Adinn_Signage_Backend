@@ -204,3 +204,118 @@ describe('Google road provider (mocked fetch)', () => {
     expect(rr.SNAP_HARD_MAX_M).toBe(200);
   });
 });
+
+// Day scope (Asia/Kolkata, END-point rule): pairs are selected BEFORE windows are built. Pure planning + mocked provider.
+describe('day-scoped road reconstruction', () => {
+  const at = (ist: string) => new Date(`${ist}:00+05:30`);
+  /** Moving points 600 m apart at the given IST times; `same` repeats the previous place (stationary pair). */
+  const track = (times: (string | { t: string; same: true })[]) => { let n = -1; return times.map((x) => { const same = typeof x !== 'string'; if (!same) n++; return { lat: 9.9 + n * 0.0054, lng: 78.1, capturedAt: at(same ? x.t : x) }; }); };
+  /** One day = `runs` separate 2-point rides, 40 min apart (each ride = one window, each break = one GPS gap). */
+  const rides = (day: string, runs: number) => Array.from({ length: runs }, (_, i) => { const m = i * 50; const f = (v: number) => `${day}T${String(6 + Math.floor(v / 60)).padStart(2, '0')}:${String(v % 60).padStart(2, '0')}`; return [f(m), f(m + 10)]; }).flat();
+  const spy = () => { const seen: { pts: { capturedAt: Date }[]; mode: string }[] = []; rr.setRoadProviderForTests(async (w, mode) => { seen.push({ pts: w, mode }); return w.slice(1).map((b, i) => ({ distanceM: 800, path: [[w[i]!.lat, w[i]!.lng], [b.lat, b.lng]] as [number, number][] })); }); return seen; };
+  const D1 = '2026-12-12', D2 = '2026-12-13', D3 = '2026-12-14';
+
+  it('earlier days exhaust the full-session cap; a later day builds windows for that day only', async () => {
+    envRef.TRACKING_ROAD_ROUTE_MAX_REQUESTS = 10;
+    const pts = track([...rides(D1, 8), ...rides(D2, 6), ...rides(D3, 3)]);
+    const seen = spy();
+    const full = await rr.buildRoadRoute('full', pts, rr.ROAD_MODE);
+    expect(seen).toHaveLength(10);
+    expect(full.notRequested).toBe(7);
+    expect(full.segments.filter((s) => rr.dayKeyIST(s.toAt) === D3).every((s) => s.reason === 'NOT_REQUESTED' && s.attempted === false)).toBe(true);
+    seen.length = 0;
+    const day = await rr.buildRoadRoute('d3', pts, rr.ROAD_MODE, undefined, D3);
+    expect(seen).toHaveLength(3);
+    expect(seen.flatMap((x) => x.pts).every((p) => rr.dayKeyIST(p.capturedAt) === D3)).toBe(true);
+    expect(day.segments.map((s) => s.kind)).toEqual(['ROAD', 'ROAD', 'ROAD']);
+    expect(day.notRequested).toBe(0);
+    expect(day.gaps).toHaveLength(3); // the night before D3 ends on D3, plus two breaks inside it; other days' gaps are not reported
+  });
+
+  it('no day = unchanged full-session plan; the day plans partition it (every pair in exactly one day)', () => {
+    const pts = track([...rides(D1, 2), `${D1}T23:45`, `${D2}T00:05`, `${D2}T00:20`, ...rides(D3, 1)]);
+    const full = rr.planRoad(pts);
+    expect(rr.planRoad(pts, undefined, 'TWO_WHEELER', null)).toEqual(full);
+    const parts = [D1, D2, D3].flatMap((d) => rr.planRoad(pts, undefined, 'TWO_WHEELER', d).pairs);
+    expect(parts).toEqual(full.pairs); // same identity (index), same classification, no duplicate, none lost
+  });
+
+  it('a pair crossing IST midnight belongs once to the day of its END point, with its previous-day start as context only', async () => {
+    const pts = track([`${D1}T23:30`, `${D1}T23:50`, `${D2}T00:10`, `${D2}T00:25`]);
+    const seen = spy();
+    const d2 = await rr.buildRoadRoute('m2', pts, rr.ROAD_MODE, undefined, D2);
+    const d1 = await rr.buildRoadRoute('m1', pts, rr.ROAD_MODE, undefined, D1);
+    expect(seen.map((x) => x.pts.map((p) => +p.capturedAt))).toEqual([[+pts[1]!.capturedAt, +pts[2]!.capturedAt, +pts[3]!.capturedAt], [+pts[0]!.capturedAt, +pts[1]!.capturedAt]]);
+    expect(d2.segments.map((s) => [+s.fromAt, +s.toAt])).toEqual([[+pts[1]!.capturedAt, +pts[2]!.capturedAt], [+pts[2]!.capturedAt, +pts[3]!.capturedAt]]);
+    expect(d1.segments).toHaveLength(1);
+    // 18:30Z is IST midnight, not UTC midnight and not the machine's own day.
+    expect(rr.dayKeyIST(new Date('2026-12-12T18:29:59Z'))).toBe(D1);
+    expect(rr.dayKeyIST(new Date('2026-12-12T18:30:00Z'))).toBe(D2);
+  });
+
+  it('a day with no movement, only gaps or no data makes zero provider calls', async () => {
+    const pts = track([...rides(D1, 1), `${D2}T09:00`, { t: `${D2}T09:10`, same: true }, `${D2}T11:00`, `${D3}T11:00`]);
+    const seen = spy();
+    const idle = await rr.buildRoadRoute('z1', pts, rr.ROAD_MODE, undefined, D2);
+    expect(idle.segments.map((s) => s.kind)).toEqual(['STATIONARY']);
+    expect(idle.gaps).toHaveLength(2);
+    const gapOnly = await rr.buildRoadRoute('z2', pts, rr.ROAD_MODE, undefined, D3);
+    expect(gapOnly.segments).toEqual([]);
+    expect(gapOnly.gaps).toHaveLength(1);
+    const none = await rr.buildRoadRoute('z3', pts, rr.ROAD_MODE, undefined, '2026-11-01');
+    expect([none.segments.length, none.gaps.length, none.requests]).toEqual([0, 0, 0]);
+    expect(seen).toHaveLength(0);
+    expect(rr.roadUsage().requests).toBe(0);
+  });
+
+  it('long day: the per-build cap stays in force and the counts add up; nothing over the cap is called attempted', async () => {
+    envRef.TRACKING_ROAD_ROUTE_MAX_REQUESTS = 4;
+    const pts = track([...rides(D1, 3), ...rides(D2, 9)]);
+    const seen = spy();
+    const plan = rr.planSummary(pts, undefined, D2);
+    expect(plan).toMatchObject({ eligible: 9, windows: 9, capped: 4, upperBound: 4, gaps: 9 });
+    expect(seen).toHaveLength(0); // planning never calls the provider
+    expect(rr.roadUsage().requests).toBe(0); // ... and never takes budget
+    const r = await rr.buildRoadRoute('cap', pts, rr.ROAD_MODE, undefined, D2);
+    expect(seen).toHaveLength(4);
+    expect(r.segments.filter((s) => s.kind === 'ROAD')).toHaveLength(4);
+    expect(r.segments.filter((s) => s.reason === 'NOT_REQUESTED' && s.attempted === false)).toHaveLength(5);
+  });
+
+  it('daily budget: the bound follows what is left, the skipped pairs say DAILY_BUDGET (not a service failure)', async () => {
+    envRef.TRACKING_ROAD_ROUTE_DAILY_BUDGET = 3;
+    const pts = track([...rides(D1, 2), ...rides(D2, 2)]);
+    const seen = spy();
+    await rr.buildRoadRoute('b1', pts, rr.ROAD_MODE, undefined, D1);
+    expect(rr.planSummary(pts, undefined, D2)).toMatchObject({ windows: 2, remainingToday: 1, upperBound: 1 });
+    const r = await rr.buildRoadRoute('b2', pts, rr.ROAD_MODE, undefined, D2); // another day is NOT an extra allowance
+    expect(seen).toHaveLength(3);
+    expect(r.issue).toBe('DAILY_BUDGET_REACHED');
+    expect(r.segments.map((s) => [s.kind, s.reason, s.attempted])).toEqual([['ROAD', null, true], ['UNRESOLVED', 'DAILY_BUDGET', false]]);
+  });
+
+  it('service failure: only the sent window counts as attempted', async () => {
+    const pts = track(rides(D1, 3));
+    rr.setRoadProviderForTests(async () => { throw new Error('Road service answered 503'); });
+    const r = await rr.buildRoadRoute('sf', pts, rr.ROAD_MODE, undefined, D1);
+    expect(r.segments.map((s) => [s.reason, s.attempted])).toEqual([['SERVICE_FAILED', true], ['SERVICE_FAILED', false], ['SERVICE_FAILED', false]]);
+  });
+
+  it('two days of one session in flight together never share an answer; the same day does', async () => {
+    const pts = track([...rides(D1, 1), ...rides(D2, 2)]);
+    const seen = spy();
+    const [a, b, c] = await Promise.all([rr.buildRoadRoute(`s|${D1}`, pts, rr.ROAD_MODE, undefined, D1), rr.buildRoadRoute(`s|${D2}`, pts, rr.ROAD_MODE, undefined, D2), rr.buildRoadRoute(`s|${D2}`, pts, rr.ROAD_MODE, undefined, D2)]);
+    expect(seen).toHaveLength(3); // 1 + 2, the third call is shared
+    expect(a.segments).toHaveLength(1);
+    expect(b.segments).toHaveLength(2);
+    expect(c).toBe(b);
+  });
+
+  it('routing modes, idle breaks, gaps and non-adjacent pairs never share a window', async () => {
+    const pts = track([`${D1}T09:00`, `${D1}T09:10`, `${D1}T09:20`, `${D1}T09:30`, { t: `${D1}T09:40`, same: true }, `${D1}T09:50`, `${D1}T10:40`, `${D1}T10:50`]);
+    const rule = rr.travelPairRule([{ from: at(`${D1}T09:00`), to: at(`${D1}T09:11`) }], at(`${D1}T12:00`), { mode: 'DRIVE', basis: 'PUBLIC_TRANSPORT_ESTIMATE', from: at(`${D1}T08:00`), to: at(`${D1}T12:00`) });
+    const { windows, windowModes } = rr.planRoad(pts, rule, 'TWO_WHEELER', D1);
+    expect(windows).toEqual([[0, 1], [1, 2, 3], [4, 5], [6, 7]]);
+    expect(windowModes).toEqual(['TWO_WHEELER', 'DRIVE', 'DRIVE', 'DRIVE']);
+  });
+});

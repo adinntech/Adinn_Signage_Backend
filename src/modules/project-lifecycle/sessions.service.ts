@@ -16,7 +16,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert } from './lifecycle.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
-import { buildRoadRoute, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
+import { buildRoadRoute, planSummary, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
 
@@ -36,6 +36,9 @@ export const sessionsQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 export const sessionParam = z.object({ projectId: objectId, sessionId: objectId });
+/** Optional day scope of the road route: a real calendar day, read as an Asia/Kolkata day. Strict: a mistyped parameter never routes the whole session. */
+const istDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine((v) => { const d = new Date(`${v}T00:00:00Z`); return !Number.isNaN(+d) && d.toISOString().slice(0, 10) === v; }, 'Not a calendar day');
+export const roadQuery = z.object({ day: istDay.optional() }).strict();
 export const forceEndBody = z.object({ reason: z.string().trim().min(5).max(500), confirm: z.literal(true), idempotencyKey: z.string().trim().min(8).max(80).optional() }).strict();
 
 /* ------------------------------------------------ helpers ------------------------------------------------ */
@@ -213,18 +216,10 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
   };
 }
 
-/**
- * Estimated road route of ONE session (web History view). Same access rule and the same accepted points as `sessionRoute`; the road
- * path between two recorded points is reconstructed geometry for display only (never stored, never a visit, never money).
- * TRACKING_ROAD_ROUTE=OFF (default) answers `enabled:false` and sends no request to any map service.
- */
-export async function sessionRoadRoute(actor: Actor, projectId: string, sessionId: string) {
-  const s = await sessionOf(actor, projectId, sessionId);
-  const off = env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_KEY;
-  // TWO_WHEELER is used only inside CONFIRMED bike journeys (odometer evidence); every other interval stays sampled GPS.
-  const base = { sessionId: String(s._id), enabled: !off, provider: off ? null : 'GOOGLE_ROUTES', travelMode: 'PER_SEGMENT', modeAssumed: false,
-    note: 'Estimated Road Route: a plausible road path between two recorded GPS points (two-wheeler for a confirmed journey, declared bike mode or — when the travel mode was not recorded — an explicitly labelled assumption; ordinary roads for public transport / Without Bike). The person may have taken a different road. Recorded points are unchanged; gaps over 30 minutes are never joined. It is not proof of the road actually travelled or of the vehicle used.' };
-  if (off) return { ...base, segments: [], gaps: [], roadDistanceM: null, coverage: null, bikeJourneys: 0, bikeBasis: 'NONE', usage: null, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
+const roadOff = () => env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_KEY;
+
+/** Recorded points and routing rule of ONE session (always the whole session: a day scope is applied later, pair by pair). Reads only. */
+async function roadInputs(s: Awaited<ReturnType<typeof sessionOf>>) {
   const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
   // The cleaned path (stationary jitter collapsed to one place, single outliers left out): no request is spent on GPS noise.
   const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
@@ -248,8 +243,37 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
     : { mode: 'TWO_WHEELER', basis: 'ASSUMED' };
   const bikeBasis = journeys.length ? 'JOURNEY' : whole.basis;
   const rule = travelPairRule(intervals, new Date(), { ...whole, from: s.startedAt, to: s.endedAt ?? null });
-  const key = `${String(s._id)}|${pts.length}|${last ? +last.capturedAt : 0}`;
-  const r = await buildRoadRoute(key, pts, ROAD_MODE, rule);
+  return { pts, rule, journeys, bikeBasis };
+}
+
+/**
+ * Dry run for the same scope and access rule as `sessionRoadRoute`: window count and the most provider requests one load can send now.
+ * Never calls the road service and never takes budget. The limits are per build (each explicit load), not cumulative over loads.
+ */
+export async function sessionRoadPlan(actor: Actor, projectId: string, sessionId: string, day: string | null = null) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  if (roadOff()) return { sessionId: String(s._id), day, enabled: false, eligible: 0, notBike: 0, stationary: 0, gaps: 0, windows: 0, buildCap: env.TRACKING_ROAD_ROUTE_MAX_REQUESTS, capped: 0, remainingToday: 0, upperBound: 0 };
+  const { pts, rule } = await roadInputs(s);
+  return { sessionId: String(s._id), day, enabled: true, ...planSummary(pts, rule, day) };
+}
+
+/**
+ * Estimated road route of ONE session (web History view). Same access rule and the same accepted points as `sessionRoute`; the road
+ * path between two recorded points is reconstructed geometry for display only (never stored, never a visit, never money).
+ * `day` (YYYY-MM-DD, Asia/Kolkata, END-point rule) limits windows, requests and the answer to that day; without it the whole session.
+ * TRACKING_ROAD_ROUTE=OFF (default) answers `enabled:false` and sends no request to any map service.
+ */
+export async function sessionRoadRoute(actor: Actor, projectId: string, sessionId: string, day: string | null = null) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  const off = roadOff();
+  // TWO_WHEELER is used only inside CONFIRMED bike journeys (odometer evidence); every other interval stays sampled GPS.
+  const base = { sessionId: String(s._id), day, enabled: !off, provider: off ? null : 'GOOGLE_ROUTES', travelMode: 'PER_SEGMENT', modeAssumed: false,
+    note: 'Estimated Road Route: a plausible road path between two recorded GPS points (two-wheeler for a confirmed journey, declared bike mode or — when the travel mode was not recorded — an explicitly labelled assumption; ordinary roads for public transport / Without Bike). The person may have taken a different road. Recorded points are unchanged; gaps over 30 minutes are never joined. It is not proof of the road actually travelled or of the vehicle used.' };
+  if (off) return { ...base, segments: [], gaps: [], roadDistanceM: null, coverage: null, bikeJourneys: 0, bikeBasis: 'NONE', usage: null, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
+  const { pts, rule, journeys, bikeBasis } = await roadInputs(s);
+  const last = pts[pts.length - 1];
+  const key = `${String(s._id)}|${day ?? 'ALL'}|${pts.length}|${last ? +last.capturedAt : 0}`;
+  const r = await buildRoadRoute(key, pts, ROAD_MODE, rule, day);
   const count = (k: string) => r.segments.filter((x) => x.kind === k).length;
   const notBike = r.segments.filter((x) => x.reason === 'NOT_BIKE_JOURNEY').length;
   const byBasis = (k: string) => r.segments.filter((x) => x.kind === 'ROAD' && x.basis === k).length;

@@ -274,6 +274,56 @@ describe('estimated road route (mocked road service)', () => {
     expect((await api().get(`/api/v1/recce-review/tracking/projects/${projectId}/overall-route`).set(as('OPS'))).body.data.sessions[0].analysis.episodes).toHaveLength(1);
   });
 
+  it('day scope over the API: only that IST day is routed, the plan is a dry run, no day = whole session, recorded fixes unchanged', async () => {
+    envRef.TRACKING_ROAD_ROUTE = 'GOOGLE'; envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real'; mode = 'ok';
+    try {
+      const { projectId, sid } = await sessionWithFixes(null);
+      const { LocationFix, ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
+      // Test data only: the same 5 recorded points placed around IST midnight (Start 23:40, then 23:50, 00:00, 00:45, 00:55).
+      const t0 = Date.parse('2026-12-10T23:40:00+05:30');
+      const ids = (await LocationFix.find({ sessions: sid }).sort({ capturedAt: 1 }).select('_id').lean()).map((x) => x._id);
+      for (const [i, m] of [0, 10, 20, 65, 75].entries()) await LocationFix.collection.updateOne({ _id: ids[i]! }, { $set: { capturedAt: new Date(t0 + m * 60_000) } });
+      await ProjectWorkSession.collection.updateOne({ _id: (await ProjectWorkSession.findById(sid).select('_id').lean())!._id }, { $set: { startedAt: new Date(t0), endedAt: new Date(t0 + 2 * 3_600_000) } });
+      const before = JSON.stringify(await LocationFix.find({ sessions: sid }).sort({ capturedAt: 1 }).lean());
+      const url = `/api/v1/recce-review/tracking/projects/${projectId}/sessions/${sid}/road-route`;
+      calls = 0;
+      const plan = (await api().get(`${url}/plan?day=2026-12-11`).set(as('OPS'))).body.data;
+      expect(plan).toMatchObject({ enabled: true, day: '2026-12-11', eligible: 1, stationary: 1, gaps: 1, windows: 1, upperBound: 1 });
+      expect(calls).toBe(0);
+      const d11 = (await api().get(`${url}?day=2026-12-11`).set(as('OPS'))).body.data;
+      expect(calls).toBe(1);
+      expect(d11.day).toBe('2026-12-11');
+      expect(d11.segments.map((x: { kind: string }) => x.kind)).toEqual(['STATIONARY', 'ROAD']); // idle pair ending 00:00 + the last ride
+      expect(d11.gaps).toHaveLength(1);
+      expect(d11.coverage).toMatchObject({ road: 1, unresolved: 0, stationary: 1, requests: 1, notRequested: 0 });
+      const d10 = (await api().get(`${url}?day=2026-12-10`).set(as('OPS'))).body.data;
+      const all = (await api().get(url).set(as('OPS'))).body.data;
+      expect(all.day).toBeNull();
+      expect(all.segments).toEqual([...d10.segments, ...d11.segments]);
+      calls = 0;
+      expect((await api().get(`${url}?day=2026-12-01`).set(as('OPS'))).body.data.segments).toEqual([]);
+      expect(calls).toBe(0);
+      expect(JSON.stringify(await LocationFix.find({ sessions: sid }).sort({ capturedAt: 1 }).lean())).toBe(before);
+    } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
+  });
+
+  it('malformed or unauthorized day requests never reach the road service', async () => {
+    envRef.TRACKING_ROAD_ROUTE = 'GOOGLE'; envRef.GOOGLE_MAPS_API_KEY = 'test-key-not-real'; mode = 'ok';
+    try {
+      const { projectId, sid } = await sessionWithFixes();
+      const other = await sessionWithFixes();
+      calls = 0;
+      for (const suffix of ['', '/plan']) {
+        const url = (p: string) => `/api/v1/recce-review/tracking/projects/${p}/sessions/${sid}/road-route${suffix}`;
+        for (const q of ['day=2026-02-30', 'day=15-12-2026', 'day=2026-12-15T00:00:00Z', 'day=', 'day=2026-12-15&day=2026-12-14', 'date=2026-12-15']) expect((await api().get(`${url(projectId)}?${q}`).set(as('OPS'))).status).toBe(422);
+        for (const u of ['EXEC', 'FIN']) expect((await api().get(`${url(projectId)}?day=2026-12-15`).set(as(u))).status).toBe(403);
+        expect((await api().get(`${url(projectId)}?day=2026-12-15`)).status).toBe(401);
+        expect((await api().get(`${url(other.projectId)}?day=2026-12-15`).set(as('OPS'))).status).toBe(404);
+      }
+      expect(calls).toBe(0);
+    } finally { envRef.TRACKING_ROAD_ROUTE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; }
+  });
+
   it('access: field and finance users refused, another project id refused, no key in the answer', async () => {
     const a = await sessionWithFixes();
     const b = await sessionWithFixes();

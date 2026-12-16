@@ -17,6 +17,8 @@ import { metres } from './tracking.service';
  */
 
 export const ROAD_GAP_MS = 30 * 60_000; // same interruption rule as the web map / playback
+/** Asia/Kolkata calendar day "YYYY-MM-DD" (UTC+05:30, no DST). A pair belongs to the day of its END point (the same rule as the web map). */
+export const dayKeyIST = (d: Date) => new Date(+d + 330 * 60_000).toISOString().slice(0, 10);
 const POINTS_PER_REQUEST = 25; // origin + 23 intermediates + destination (Routes API allows 25 intermediates)
 const TIMEOUT_MS = 15_000;
 
@@ -73,6 +75,8 @@ export type RoadSegment = {
   mode: RoadMode | null;
   /** Snap check of a provider answer (absent when no road was requested for the pair). */
   snapStartM?: number | null; snapEndM?: number | null; snapToleranceM?: number | null; confidence?: RoadConfidence | null;
+  /** Moving pairs only: true = its window was sent to the road service; false = never sent (cap, daily budget, stopped after a failure, no travel basis). */
+  attempted?: boolean;
 };
 /** One leg per consecutive pair of the window, in order. null leg = the service returned nothing for that pair. */
 export type RoadProvider = (window: RoadPoint[], mode: string) => Promise<({ distanceM: number; path: [number, number][] } | null)[]>;
@@ -135,11 +139,15 @@ export function plausible(straightM: number, roadM: number, seconds: number) {
 /**
  * Splits accepted points into pairs and request windows. A gap (> 30 min) ends a run; a stationary pair (both points within the
  * stationary radius) needs no road and also ends a window, so no request is spent on GPS jitter.
+ * `day` (IST, END-point rule) keeps only that day's pairs BEFORE windows are built. `points` must stay the whole session: every pair is
+ * classified from its own two recorded points, so a day scope never changes a gap / stationary decision, and a pair crossing midnight
+ * keeps its previous-day start point without bringing any other previous-day pair.
  */
-export function planRoad(points: RoadPoint[], rule?: TravelPairRule, defaultMode: RoadMode = 'TWO_WHEELER') {
+export function planRoad(points: RoadPoint[], rule?: TravelPairRule, defaultMode: RoadMode = 'TWO_WHEELER', day?: string | null) {
   const pairs: { i: number; kind: 'GAP' | 'STATIONARY' | 'NOT_BIKE' | 'ROUTABLE'; straightM: number; basis: RoadBasis | null; mode: RoadMode | null }[] = [];
   for (let i = 1; i < points.length; i++) {
     const a = points[i - 1]!, b = points[i]!;
+    if (day && dayKeyIST(b.capturedAt) !== day) continue; // out of scope: neither a window nor a result for this selection
     const straightM = metres(a, b);
     const plan = rule ? rule(a, b) : { mode: defaultMode, basis: 'JOURNEY' as RoadBasis };
     const kind = +b.capturedAt - +a.capturedAt > ROAD_GAP_MS ? 'GAP' : straightM < env.STATIONARY_RADIUS_M ? 'STATIONARY' : !plan ? 'NOT_BIKE' : 'ROUTABLE';
@@ -154,7 +162,7 @@ export function planRoad(points: RoadPoint[], rule?: TravelPairRule, defaultMode
   const flush = () => { if (cur.length >= 2) { windows.push(cur); windowModes.push(curMode); } cur = []; };
   for (const p of pairs) {
     if (p.kind !== 'ROUTABLE') { flush(); continue; }
-    if (cur.length && p.mode !== curMode) flush();
+    if (cur.length && (p.mode !== curMode || cur[cur.length - 1] !== p.i - 1)) flush(); // never join non-adjacent pairs
     if (!cur.length) { cur = [p.i - 1]; curMode = p.mode ?? defaultMode; }
     cur.push(p.i);
     if (cur.length === POINTS_PER_REQUEST) { const last = cur[cur.length - 1]!; windows.push(cur); windowModes.push(curMode); cur = [last]; }
@@ -180,31 +188,43 @@ function takeBudget() {
 export const roadUsage = () => ({ day: usage.day || today(), requests: usage.day === today() ? usage.requests : 0, dailyBudget: env.TRACKING_ROAD_ROUTE_DAILY_BUDGET });
 export function resetRoadUsageForTests() { usage.day = ''; usage.requests = 0; }
 
+/** Dry run: what building this scope would need, with NO provider call and no budget taken. upperBound = most provider requests one build can send now. */
+export function planSummary(points: RoadPoint[], rule?: TravelPairRule, day?: string | null) {
+  const { pairs, windows } = planRoad(points, rule, ROAD_MODE, day);
+  const n = (k: string) => pairs.filter((p) => p.kind === k).length;
+  const u = roadUsage();
+  const remainingToday = Math.max(0, u.dailyBudget - u.requests);
+  const capped = Math.min(windows.length, env.TRACKING_ROAD_ROUTE_MAX_REQUESTS);
+  return { eligible: n('ROUTABLE'), notBike: n('NOT_BIKE'), stationary: n('STATIONARY'), gaps: n('GAP'), windows: windows.length, buildCap: env.TRACKING_ROAD_ROUTE_MAX_REQUESTS, capped, remainingToday, upperBound: Math.min(capped, remainingToday) };
+}
+
 /**
- * `key` only shares an identical request that is still running (two browser tabs at once); once it finishes nothing is kept, so a later
+ * `key` must name the session AND the day scope. `key` only shares an identical request that is still running (two browser tabs at once); once it finishes nothing is kept, so a later
  * History view asks again (the web keeps the answer in the open page only).
  */
-export async function buildRoadRoute(key: string, points: RoadPoint[], mode: string, isBike?: TravelPairRule): Promise<Result> {
+export async function buildRoadRoute(key: string, points: RoadPoint[], mode: string, isBike?: TravelPairRule, day?: string | null): Promise<Result> {
   const running = inflight.get(key);
   if (running) return running;
-  const job = compute(points, mode as RoadMode, isBike).finally(() => inflight.delete(key));
+  const job = compute(points, mode as RoadMode, isBike, day).finally(() => inflight.delete(key));
   inflight.set(key, job);
   return job;
 }
 
 const snapOf = (c: RoadCheck) => ({ snapStartM: c.snapStartM, snapEndM: c.snapEndM, snapToleranceM: c.snapToleranceM, confidence: c.confidence });
 
-async function compute(points: RoadPoint[], mode: RoadMode, isBike?: TravelPairRule): Promise<Result> {
+async function compute(points: RoadPoint[], mode: RoadMode, isBike?: TravelPairRule, day?: string | null): Promise<Result> {
   const provider = providerOverride ?? googleLegs;
-  const { pairs, windows, windowModes } = planRoad(points, isBike, mode);
+  const { pairs, windows, windowModes } = planRoad(points, isBike, mode, day);
   const legs = new Map<number, { distanceM: number; path: [number, number][] } | null>();
   let issue: string | null = null;
   let requests = 0;
+  const attempted = new Set<number>(); // pairs whose window was really sent
   const allowed = windows.slice(0, env.TRACKING_ROAD_ROUTE_MAX_REQUESTS);
   for (const [wi, w] of allowed.entries()) {
     if (!takeBudget()) { issue = 'DAILY_BUDGET_REACHED'; break; } // controlled usage: no more requests today, GPS stays as recorded
     try {
       requests++;
+      w.slice(1).forEach((pi) => attempted.add(pi));
       const out = await provider(w.map((i) => points[i]!), windowModes[wi]!);
       w.slice(1).forEach((pi, k) => legs.set(pi, out[k] ?? null));
     } catch (e) {
@@ -220,14 +240,19 @@ async function compute(points: RoadPoint[], mode: RoadMode, isBike?: TravelPairR
     if (p.kind === 'GAP') { gaps.push({ fromAt: a.capturedAt, toAt: b.capturedAt }); continue; }
     const base = { fromAt: a.capturedAt, toAt: b.capturedAt, from: { lat: a.lat, lng: a.lng }, to: { lat: b.lat, lng: b.lng }, straightM: Math.round(p.straightM), basis: p.kind === 'STATIONARY' ? null : p.basis, mode: p.kind === 'STATIONARY' ? null : p.mode };
     if (p.kind === 'STATIONARY') { segments.push({ ...base, kind: 'STATIONARY', roadM: null, path: null, reason: null }); continue; }
-    if (p.kind === 'NOT_BIKE') { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: 'NOT_BIKE_JOURNEY' }); continue; }
+    if (p.kind === 'NOT_BIKE') { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: 'NOT_BIKE_JOURNEY', attempted: false }); continue; }
     const leg = legs.get(p.i);
-    if (leg === undefined) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: issue ? 'SERVICE_FAILED' : 'NOT_REQUESTED' }); continue; }
-    if (!leg || leg.path.length < 2) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: 'NO_ROAD_FOUND' }); continue; }
+    const sent = attempted.has(p.i);
+    if (leg === undefined) {
+      // Honest reason: over the per-build cap / no daily budget left / the service failed (attempted) or stopped the build (not attempted).
+      const reason = issue === 'DAILY_BUDGET_REACHED' ? 'DAILY_BUDGET' : issue ? 'SERVICE_FAILED' : 'NOT_REQUESTED';
+      segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason, attempted: sent }); continue;
+    }
+    if (!leg || leg.path.length < 2) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: 'NO_ROAD_FOUND', attempted: true }); continue; }
     const check = validGeometry(leg.path, a, b);
-    if (!check.ok) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: check.reason, ...snapOf(check) }); continue; }
-    if (!plausible(p.straightM, leg.distanceM, (+b.capturedAt - +a.capturedAt) / 1000)) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: 'IMPLAUSIBLE', ...snapOf(check) }); continue; }
-    segments.push({ ...base, kind: 'ROAD', roadM: Math.round(leg.distanceM), path: leg.path, reason: null, ...snapOf(check) });
+    if (!check.ok) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: check.reason, attempted: true, ...snapOf(check) }); continue; }
+    if (!plausible(p.straightM, leg.distanceM, (+b.capturedAt - +a.capturedAt) / 1000)) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: 'IMPLAUSIBLE', attempted: true, ...snapOf(check) }); continue; }
+    segments.push({ ...base, kind: 'ROAD', roadM: Math.round(leg.distanceM), path: leg.path, reason: null, attempted: true, ...snapOf(check) });
   }
   return { segments, gaps, requests, notRequested, issue };
 }
