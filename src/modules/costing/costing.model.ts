@@ -51,10 +51,7 @@ const legSchema = new Schema(
     otherAmount: { type: Number, default: 0 },
     /** Blank = the suggestion (bike up to the bike limit, bus beyond it). A different choice carries its reason. */
     transport: { type: String, enum: ['BIKE', 'BUS'] },
-    busClass: { type: String, enum: ['NORMAL', 'DELUXE', 'SUPERFAST'] },
     transportReason: String,
-    /** One-way bus fare per seat fixed by a person (with transportReason). Wins over the fare master and the distance table. */
-    busFareOverride: Number,
     /** true = stay allowed although the shop count is below the rule, false = stay refused although allowed; blank = follow the rule. */
     stayOverride: Boolean,
     stayReason: String,

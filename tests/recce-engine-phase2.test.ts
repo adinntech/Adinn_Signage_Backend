@@ -42,7 +42,7 @@ describe('bike rule on the FIRST shop, stay needs a night, edited stay shows the
     expect(r.reasons.join(' ')).toMatch(/bike is not allowed because the first shop is 160 km/);
     expect(r.inHouse.fuel).toBe(0);
     expect(r.inHouse.local).toBe(1 * 250 + 150 + r.inHouse.routeKm * 1); // local bus / auto / bike taxi (approximate) + bus + local running at Rs 1 a km
-    expect(r.inHouse.bus).toBeGreaterThan(0);
+    expect(r.inHouse.lines.find((l) => l.key === 'bus')).toBeUndefined(); // no ticket fare, only public transport charges per km
   });
   it('first shop 120 km away but the centre is 200 km: bike stays allowed', () => {
     const r = calculateLeg({ shops: 4, distanceKm: 200, firstShopKm: 120, tripStart: '2026-12-14T06:00', tripEnd: '2026-12-14T18:00', ...food }, COST_RATES);

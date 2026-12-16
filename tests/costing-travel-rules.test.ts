@@ -8,15 +8,16 @@ const twoDays = { tripStart: '2026-11-05T08:00', tripEnd: '2026-11-06T21:00' };
 describe('bike or bus by one-way distance', () => {
   it('up to the bike limit: bike, fuel on the route km, no bus fare', () => {
     const r = calculateLeg({ shops: 5, distanceKm: 150, routeKm: 320, ...day }, R);
-    expect(r.inHouse).toMatchObject({ transport: 'BIKE', suggestedTransport: 'BIKE', bus: 0, fuel: 960 });
+    expect(r.inHouse).toMatchObject({ transport: 'BIKE', suggestedTransport: 'BIKE', fuel: 960 });
     expect(r.missing).toEqual([]);
   });
 
-  it('above the limit: bus suggested, fare there and back + local costs, no fuel', () => {
+  it('above the limit: bus suggested, public transport per km + local costs, no ticket fare, no fuel', () => {
     const r = calculateLeg({ shops: 5, distanceKm: 151, routeKm: 400, ...day }, R);
-    // Tier 1 normal 150, there and back = 300; local = 400 km x Rs 1 (bus + local rate, NOT the Rs 3 fuel rate) + 1 day x 250 + 150 at the home end
-    expect(r.inHouse).toMatchObject({ transport: 'BUS', suggestedTransport: 'BUS', busFarePerSeat: 150, bus: 300, fuel: 0, local: 400 + 400 });
-    expect(r.inHouse.lines.find((l) => l.key === 'busLocalKm')).toMatchObject({ amount: 400, label: 'Bus + local running' });
+    // local = 400 km x Rs 1 (public transport rate, NOT the Rs 3 fuel rate) + 1 day x 250 + 150 bus stand to office; no ticket fare
+    expect(r.inHouse).toMatchObject({ transport: 'BUS', suggestedTransport: 'BUS', fuel: 0, local: 400 + 400 });
+    expect(r.inHouse.lines.find((l) => l.key === 'bus')).toBeUndefined();
+    expect(r.inHouse.lines.find((l) => l.key === 'busLocalKm')).toMatchObject({ amount: 400, label: 'Public transport charges' });
     expect(r.inHouse.lines.find((l) => l.key === 'fuel')).toBeUndefined();
     expect(r.inHouse.lines.reduce((a, l) => a + l.amount, 0)).toBeCloseTo(r.inHouse.subtotal, 2);
   });
@@ -28,7 +29,7 @@ describe('bike or bus by one-way distance', () => {
 
   it('forcing the bike above the limit (with a reason) uses the fuel rate, not the bus + local rate', () => {
     const r = calculateLeg({ shops: 5, distanceKm: 200, routeKm: 400, transport: 'BIKE', transportReason: 'Bus not available', ...day }, R);
-    expect(r.inHouse).toMatchObject({ transport: 'BIKE', bus: 0, fuel: 400 * R.fuelRatePerKm });
+    expect(r.inHouse).toMatchObject({ transport: 'BIKE', fuel: 400 * R.fuelRatePerKm });
     expect(r.inHouse.lines.find((l) => l.key === 'busLocalKm')).toBeUndefined();
   });
 
@@ -56,7 +57,7 @@ describe('bike or bus by one-way distance', () => {
   });
 });
 
-describe('bus fare by distance tier and class', () => {
+describe('bus fare tier table (stored rates, not used to price a trip since 2026-12-16)', () => {
   it('normal / deluxe / superfast and the last tier', () => {
     expect(busFare(180, 'NORMAL', R)).toBe(150);
     expect(busFare(180, 'DELUXE', R)).toBe(160);
@@ -64,11 +65,6 @@ describe('bus fare by distance tier and class', () => {
     expect(busFare(200, 'NORMAL', R)).toBe(150); // a tier covers up to its km
     expect(busFare(201, 'NORMAL', R)).toBe(220);
     expect(busFare(900, 'SUPERFAST', R)).toBe(500);
-  });
-  it('the chosen class changes the cost', () => {
-    const n = calculateLeg({ shops: 5, distanceKm: 180, ...day }, R).inHouse.bus;
-    const d = calculateLeg({ shops: 5, distanceKm: 180, busClass: 'DELUXE', ...day }, R).inHouse.bus;
-    expect(d - n).toBe(20);
   });
 });
 

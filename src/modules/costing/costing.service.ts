@@ -24,13 +24,11 @@ import { VendorPrice } from '../vendors/vendorPrice.model';
 import { Vendor } from '../vendors/vendor.model';
 import { adoptZohoVendor } from '../vendors/vendor.service';
 import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
-import { BUS_CLASSES, calculateLeg, DEFAULT_RATES, estimateFieldTrip, estimateTrip, PLANNING, totalsOf, type BusClass, type Channel, type CostRates, type LegInput, type Transport } from './costing.calc';
+import { calculateLeg, DEFAULT_RATES, estimateFieldTrip, estimateTrip, PLANNING, totalsOf, type Channel, type CostRates, type LegInput, type Transport } from './costing.calc';
 import { BaseLocation } from './baseLocation.model';
 import { CHANNELS, CostPlan, CostPolicy } from './costing.model';
 import { PlanVersion, type PlanItem } from './planVersion.model';
 import { ratesAt } from '../recce-cost/recceCost.service';
-import { lookupFare } from '../recce-cost/busFare.service';
-import { BusFare } from '../recce-cost/recceCost.model';
 import { fieldDays, foodNoteOf, foodSuggestion } from '../recce-cost/recceCost.calc';
 import { syncLegSuspense, createAllocation, discardAllocation, idempotencyKey, prepareAllocation, suspenseInput } from '../suspense/suspense.service';
 
@@ -56,9 +54,7 @@ export const legBody = z
     clientsShared: z.coerce.number().int().min(1).max(20).default(1),
     otherAmount: money.default(0),
     transport: z.enum(['BIKE', 'BUS']).nullable().optional(),
-    busClass: z.enum(BUS_CLASSES as [BusClass, ...BusClass[]]).nullable().optional(),
     transportReason: z.string().trim().max(500).nullable().optional(),
-    busFareOverride: money.nullable().optional(),
     stayOverride: z.boolean().nullable().optional(),
     stayReason: z.string().trim().max(500).nullable().optional(),
     stayAmountOverride: money.nullable().optional(),
@@ -128,13 +124,13 @@ export type LegDoc = {
   key: string; name: string; district?: string | null; shops: number; distanceKm?: number | null; firstShopKm?: number | null; vendorKm?: number | null; routeKm?: number | null; deadline?: string | null;
   channel?: Channel | null; vendor?: Types.ObjectId | null; vendorName?: string | null; vendorRate?: number | null; cardRate?: number | null; cardFarRate?: number | null;
   vendorOther?: number | null; tripStart?: string | null; tripEnd?: string | null; clientsShared?: number | null; otherAmount?: number | null; clustered?: boolean | null; autoSelected?: boolean | null;
-  transport?: Transport | null; busClass?: BusClass | null; transportReason?: string | null; busFareOverride?: number | null; stayOverride?: boolean | null; stayReason?: string | null;
+  transport?: Transport | null; transportReason?: string | null; stayOverride?: boolean | null; stayReason?: string | null;
   stayAmountOverride?: number | null; scheduled?: boolean | null; splitFrom?: string | null; farPrice?: boolean | null;
 };
 export const legInput = (l: LegDoc): LegInput => ({
   shops: l.shops, distanceKm: l.distanceKm ?? 0, firstShopKm: l.firstShopKm, vendorKm: l.vendorKm, routeKm: l.routeKm, tripStart: l.tripStart, tripEnd: l.tripEnd, clientsShared: l.clientsShared ?? 1,
   otherAmount: l.otherAmount ?? 0, vendorRate: l.vendorRate, vendorOther: l.vendorOther ?? 0, cardRate: l.cardRate, cardFarRate: l.cardFarRate,
-  transport: l.transport, busClass: l.busClass, transportReason: l.transportReason, busFareOverride: l.busFareOverride, stayOverride: l.stayOverride, stayReason: l.stayReason,
+  transport: l.transport, transportReason: l.transportReason, stayOverride: l.stayOverride, stayReason: l.stayReason,
   stayAmountOverride: l.stayAmountOverride, farPrice: l.farPrice,
 });
 
@@ -145,7 +141,7 @@ const wallDate = (wall: string) => new Date(`${wall}:00+05:30`);
  * Legs without such dates keep the earlier calculation unchanged.
  */
 async function legCalcInput(l: LegDoc, projectId?: string): Promise<LegInput> {
-  const withFare = { ...legInput(l), busFareMaster: await masterBusFare(l, projectId) };
+  const withFare = legInput(l);
   // A saved vendor choice from before the vendor's distance was kept: work it out now, so the far price never follows the start point.
   if (l.channel === 'VENDOR' && l.vendor && l.vendorKm == null && projectId) withFare.vendorKm = await vendorKmForLeg(String(l.vendor), l, projectId);
   if (!l.scheduled || !l.tripStart || !l.tripEnd) return withFare;
@@ -153,28 +149,6 @@ async function legCalcInput(l: LegDoc, projectId?: string): Promise<LegInput> {
   return { ...withFare, ...scheduledExtras(l.tripStart, l.tripEnd, rates) };
 }
 
-const BUS_CATEGORY_OF: Record<BusClass, string> = { NORMAL: 'ORDINARY', DELUXE: 'DELUXE', SUPERFAST: 'EXPRESS' };
-const lower = (s: string) => s.toLowerCase().replace(/\s+/g, ' ').trim();
-/**
- * The bus fare (one way, per seat) the Admin fare master holds for the route start point -> this area, or null.
- * The start point name and the area name are matched to the master's cities (the city may sit inside a longer name such as
- * "Adinn Head Office, Madurai"). The reverse route is accepted too. Nothing is guessed: no row means null (the distance table is the estimate).
- */
-async function masterBusFare(l: LegDoc, projectId?: string): Promise<number | null> {
-  if (!projectId) return null;
-  const [project, froms, tos] = await Promise.all([Project.findById(projectId).select('originName').lean(), BusFare.distinct('fromCity'), BusFare.distinct('toCity')]);
-  const origin = lower(project?.originName ?? '');
-  if (!origin) return null;
-  const cities = [...new Set([...froms, ...tos] as string[])];
-  const pick = (text: string) => cities.find((c) => lower(c) === text) ?? cities.filter((c) => text.includes(lower(c))).sort((a, b) => b.length - a.length)[0];
-  const from = pick(origin);
-  const to = pick(lower(l.district ?? '')) ?? pick(lower(l.name));
-  if (!from || !to) return null;
-  const cat = BUS_CATEGORY_OF[l.busClass ?? 'NORMAL'];
-  const hit = await lookupFare(from, to, cat);
-  const back = hit.configured ? hit : await lookupFare(to, from, cat);
-  return back.configured ? back.oneWayFare : null;
-}
 function scheduledExtras(start: string, end: string, rates: Parameters<typeof foodSuggestion>[2]) {
   const f = foodSuggestion(wallDate(start), wallDate(end), rates);
   return { foodNote: foodNoteOf(f.days), foodAmount: f.suggested, foodMeals: f.days.reduce((a, d) => a + (d.meals.length || (d.suggested > 0 ? 1 : 0)), 0), stayRate: rates.stayPerNight, stayCap: rates.stayMaxAmount };
@@ -1059,7 +1033,7 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
       stayForced: forceStay, farOn,
       fieldPlan: est.plan ? { ...est.plan, stayNeeded: fieldDays(count, g.firstKm || g.distanceKm, live.rates).stay, minutesPerShop: live.rates.minutesPerShop, workStart: live.rates.workStart, workEnd: live.rates.workEnd } : null,
       tripStart: est.tripStart, tripEnd: est.tripEnd,
-      inHouse: { total: inHouse.inHouse.total, perShop: inHouse.inHouse.perShop, needsApproval: inHouse.needsApproval.IN_HOUSE, days: inHouse.inHouse.days, nights: inHouse.inHouse.nights, travel: inHouse.inHouse.fuel, local: inHouse.inHouse.local, food: inHouse.inHouse.food, stay: inHouse.inHouse.stay, bus: inHouse.inHouse.bus, transport: inHouse.inHouse.transport, busFarePerSeat: inHouse.inHouse.busFarePerSeat, lines: inHouse.inHouse.lines, sharedBy: inHouse.inHouse.sharedBy },
+      inHouse: { total: inHouse.inHouse.total, perShop: inHouse.inHouse.perShop, needsApproval: inHouse.needsApproval.IN_HOUSE, days: inHouse.inHouse.days, nights: inHouse.inHouse.nights, travel: inHouse.inHouse.fuel, local: inHouse.inHouse.local, food: inHouse.inHouse.food, stay: inHouse.inHouse.stay, transport: inHouse.inHouse.transport, lines: inHouse.inHouse.lines, sharedBy: inHouse.inHouse.sharedBy },
       vendors: [...options.map(({ point: _p, hasCost: _h, approvalTag: _t, ...rest }) => ({ ...rest, registered: true })), ...outside],
       zohoNearby: zohoNear,
       recommended: { channel, vendorId: channel === 'VENDOR' ? best!.vendorId : null, vendorName: channel === 'VENDOR' ? best!.name : null, total: chosenTotal, perShop: Math.round((chosenTotal / count) * 100) / 100 },
@@ -1152,10 +1126,7 @@ export const tripBody = z.object({
   stayReason: z.string().trim().max(500).nullable().optional(),
   /** Travel. Left out = unchanged. transport null = follow the suggestion (bike up to the bike limit, bus beyond). */
   transport: z.enum(['BIKE', 'BUS']).nullable().optional(),
-  busClass: z.enum(BUS_CLASSES as [BusClass, ...BusClass[]]).nullable().optional(),
-  /** One-way bus fare per seat fixed by hand; null = the Admin fare master, else the distance estimate. */
-  busFareOverride: money.nullable().optional(),
-  /** Why travel differs from the suggestion or the fare was changed. */
+  /** Why travel differs from the suggestion. */
   transportReason: z.string().trim().max(500).nullable().optional(),
   /** Why the trip or stay is being changed. Always required: it goes to the history. */
   reason: z.string().trim().min(5, 'Say why you are changing it (at least 5 characters)').max(500),
@@ -1173,8 +1144,6 @@ export async function editLegTrip(projectId: string, key: string, body: z.infer<
   const has = <K extends keyof typeof body>(k: K) => Object.prototype.hasOwnProperty.call(body, k) && body[k] !== undefined;
   const travel: Partial<LegDoc> = {
     ...(has('transport') ? { transport: body.transport ?? null } : {}),
-    ...(has('busClass') ? { busClass: body.busClass ?? null } : {}),
-    ...(has('busFareOverride') ? { busFareOverride: body.busFareOverride ?? null } : {}),
     ...(has('transportReason') ? { transportReason: body.transportReason ?? null } : {}),
   };
   const next: LegDoc = { ...was, ...travel, tripStart: body.tripStart, tripEnd: body.tripEnd, stayOverride: body.stayOverride, stayAmountOverride: body.stayAmountOverride, stayReason: body.stayReason ?? null, scheduled: true };
@@ -1190,11 +1159,8 @@ export async function editLegTrip(projectId: string, key: string, body: z.infer<
     ['Stay rule', stayWord(was.stayOverride), stayWord(body.stayOverride)],
     ['Stay amount ₹', before.stay, after.inHouse.stay],
     ['Travel by', before.transport, after.inHouse.transport],
-    ['Bus class', before.busClass, after.inHouse.busClass],
-    ['Bus fare per seat ₹', before.busFarePerSeat, after.inHouse.busFarePerSeat],
-    ['Bus fare source', before.busFareSource, after.inHouse.busFareSource],
-    ['Bus total ₹', before.bus, after.inHouse.bus],
     ['Fuel ₹', before.fuel, after.inHouse.fuel],
+    ['Public transport + local travel ₹', before.local, after.inHouse.local],
     ['In-house cost ₹', before.total, after.inHouse.total],
   ];
   const changes = rows.filter(([, a, b]) => String(a ?? '') !== String(b ?? '')).map(([field, oldValue, newValue]) => ({ field: `${leg.name}: ${field}`, oldValue: oldValue ?? null, newValue: newValue ?? null }));
@@ -1513,7 +1479,7 @@ export async function personTrip(projectId: string, leg: LegDoc, siteIds: string
   const per = (n: number) => rnd2(n / Math.max(1, leg.clientsShared ?? 1));
   return {
     shops: count, routeKm: calc.routeKm, days: calc.days, nights: calc.nights, tripStart: w.start, tripEnd: w.end,
-    travel: per(calc.fuel + calc.bus), food: per(calc.food), stay: per(calc.stay), local: per(calc.local), other: per(calc.other), total: calc.total,
+    travel: per(calc.fuel), food: per(calc.food), stay: per(calc.stay), local: per(calc.local), other: per(calc.other), total: calc.total,
   };
 }
 const rnd2 = (n: number) => Math.round(n * 100) / 100;

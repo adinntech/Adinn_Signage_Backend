@@ -32,10 +32,10 @@ export const DEFAULT_RATES = {
   minutesPerShop: 90,
   /** Average road speed used to turn km into travel time. */
   avgSpeedKmph: 40,
-  /** By bus: local travel (auto / bike taxi / local bus) at the shop area per field day, and once per trip between the office (start location) and the bus stand. Approximate. */
+  /** By bus: "Local travel in the shop city" (auto / bike taxi / city bus) per field day, and "Bus stand ↔ office travel" once per trip. Approximate. */
   localBusPerDay: 250,
   busHomeLocalPerTrip: 150,
-  /** By bus: approximate bus + local running per km of the route, charged instead of the own-vehicle km rate. */
+  /** By bus: "Public transport charges" per km of the route, charged instead of the own-vehicle km rate. */
   busLocalPerKm: 1,
 };
 export type Rates = typeof DEFAULT_RATES;
