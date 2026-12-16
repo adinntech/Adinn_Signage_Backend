@@ -406,7 +406,7 @@ export async function createAllocation(i: { projectId: string; userId: string; l
 /** Made from the estimated cost: marked auto, or (older records, made before the mark existed) first history note says so. */
 const isAuto = (r: { auto?: boolean | null; history?: { note?: string | null }[] }) => !!r.auto || r.history?.[0]?.note === 'Estimated recce cost';
 
-export async function syncLegSuspense(i: { projectId: string; legKey: string; legName: string; legShops: number; estimatedRupees: number; holders: { userId: string; shops: number; /** Rupees: the person's own approved amount (split area); else the shop share. */ amount?: number }[]; actor: Actor }) {
+export async function syncLegSuspense(i: { projectId: string; legKey: string; legName: string; legShops: number; estimatedRupees: number; /** The margin added on top of the estimate (0.07 = 7%): the person holds estimate + margin, `estimated` keeps the plain estimate. */ bufferRatio?: number; holders: { userId: string; shops: number; /** Rupees: the person's own approved amount (split area); else the shop share. */ amount?: number }[]; actor: Actor }) {
   const records = await Suspense.find({ project: i.projectId, legKey: i.legKey, status: { $in: ['PENDING_ISSUE', 'ISSUED'] } });
   const want = new Map(i.holders.filter((h) => h.shops > 0).map((h) => [h.userId, h.shops]));
   const ownAmount = new Map(i.holders.filter((h) => h.amount != null).map((h) => [h.userId, h.amount as number]));
@@ -419,23 +419,25 @@ export async function syncLegSuspense(i: { projectId: string; legKey: string; le
   }
   for (const [userId, shops] of want) {
     if (records.some((r) => String(r.user) === userId && !isAuto(r))) continue; // a typed amount stays as typed
-    // Each holder shows their share: estimated cost x their shops / the area's shops.
-    const paise = toPaise(ownAmount.get(userId) ?? (i.legShops > 0 ? (i.estimatedRupees * shops) / i.legShops : i.estimatedRupees));
+    // Each holder shows their share: estimated cost x their shops / the area's shops. The person holds that plus the travel margin.
+    const estPaise = toPaise(ownAmount.get(userId) ?? (i.legShops > 0 ? (i.estimatedRupees * shops) / i.legShops : i.estimatedRupees));
+    const paise = estPaise + Math.round(estPaise * Math.max(0, i.bufferRatio ?? 0));
+    const note = paise === estPaise ? `₹${toRupees(paise)}` : `₹${toRupees(paise)} (estimate ₹${toRupees(estPaise)} + margin ₹${toRupees(paise - estPaise)})`;
     const mine = records.find((r) => String(r.user) === userId && isAuto(r) && r.settledPaise === 0 && r.returnedPaise === 0);
     if (mine) {
-      if (mine.shopCount !== shops || mine.amountPaise !== paise) {
-        await Suspense.updateOne({ _id: mine._id }, { $set: { shopCount: shops, estimatedPaise: paise, amountPaise: paise, issuedPaise: paise }, $push: { history: { by: i.actor.id, action: 'ADJUSTED', note: `${shops} shop(s), ₹${toRupees(paise)}` } } });
+      if (mine.shopCount !== shops || mine.amountPaise !== paise || mine.estimatedPaise !== estPaise) {
+        await Suspense.updateOne({ _id: mine._id }, { $set: { shopCount: shops, estimatedPaise: estPaise, amountPaise: paise, issuedPaise: paise }, $push: { history: { by: i.actor.id, action: 'ADJUSTED', note: `${shops} shop(s), ${note}` } } });
         touched.add(userId);
       }
       continue;
     }
     const doc = await Suspense.create({
-      project: i.projectId, user: userId, legKey: i.legKey, legName: i.legName, shopCount: shops, estimatedPaise: paise, amountPaise: paise, auto: true,
+      project: i.projectId, user: userId, legKey: i.legKey, legName: i.legName, shopCount: shops, estimatedPaise: estPaise, amountPaise: paise, auto: true,
       status: 'ISSUED', issuedPaise: paise, issuedBy: i.actor.id, issuedAt: new Date(), allocatedBy: i.actor.id,
       history: [{ by: i.actor.id, action: 'ALLOCATED', note: 'Estimated recce cost' }],
     });
     touched.add(userId);
-    await recordAudit({ actor: i.actor, action: 'SUSPENSE_ALLOCATE', entity: 'Suspense', entityId: doc._id, project: i.projectId, reason: `₹${toRupees(paise)} (estimated cost) for ${i.legName}` });
+    await recordAudit({ actor: i.actor, action: 'SUSPENSE_ALLOCATE', entity: 'Suspense', entityId: doc._id, project: i.projectId, reason: `${note} (estimated cost) for ${i.legName}` });
   }
   for (const u of touched) await touch(new Types.ObjectId(u));
 }

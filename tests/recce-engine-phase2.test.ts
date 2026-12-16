@@ -41,7 +41,7 @@ describe('bike rule on the FIRST shop, stay needs a night, edited stay shows the
     expect(r.inHouse.transport).toBe('BUS');
     expect(r.reasons.join(' ')).toMatch(/bike is not allowed because the first shop is 160 km/);
     expect(r.inHouse.fuel).toBe(0);
-    expect(r.inHouse.local).toBe(1 * 250 + 150 + r.inHouse.routeKm * 1); // local bus / auto / bike taxi (approximate) + bus + local running at Rs 1 a km
+    expect(r.inHouse.local).toBe(r.inHouse.routeKm * 1); // a one-day bus trip: public transport charges at Rs 1 a km only (the Rs 250 a day / Rs 150 a trip are for a trip with a night away)
     expect(r.inHouse.lines.find((l) => l.key === 'bus')).toBeUndefined(); // no ticket fare, only public transport charges per km
   });
   it('first shop 120 km away but the centre is 200 km: bike stays allowed', () => {

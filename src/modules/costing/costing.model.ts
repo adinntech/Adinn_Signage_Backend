@@ -61,6 +61,23 @@ const legSchema = new Schema(
     scheduled: { type: Boolean, default: false },
     /** Split off (2026-12-12): the rejected in-house line (`IN_HOUSE:<area>:<user>`) whose shops became this vendor area. */
     splitFrom: String,
+    /**
+     * Trip chaining (2026-12-16): this in-house area is one stop of a run that covers several areas (start point, area, area, back). The legs of
+     * one run share `trip.key`; `routeKm`, trip dates and costs of this leg are its share of the run (by shops). `solo` keeps the numbers the
+     * area had on its own, so the run can be undone (any change to one of its areas undoes it).
+     */
+    trip: {
+      type: new Schema({
+        key: { type: String, required: true },
+        /** Shops of the whole run, and its km (all areas together). */
+        shops: { type: Number, required: true, min: 1 },
+        km: { type: Number, required: true, min: 0 },
+        /** Where this area comes in the run (0 = first visited), so the screen can show the route start point, area, area, start point. */
+        pos: { type: Number, default: 0, min: 0 },
+        solo: new Schema({ routeKm: Number, firstShopKm: Number, tripStart: String, tripEnd: String }, { _id: false }),
+      }, { _id: false }),
+      default: undefined,
+    },
   },
   { _id: false },
 );

@@ -12,19 +12,29 @@ describe('bike or bus by one-way distance', () => {
     expect(r.missing).toEqual([]);
   });
 
-  it('above the limit: bus suggested, public transport per km + local costs, no ticket fare, no fuel', () => {
+  it('above the limit, a bus DAY trip: public transport per km only, no ticket fare, no fuel, no local add-ons', () => {
     const r = calculateLeg({ shops: 5, distanceKm: 151, routeKm: 400, ...day }, R);
-    // local = 400 km x Rs 1 (public transport rate, NOT the Rs 3 fuel rate) + 1 day x 250 + 150 bus stand to office; no ticket fare
-    expect(r.inHouse).toMatchObject({ transport: 'BUS', suggestedTransport: 'BUS', fuel: 0, local: 400 + 400 });
+    // local = 400 km x Rs 1 (public transport rate, NOT the Rs 3 fuel rate). Back home the same day: no Rs 250 a day / Rs 150 a trip.
+    expect(r.inHouse).toMatchObject({ transport: 'BUS', suggestedTransport: 'BUS', fuel: 0, local: 400, nights: 0 });
     expect(r.inHouse.lines.find((l) => l.key === 'bus')).toBeUndefined();
     expect(r.inHouse.lines.find((l) => l.key === 'busLocalKm')).toMatchObject({ amount: 400, label: 'Public transport charges' });
+    expect(r.inHouse.lines.find((l) => l.key === 'local')).toBeUndefined();
+    expect(r.inHouse.lines.find((l) => l.key === 'busStand')).toBeUndefined();
     expect(r.inHouse.lines.find((l) => l.key === 'fuel')).toBeUndefined();
+    expect(r.inHouse.lines.reduce((a, l) => a + l.amount, 0)).toBeCloseTo(r.inHouse.subtotal, 2);
+  });
+
+  it('a bus trip with a night away adds local travel for every day and the bus stand to office amount once', () => {
+    const r = calculateLeg({ shops: 5, distanceKm: 151, routeKm: 400, ...twoDays }, R);
+    expect(r.inHouse).toMatchObject({ transport: 'BUS', nights: 1, days: 2, local: 400 + 2 * 250 + 150 });
+    expect(r.inHouse.lines.find((l) => l.key === 'local')).toMatchObject({ amount: 500 });
+    expect(r.inHouse.lines.find((l) => l.key === 'busStand')).toMatchObject({ amount: 150 });
     expect(r.inHouse.lines.reduce((a, l) => a + l.amount, 0)).toBeCloseTo(r.inHouse.subtotal, 2);
   });
 
   it('the bus + local rate per km is its own Admin value, separate from the fuel rate', () => {
     const r = calculateLeg({ shops: 5, distanceKm: 151, routeKm: 400, ...day }, { ...R, busLocalPerKm: 2, fuelRatePerKm: 9 });
-    expect(r.inHouse).toMatchObject({ fuel: 0, local: 800 + 400 });
+    expect(r.inHouse).toMatchObject({ fuel: 0, local: 800 });
   });
 
   it('forcing the bike above the limit (with a reason) uses the fuel rate, not the bus + local rate', () => {

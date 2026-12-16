@@ -37,6 +37,18 @@ export const DEFAULT_RATES = {
   busHomeLocalPerTrip: 150,
   /** By bus: "Public transport charges" per km of the route, charged instead of the own-vehicle km rate. */
   busLocalPerKm: 1,
+  /**
+   * Bus day trip from the start point (leave early, come back late the same day, no stay). The shops are still done inside the
+   * work window above; only the journey may start earlier and end later. Never used for a bike trip.
+   */
+  travelStart: '05:00',
+  travelEnd: '22:00',
+  /** Longest day on duty (leaving to returning) a bus day trip may take; beyond it the trip becomes an overnight stay. */
+  maxDutyHours: 16,
+  /** The cash advance (suspense) given to an in-house person is the plan's travel cost plus this %, so a dearer bus fare never leaves them short. The bill settles it later. */
+  suspenseBufferPercent: 7,
+  /** Areas on the same road are done in ONE run (base, area, area, base) when that costs less than separate trips; a run may last at most this many field days. */
+  maxTripDays: 2,
 };
 export type Rates = typeof DEFAULT_RATES;
 
@@ -59,8 +71,13 @@ export type RatePolicy = typeof DEFAULT_POLICY;
  * - Same day return: the window must also hold the drive there and back, so it fits only a few shops.
  * - With a stay: the first day loses the drive out, the last day loses the drive back, the days between are full.
  * `stay: true` forces an overnight trip even when one day would do. Returns the shops per day so the plan can be explained.
+ * `bus: true` (a bus trip, never a bike) also allows a DAY TRIP that leaves at `travelStart` and is back by `travelEnd` (at most
+ * `maxDutyHours` on duty): the shops are still done inside the work window, only the journey may start earlier and end later.
+ * A far area that fits such a day is a one-day trip with no night; otherwise it is the overnight trip below. A rate set without
+ * the travel fields (older callers) behaves exactly as before.
  */
-export function fieldDays(shops: number, oneWayKm: number, rates: Pick<Rates, 'workStart' | 'workEnd' | 'minutesPerShop' | 'avgSpeedKmph'>, opts: { stay?: boolean } = {}) {
+export type FieldRates = Pick<Rates, 'workStart' | 'workEnd' | 'minutesPerShop' | 'avgSpeedKmph'> & Partial<Pick<Rates, 'travelStart' | 'travelEnd' | 'maxDutyHours'>>;
+export function fieldDays(shops: number, oneWayKm: number, rates: FieldRates, opts: { stay?: boolean; bus?: boolean } = {}) {
   const toMinutes = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
   const window = Math.max(60, toMinutes(rates.workEnd) - toMinutes(rates.workStart));
   const per = Math.max(15, rates.minutesPerShop);
@@ -68,8 +85,21 @@ export function fieldDays(shops: number, oneWayKm: number, rates: Pick<Rates, 'w
   const fit = (minutes: number) => Math.max(0, Math.floor(minutes / per));
   const total = Math.max(1, Math.floor(shops));
   const shopsPerFullDay = fit(window);
-  const sameDayCapacity = fit(window - 2 * drive);
-  if (!opts.stay && sameDayCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+  const normalCapacity = fit(window - 2 * drive);
+  // A bus day trip: leave at travelStart, reach the area (never before the work window opens), finish the shops by the work
+  // window's end and still be back by travelEnd, all within maxDutyHours.
+  let dayTripCapacity = 0;
+  if (opts.bus && rates.travelStart && rates.travelEnd) {
+    const leave = toMinutes(rates.travelStart);
+    const duty = Math.min(toMinutes(rates.travelEnd) - leave, Math.round((rates.maxDutyHours ?? 24) * 60));
+    const arrive = Math.max(leave + drive, toMinutes(rates.workStart));
+    const lastShopEnds = Math.min(toMinutes(rates.workEnd), leave + duty - drive);
+    if (duty > 0) dayTripCapacity = fit(lastShopEnds - arrive);
+  }
+  const sameDayCapacity = Math.max(normalCapacity, dayTripCapacity);
+  const common = { shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+  if (!opts.stay && normalCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
+  if (!opts.stay && dayTripCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: true, startTime: rates.travelStart!, endTime: rates.travelEnd!, ...common };
   const perDay: number[] = [];
   let left = total;
   for (let d = 1; left > 0 && d <= 25; d++) {
@@ -83,7 +113,7 @@ export function fieldDays(shops: number, oneWayKm: number, rates: Pick<Rates, 'w
   const lastCap = fit(window - drive);
   while (perDay.length > 1 && perDay[perDay.length - 1]! > lastCap) { const over = perDay[perDay.length - 1]! - lastCap; perDay[perDay.length - 1] = lastCap; perDay.push(over); }
   if (perDay.length < 2) perDay.push(0); // a forced stay still spends the night away and comes back the next day
-  return { days: perDay.length, nights: perDay.length - 1, stay: true, perDay, shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+  return { days: perDay.length, nights: perDay.length - 1, stay: true, perDay, dayTrip: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
 }
 
 const IST_MIN = 330;

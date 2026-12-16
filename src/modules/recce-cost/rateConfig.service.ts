@@ -40,6 +40,11 @@ export const rateBody = z.object({
   localBusPerDay: money.default(DEFAULT_RATES.localBusPerDay),
   busHomeLocalPerTrip: money.default(DEFAULT_RATES.busHomeLocalPerTrip),
   busLocalPerKm: money.default(DEFAULT_RATES.busLocalPerKm),
+  travelStart: hhmm.default(DEFAULT_RATES.travelStart),
+  travelEnd: hhmm.default(DEFAULT_RATES.travelEnd),
+  maxDutyHours: z.coerce.number().min(1).max(24).default(DEFAULT_RATES.maxDutyHours),
+  suspenseBufferPercent: z.coerce.number().min(0).max(50).default(DEFAULT_RATES.suspenseBufferPercent),
+  maxTripDays: z.coerce.number().int().min(1).max(7).default(DEFAULT_RATES.maxTripDays),
   bikeMaxKm: z.coerce.number().min(1).max(5_000).default(DEFAULT_RATES.bikeMaxKm),
   bikeKmBasis: z.enum(['ONE_WAY', 'DAY_TOTAL']).default(DEFAULT_RATES.bikeKmBasis),
   bikeCheckShops: z.coerce.number().int().min(1).max(5).default(DEFAULT_RATES.bikeCheckShops),
@@ -59,6 +64,9 @@ export const rateBody = z.object({
   if (v.stayMaxAmount < v.stayPerNight) ctx.addIssue({ code: 'custom', path: ['stayMaxAmount'], message: 'Maximum stay amount cannot be below the allowance per night' });
   if (v.longDistanceWarnKm > v.maxTripKm) ctx.addIssue({ code: 'custom', path: ['longDistanceWarnKm'], message: 'Long-distance warning cannot be above the trip flag limit' });
   if (toMin(v.workEnd) - toMin(v.workStart) < v.minutesPerShop) ctx.addIssue({ code: 'custom', path: ['workEnd'], message: 'The working day must be long enough for at least one shop' });
+  // A bus day trip may leave before the work window opens and return after it closes, never the other way round.
+  if (toMin(v.travelStart) > toMin(v.workStart)) ctx.addIssue({ code: 'custom', path: ['travelStart'], message: 'The earliest start cannot be after the recce day starts' });
+  if (toMin(v.travelEnd) < toMin(v.workEnd)) ctx.addIssue({ code: 'custom', path: ['travelEnd'], message: 'The latest return cannot be before the recce day ends' });
   if (v.foodMode === 'DAILY_FLAT' && v.foodFlatPerDay > v.dailyFoodMax) ctx.addIssue({ code: 'custom', path: ['foodFlatPerDay'], message: 'The flat food amount cannot be above the daily maximum' });
   if (v.dailyFoodMax < Math.max(v.breakfast.amount, v.lunch.amount, v.dinner.amount)) ctx.addIssue({ code: 'custom', path: ['dailyFoodMax'], message: 'Daily maximum is below a single meal allowance' });
 });
