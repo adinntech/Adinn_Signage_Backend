@@ -67,7 +67,8 @@ describe('with a Google Maps key', () => {
   it('finds shops the way Google Maps does and says how exact the match is', async () => {
     const r = await api().post(`${A()}/geocode`).set(as('OPS')).send({ limit: 10 });
     expect(r.body.data).toMatchObject({ tried: 3, found: 3, remaining: 0 });
-    const geo = calls.find((c) => c.url.startsWith('https://maps.googleapis.com/maps/api/geocode/json'))!;
+    // The first Google call is the shop's pincode area lookup (it keeps a wrong match out); the address lookup is the one that carries the street.
+    const geo = calls.find((c) => c.url.startsWith('https://maps.googleapis.com/maps/api/geocode/json') && decodeURIComponent(c.url).includes('MAIN ROAD'))!;
     expect(geo.url).toContain('key=test-key');
     expect(geo.url).toContain('components=country:IN');
     expect(decodeURIComponent(geo.url)).toContain('MAIN ROAD');

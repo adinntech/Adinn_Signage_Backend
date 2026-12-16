@@ -13,6 +13,8 @@ export interface Cluster {
   centre: LatLng | null;
   /** Road km from the start point to the middle of the area. */
   distanceKm: number;
+  /** One-way road km from the start point to the nearest shop of the area (where the team reaches first). */
+  firstKm: number;
   /** One trip from the start point through the located shops (nearest next) and back. */
   routeKm: number;
   towns: string[];
@@ -20,7 +22,8 @@ export interface Cluster {
   pincodes: string[];
 }
 
-export const CLUSTER_RADIUS_KM = 25;
+/** Shops of one district within this distance of each other are one set (one trip). Wider than a town so a district's few shops stay together. */
+export const CLUSTER_RADIUS_KM = 40;
 const key = (s?: string | null) => (s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const has = (s: ClusterShop): s is ClusterShop & LatLng => typeof s.lat === 'number' && typeof s.lng === 'number' && Math.abs(s.lat) <= 90 && Math.abs(s.lng) <= 180;
 const tidy = (s?: string | null) => (s ?? '').trim().replace(/\s+/g, ' ');
@@ -90,6 +93,7 @@ export function clusterShops(shops: ClusterShop[], origin: LatLng | null, radius
         located: pts.length,
         centre,
         distanceKm: origin && centre ? roadKm(origin, centre) : 0,
+        firstKm: origin && pts.length ? Math.round(Math.min(...pts.map((p) => roadKm(origin, p))) * 10) / 10 : 0,
         routeKm: Math.round(routeKm * 10) / 10,
         towns,
         pincodes: [...new Set(g.map((s) => (s.pincode ?? '').replace(/[^0-9]/g, '')).filter((p) => p.length === 6))].slice(0, 5),

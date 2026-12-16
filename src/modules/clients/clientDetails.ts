@@ -155,8 +155,12 @@ type ContactLike = { name?: string | null; designation?: string | null; phone?: 
  * The contact persons of an order: the client's own (Zoho / Client Management) when it has any, otherwise the ones
  * saved for this order only (orderContacts, Assign Type & Details). SO contacts are never part of this.
  */
+/** The client's own contacts are complete when one of them has both a name and a mobile number. */
+export const clientContactsComplete = (client: { contacts?: ContactLike[] | null } | null | undefined) =>
+  (client?.contacts ?? []).some((k) => !!k.name?.trim() && !!k.phone?.trim());
+// 2026-12-14: Zoho contacts without any mobile number: the contact saved for this order (with the mobile) is used instead.
 export const contactPersonsOf = (client: { contacts?: ContactLike[] | null } | null | undefined, o: { orderContacts?: ContactLike[] | null }): ContactLike[] =>
-  client?.contacts?.length ? client.contacts : (o.orderContacts ?? []);
+  client?.contacts?.length && (clientContactsComplete(client) || !o.orderContacts?.length) ? client.contacts : (o.orderContacts ?? []);
 
 /** Recce route: the client contact person is mandatory (Zoho's, or this order's own when Zoho has none). */
 export const CONTACT_PERSON_GAP = 'Add the client contact person with name and mobile number';
@@ -164,8 +168,8 @@ export const CONTACT_PERSON_GAP = 'Add the client contact person with name and m
 type PocLike = { name?: string | null; designation?: string | null; phone?: string | null; email?: string | null; isPrimary?: boolean | null };
 /** Gap of the mandatory client contact person: Zoho's contacts (read-only) or this order's own (name and mobile). */
 export function contactPersonGaps(client: { contacts?: PocLike[] | null } | null | undefined, o: { orderContacts?: PocLike[] | null }): string[] {
-  const zoho = client?.contacts ?? [];
-  if (zoho.length) return zoho.some((k) => k.name?.trim()) ? [] : [CONTACT_PERSON_GAP];
+  // Zoho's contacts count when one has a name and a mobile; otherwise this order's own contact (name and mobile) is needed.
+  if (clientContactsComplete(client)) return [];
   return (o.orderContacts ?? []).some((k) => k.name?.trim() && k.phone?.trim()) ? [] : [CONTACT_PERSON_GAP];
 }
 

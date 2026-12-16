@@ -32,7 +32,7 @@ const PATTERNS: [MappableField, string[], string[]][] = [
   ['height', ['height', 'h', 'heightft', 'hft', 'heightin'], []],
   ['gstin', ['gst', 'gstno', 'gstnumber', 'gstin', 'gstnum'], ['gst']],
   ['mobile', ['mobile', 'mobileno', 'mobilenumber', 'phone', 'phoneno', 'ph', 'phonenumber', 'contactno', 'contactnumber', 'mobilenumberph', 'cell', 'cellno', 'whatsapp', 'whatsappno'], ['mobile', 'phone']],
-  ['district', ['district', 'dist'], ['district']],
+  ['district', ['district', 'dist', 'olddist', 'newdist', 'olddistrict', 'newdistrict', 'districtname', 'distname'], ['district']],
   ['pincode', ['pincode', 'pin', 'zip', 'zipcode', 'postalcode', 'postcode', 'pinno'], ['pincode', 'postalcode']],
   ['address3', ['addressline3', 'address3', 'addr3'], ['line3', 'address3']],
   ['address2', ['addressline2', 'address2', 'addr2'], ['line2', 'address2']],
@@ -65,6 +65,34 @@ export function autoMap(headers: string[]): Record<string, MapTarget> {
     }
   }
   for (const h of headers) if (!(h in out)) out[h] = 'extra';
+  return out;
+}
+
+const TN_DISTRICTS = new Set(['ariyalur', 'chengalpattu', 'chennai', 'coimbatore', 'cuddalore', 'dharmapuri', 'dindigul', 'erode', 'kallakurichi', 'kancheepuram', 'kanchipuram', 'kanyakumari', 'karur', 'krishnagiri', 'madurai', 'mayiladuthurai', 'nagapattinam', 'namakkal', 'nilgiris', 'perambalur', 'pudukkottai', 'ramanathapuram', 'ranipet', 'salem', 'sivagangai', 'tenkasi', 'thanjavur', 'theni', 'thirupathur', 'tirupathur', 'tirupattur', 'thiruvallur', 'tiruvallur', 'thiruvarur', 'tiruvarur', 'thoothukudi', 'tuticorin', 'tiruchirappalli', 'trichy', 'tirunelveli', 'tiruppur', 'tirupur', 'tiruvannamalai', 'vellore', 'viluppuram', 'villupuram', 'virudhunagar', 'pondicherry', 'puducherry', 'karaikal']);
+
+/**
+ * Looks at the VALUES of the columns the header names did not explain. A column whose cells are mostly district names becomes
+ * District; a column of 10-digit phone numbers becomes Mobile (even if its header is "Contact", which is otherwise Contact Person).
+ */
+export function refineByContent(mapping: Record<string, MapTarget>, headers: string[], rows: Record<string, string>[]): Record<string, MapTarget> {
+  const out = { ...mapping };
+  const sample = rows.slice(0, 50);
+  if (!sample.length) return out;
+  const has = (t: MappableField) => Object.values(out).includes(t);
+  const share = (h: string, test: (v: string) => boolean) => {
+    const vals = sample.map((r) => String(r[h] ?? '').trim()).filter(Boolean);
+    return vals.length ? vals.filter(test).length / vals.length : 0;
+  };
+  const free = (h: string) => out[h] === 'extra' || out[h] === 'ignore';
+  if (!has('district')) {
+    const h = headers.find((c) => free(c) && share(c, (v) => TN_DISTRICTS.has(norm(v))) >= 0.6);
+    if (h) out[h] = 'district';
+  }
+  if (!has('mobile')) {
+    const isPhone = (v: string) => normalisePhone(v.replace(/\.0+$/, '')).primary !== undefined;
+    const h = headers.find((c) => (free(c) || out[c] === 'contactPerson') && share(c, isPhone) >= 0.6);
+    if (h) out[h] = 'mobile';
+  }
   return out;
 }
 

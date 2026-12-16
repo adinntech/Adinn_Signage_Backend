@@ -48,6 +48,17 @@ const rateConfigSchema = new Schema(
     /** Odometer distance above this in one trip is flagged for review. */
     maxTripKm: { type: Number, required: true, min: 1 },
     stayRule: { type: String, enum: STAY_RULES },
+    bikeMaxKm: { type: Number, min: 1 },
+    bikeKmBasis: { type: String, enum: ['ONE_WAY', 'DAY_TOTAL'] },
+    foodMode: { type: String, enum: ['MEAL_WINDOWS', 'DAILY_FLAT'] },
+    foodFlatPerDay: { type: Number, min: 0 },
+    receiptRequiredModes: [String],
+    workStart: String,
+    workEnd: String,
+    minutesPerShop: { type: Number, min: 15 },
+    avgSpeedKmph: { type: Number, min: 5 },
+    localBusPerDay: { type: Number, min: 0 },
+    busHomeLocalPerTrip: { type: Number, min: 0 },
     // Policy fields (all optional so versions saved before this change stay valid).
     longDistanceWarnKm: { type: Number, min: 0 },
     transportModes: [String],

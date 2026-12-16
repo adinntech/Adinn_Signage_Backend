@@ -5,6 +5,9 @@ import { assertProjectAccess } from '../../common/project-access';
 import { actorOf } from '../../common/query';
 import * as svc from './costing.service';
 import * as approval from './planApproval.service';
+import * as tracking from './approverTracking.service';
+import { exportPdf } from '../recce-review/recceReview.export';
+import { reportQuery } from '../recce-review/recceReview.report';
 
 const pid = (r: { params: Record<string, unknown> }) => String(r.params.projectId);
 const scopeProj = asyncHandler(async (req, _res, next) => {
@@ -33,6 +36,9 @@ costRouter.post(`${P}/edit-shops`, ...write, asyncHandler(async (req, res) => ok
 costRouter.post(`${P}/choose`, ...write, asyncHandler(async (req, res) => ok(res, await svc.chooseArea(pid(req), svc.chooseBody.parse(req.body), actorOf(req)))));
 costRouter.put(P, ...write, asyncHandler(async (req, res) => ok(res, await svc.saveLegs(pid(req), svc.legsBody.parse(req.body), actorOf(req)))));
 costRouter.put(`${P}/legs/:key/trip`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editLegTrip(pid(req), String(req.params.key), svc.tripBody.parse(req.body), actorOf(req)))));
+costRouter.post(`${P}/legs/:key/split-preview`, ...write, asyncHandler(async (req, res) => ok(res, await svc.splitPreview(pid(req), String(req.params.key), svc.splitPreviewBody.parse(req.body)))));
+costRouter.get(`${P}/legs/:key/options`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legOptions(pid(req), String(req.params.key), svc.legOptionsQuery.parse(req.query)))));
+costRouter.post(`${P}/split-to-vendor`, ...write, asyncHandler(async (req, res) => ok(res, await svc.splitShareToVendor(pid(req), svc.splitShareBody.parse(req.body), actorOf(req)))));
 costRouter.get(`${P}/legs/:key/map-links`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legMapLinks(pid(req), String(req.params.key)))));
 costRouter.post(`${P}/legs/:key/route`, ...write, asyncHandler(async (req, res) => ok(res, await svc.routeLeg(pid(req), String(req.params.key), actorOf(req)))));
 // Send for Approval: every plan now goes to the Operation Head (CMD for in-house amounts above the limit), one version per send.
@@ -41,14 +47,48 @@ costRouter.post(`${P}/submit`, ...write, asyncHandler(async (req, res) => ok(res
 const approver = [authenticate, requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd')];
 costRouter.get('/plan-approvals', ...approver, asyncHandler(async (req, res) => ok(res, await approval.approvalQueue(approval.queueQuery.parse(req.query)))));
 costRouter.get('/plan-approvals/summary', ...approver, asyncHandler(async (_req, res) => ok(res, await approval.approvalSummary())));
+// Project Tracking (Operation Head / CMD, read only): every project's latest plan, money, bills and progress.
+costRouter.get('/approver-tracking', ...approver, asyncHandler(async (_req, res) => ok(res, await tracking.trackingOverview())));
+costRouter.get('/approver-tracking/projects/:projectId', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingProject(pid(req)))));
+// Project Tracking files (read only, private streams): rate card PDF, the phone's report PDF of a shop version, the recce report.
+const sendPdf = (res: import('express').Response, out: { stream: NodeJS.ReadableStream; header: string; size?: number | undefined }) => {
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', out.header);
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  if (out.size) res.setHeader('Content-Length', String(out.size));
+  out.stream.pipe(res);
+};
+costRouter.get('/approver-tracking/projects/:projectId/rate-card', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingRateCard(pid(req)))));
+costRouter.get('/approver-tracking/projects/:projectId/rate-card/:revision/pdf', ...approver, asyncHandler(async (req, res) => sendPdf(res, await tracking.trackingRateCardPdf(pid(req), Number(req.params.revision), reportQuery.parse(req.query).disposition))));
+costRouter.get('/approver-tracking/projects/:projectId/reports/:submissionId/:reportId', ...approver, asyncHandler(async (req, res) => sendPdf(res, await tracking.trackingReportFile(pid(req), String(req.params.submissionId), String(req.params.reportId), reportQuery.parse(req.query).disposition))));
+// The Recce Tracking PDF (all shops, front photo). Its reader allows the review roles only; the Signage Head / CMD read every
+// project anyway, so it is built as the Management view (read only, nothing is changed).
+costRouter.get('/approver-tracking/projects/:projectId/export/pdf', ...approver, asyncHandler(async (req, res) => {
+  const file = await exportPdf({ ...actorOf(req), role: 'MANAGEMENT' }, pid(req));
+  res.setHeader('Content-Type', file.contentType);
+  res.setHeader('Content-Disposition', `attachment; filename="${file.name}"`);
+  res.setHeader('Cache-Control', 'no-store');
+  res.send(file.buffer);
+}));
+costRouter.get('/approver-tracking/projects/:projectId/flow', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingFlow(pid(req)))));
+costRouter.get('/approver-tracking/projects/:projectId/records', ...approver, asyncHandler(async (req, res) => ok(res, await tracking.trackingRecords(pid(req)))));
 costRouter.get(`${P}/vendor-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.vendorWorkload(pid(req)))));
+costRouter.get(`${P}/inhouse-workload`, ...read, asyncHandler(async (req, res) => ok(res, await approval.inhouseWorkload(pid(req)))));
 costRouter.get(`${P}/approval`, ...read, asyncHandler(async (req, res) => ok(res, await approval.getApproval(pid(req)))));
 costRouter.post(`${P}/approval/head`, authenticate, requirePermission('inhouse:approve-head'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.headDecision(pid(req), approval.headBody.parse(req.body ?? {}), actorOf(req)))));
+costRouter.post(`${P}/approval/head/bulk`, authenticate, requirePermission('inhouse:approve-head'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.headBulk(pid(req), approval.bulkBody.parse(req.body ?? {}), actorOf(req)))));
+costRouter.post(`${P}/approval/cmd/bulk`, authenticate, requirePermission('inhouse:approve-cmd'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.cmdBulk(pid(req), approval.bulkBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/approval/cmd`, authenticate, requirePermission('inhouse:approve-cmd'), scopeProj, asyncHandler(async (req, res) => ok(res, await approval.cmdDecision(pid(req), approval.cmdBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/road-path`, ...read, asyncHandler(async (req, res) => ok(res, await svc.roadPath(pid(req), svc.roadPathBody.parse(req.body)))));
 costRouter.post(`${P}/submit`, ...write, asyncHandler(async (req, res) => ok(res, await svc.submitPlan(pid(req), svc.submitBody.parse(req.body ?? {}), actorOf(req)))));
 costRouter.post(`${P}/decide`, authenticate, requirePermission('finance:manage'), scopeProj, asyncHandler(async (req, res) => ok(res, await svc.decideApproval(pid(req), svc.decideBody.parse(req.body), actorOf(req)))));
-costRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignPlan(pid(req), actorOf(req)))));
+costRouter.post(`${P}/assign`, ...write, asyncHandler(async (req, res) => {
+  const r = await svc.assignPlan(pid(req), actorOf(req));
+  // Operation Head flow: the same click also puts the approved shops on the approved person's / vendor's phone.
+  const auto = await svc.autoAssignApproved(pid(req), actorOf(req));
+  ok(res, auto?.given ? { ...r, ...(await svc.getPlan(pid(req))) } : r);
+}));
 costRouter.get(`${P}/logins`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legLogins(pid(req)))));
 costRouter.post(`${P}/assign-logins`, ...write, asyncHandler(async (req, res) => ok(res, await svc.assignLogins(pid(req), svc.loginsBody.parse(req.body), actorOf(req)))));
 // Re-works each in-house person's suspense from the shops they hold now (same thing that runs after every allocation).

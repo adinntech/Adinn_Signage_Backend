@@ -27,6 +27,9 @@ const legSchema = new Schema(
     district: String,
     shops: { type: Number, required: true, min: 1 },
     distanceKm: { type: Number, default: 0 },
+    firstShopKm: { type: Number, min: 0 },
+    /** Road km from the chosen vendor's place to the shops (the far price applies from the Admin far distance). */
+    vendorKm: { type: Number, min: 0 },
     routeKm: Number,
     deadline: String, // yyyy-mm-dd, the date the recce must be done by
     channel: { type: String, enum: CHANNELS },
@@ -48,6 +51,8 @@ const legSchema = new Schema(
     transport: { type: String, enum: ['BIKE', 'BUS'] },
     busClass: { type: String, enum: ['NORMAL', 'DELUXE', 'SUPERFAST'] },
     transportReason: String,
+    /** One-way bus fare per seat fixed by a person (with transportReason). Wins over the fare master and the distance table. */
+    busFareOverride: Number,
     /** true = stay allowed although the shop count is below the rule, false = stay refused although allowed; blank = follow the rule. */
     stayOverride: Boolean,
     stayReason: String,
@@ -55,6 +60,8 @@ const legSchema = new Schema(
     stayAmountOverride: Number,
     /** The trip dates were given by Operations (the recce schedule or an edit): food and stay follow the Recce cost rate settings. */
     scheduled: { type: Boolean, default: false },
+    /** Split off (2026-12-12): the rejected in-house line (`IN_HOUSE:<area>:<user>`) whose shops became this vendor area. */
+    splitFrom: String,
   },
   { _id: false },
 );

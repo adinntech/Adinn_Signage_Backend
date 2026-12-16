@@ -12,6 +12,7 @@ const googleOn = () => !!env.GOOGLE_MAPS_API_KEY;
 export interface GeocodeHit extends LatLng { quality: 'ADDRESS' | 'AREA' | 'PINCODE' }
 export interface GeocodeQuery { /** The shop's name. With it, Google Places is asked too (the way the Google Maps search box finds a shop by name). */ name?: string | undefined; address?: string | undefined; area?: string | undefined; district?: string | undefined; pincode?: string | undefined }
 
+const key = (s?: string) => (s ?? '').toLowerCase().replace(/[^a-z0-9]/g, '');
 const clean = (s?: string) => (s ?? '').replace(/\s+/g, ' ').replace(/[,\s]+$/, '').trim();
 // Tamil Nadu and the neighbouring states sit well inside this box; a hit outside India is a wrong match.
 const inIndia = (p: LatLng) => p.lat >= 6 && p.lat <= 37.5 && p.lng >= 68 && p.lng <= 98;
@@ -56,13 +57,13 @@ export async function googlePin(address: string): Promise<{ lat: number; lng: nu
  * Limited, Factory"), which the address Geocoding API cannot do. Needs Places API (New) on the key. Null when there is no key,
  * no match, or Google refuses (the caller then falls back to address geocoding).
  */
-export async function googlePlace(text: string): Promise<{ lat: number; lng: number; name: string; address: string } | null> {
+export async function googlePlace(text: string, near?: { at: LatLng; radiusKm: number }): Promise<{ lat: number; lng: number; name: string; address: string } | null> {
   if (!googleOn() || !text.trim()) return null;
   try {
     const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': env.GOOGLE_MAPS_API_KEY, 'X-Goog-FieldMask': 'places.displayName,places.formattedAddress,places.location' },
-      body: JSON.stringify({ textQuery: text.trim(), regionCode: 'IN', languageCode: 'en', maxResultCount: 1 }),
+      body: JSON.stringify({ textQuery: text.trim(), regionCode: 'IN', languageCode: 'en', maxResultCount: 1, ...(near ? { locationBias: { circle: { center: { latitude: near.at.lat, longitude: near.at.lng }, radius: Math.min(50000, near.radiusKm * 1000) } } } : {}) }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!res.ok) return null;
@@ -93,27 +94,66 @@ const PLACE_SAME_AREA_KM = 30;
  * the written address, then the area, then the pincode. Says how exact the match is.
  */
 export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = async () => undefined): Promise<GeocodeHit | null> {
-  const byAddress = await geocodeByAddress(q, pause);
+  const anchor = await anchorOf(q);
+  const byAddress = await geocodeByAddress(q, pause, anchor);
   if (!googleOn() || !clean(q.name)) return byAddress;
   // The address lookup can land on a wrong building that has a similar street number; the shop's own Google listing is the true pin.
-  const place = await googlePlace([clean(q.name), clean(q.address), clean(q.area), clean(q.district), clean(q.pincode), 'India'].filter(Boolean).join(', '));
-  if (!place) return byAddress;
-  if (byAddress && haversineKm(place, byAddress) > PLACE_SAME_AREA_KM) return byAddress;
+  // The search is biased to the shop's pincode / district, and a listing outside that area is a same-named business elsewhere.
+  const place = await googlePlace([clean(q.name), clean(q.address), clean(q.area), clean(q.district), clean(q.pincode), 'India'].filter(Boolean).join(', '), anchor ? { at: anchor.at, radiusKm: anchor.km } : undefined);
+  if (!place || (anchor && !withinAnchor(place, anchor))) return byAddress;
+  if (byAddress && byAddress.quality === 'ADDRESS' && haversineKm(place, byAddress) > PLACE_SAME_AREA_KM) return byAddress;
   return { lat: place.lat, lng: place.lng, quality: 'ADDRESS' };
 }
 
-async function geocodeByAddress(q: GeocodeQuery, pause: () => Promise<void>): Promise<GeocodeHit | null> {
+/** The area a shop must lie in: around its pincode when it has one, else around its district. Used to reject a wrong match far away. */
+interface Anchor { at: LatLng; km: number }
+/** A pincode covers a few villages; an exact-looking pin further than this from its centre is a same-named street elsewhere. */
+const PINCODE_ANCHOR_KM = 15;
+/**
+ * True when a saved pin lies outside the shop's own pincode (or, without one, district) area, so it is a wrong match and must be
+ * looked up again. False when it fits, or when nothing can tell (no Google key, no pincode / district, lookup failed).
+ */
+export async function pinLooksWrong(q: GeocodeQuery, p: LatLng): Promise<boolean> {
+  const a = await anchorOf(q);
+  return !!a && !withinAnchor(p, a);
+}
+const withinAnchor = (p: LatLng, a: Anchor) => haversineKm(p, a.at) <= a.km;
+const anchorCache = new Map<string, Anchor | null>();
+async function anchorOf(q: GeocodeQuery): Promise<Anchor | null> {
+  if (!googleOn()) return null;
+  const pin = clean(q.pincode);
+  const district = clean(q.district);
+  const pick = /^\d{6}$/.test(pin) ? { key: `pin:${pin}`, text: `${pin}, India`, km: PINCODE_ANCHOR_KM } : district ? { key: `dist:${district.toLowerCase()}`, text: `${district}, Tamil Nadu, India`, km: 70 } : null;
+  if (!pick) return null;
+  if (anchorCache.has(pick.key)) return anchorCache.get(pick.key) ?? null;
+  try {
+    const g = await googleSearch(pick.text);
+    const a = g ? { at: { lat: g.lat, lng: g.lng }, km: pick.km } : null;
+    anchorCache.set(pick.key, a);
+    return a;
+  } catch { return null; }
+}
+
+async function geocodeByAddress(q: GeocodeQuery, pause: () => Promise<void>, anchor: Anchor | null = null): Promise<GeocodeHit | null> {
   if (!googleOn() && !env.geocoderUrl) return null;
   const district = clean(q.district);
   const tries: { text: string; quality: GeocodeHit['quality'] }[] = [];
   if (clean(q.address)) tries.push({ text: [clean(q.address), clean(q.area), district, clean(q.pincode), 'India'].filter(Boolean).join(', '), quality: 'ADDRESS' });
   if (clean(q.area)) tries.push({ text: [clean(q.area), district, 'Tamil Nadu', 'India'].filter(Boolean).join(', '), quality: 'AREA' });
+  // No exact match: the village / town named in the address itself (last line first), so the pin lands on that place rather than a
+  // same-named street elsewhere. Door numbers, streets, the district and the state are skipped; the anchor still rejects a far match.
+  for (const seg of clean(q.address).split(',').map(clean).reverse().slice(0, 4)) {
+    if (!seg || /\d/.test(seg) || key(seg) === key(district) || /^(tamil\s*nadu|india)$/i.test(seg) || /\b(road|street|st|lane|nagar|colony|main)\b/i.test(seg) || seg === clean(q.area)) continue;
+    tries.push({ text: [seg, district, 'Tamil Nadu', 'India'].filter(Boolean).join(', '), quality: 'AREA' });
+  }
   if (/^\d{6}$/.test(clean(q.pincode))) tries.push({ text: `${clean(q.pincode)}, India`, quality: 'PINCODE' });
   // Last resort so a shop never stays off the map: the district itself (travel is then counted to the district town).
   if (district) tries.push({ text: `${district}, Tamil Nadu, India`, quality: 'AREA' });
   for (const t of tries) {
     if (googleOn()) {
       const g = await googleSearch(t.text);
+      // A match outside the shop's own pincode / district is a same-named street elsewhere: try the next, looser lookup instead.
+      if (g && anchor && t.quality !== 'PINCODE' && !withinAnchor(g, anchor)) { await pause(); continue; }
       // Google says how exact it was; a loose match for a full address is only as good as the area.
       if (g) return { lat: g.lat, lng: g.lng, quality: t.quality === 'ADDRESS' && !g.exact ? (g.postal ? 'PINCODE' : 'AREA') : t.quality };
     } else {

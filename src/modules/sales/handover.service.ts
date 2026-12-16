@@ -6,7 +6,7 @@ import { type Actor } from '../../common/query';
 import { recordAudit } from '../audit/audit.service';
 import { Client } from '../clients/client.model';
 import { saveContactBook } from '../clients/clientContactBook';
-import { clientNameOf, clientOf, CONTACT_PERSON_GAP, contactPersonGaps, contactPersonsOf, pointOfContact } from '../clients/clientDetails';
+import { clientContactsComplete, clientNameOf, clientOf, CONTACT_PERSON_GAP, contactPersonGaps, contactPersonsOf, pointOfContact } from '../clients/clientDetails';
 import { discardStoredFiles, eraseStoredFile, readStoredFile, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
 import type { StoredFile } from '../files/storedFile.schema';
 import { notify } from '../notifications/notification.service';
@@ -308,7 +308,8 @@ export async function setOrderContacts(id: string, contacts: OrderContact[], act
   const o = await liveOrder(id);
   assertEditable(o, actor);
   // Only while the client itself has no contact persons (Zoho's are used then, and this section is hidden).
-  if ((await clientOf(o))?.contacts?.length) throw AppError.conflict('This client already has contact persons in Zoho; they are used for this order.');
+  // (2026-12-14: also when none of Zoho's contacts has a mobile number: the mobile is entered for this order.)
+  if (clientContactsComplete(await clientOf(o))) throw AppError.conflict('This client already has contact persons in Zoho; they are used for this order.');
   await handoverRoute(o);
   const line = (k: ContactLike) => [k.name, k.designation, k.phone, k.email, k.isPrimary ? 'primary' : null].filter(Boolean).join(' · ');
   const before = (o.orderContacts ?? []).map(line);

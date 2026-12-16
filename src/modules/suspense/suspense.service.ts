@@ -406,9 +406,10 @@ export async function createAllocation(i: { projectId: string; userId: string; l
 /** Made from the estimated cost: marked auto, or (older records, made before the mark existed) first history note says so. */
 const isAuto = (r: { auto?: boolean | null; history?: { note?: string | null }[] }) => !!r.auto || r.history?.[0]?.note === 'Estimated recce cost';
 
-export async function syncLegSuspense(i: { projectId: string; legKey: string; legName: string; legShops: number; estimatedRupees: number; holders: { userId: string; shops: number }[]; actor: Actor }) {
+export async function syncLegSuspense(i: { projectId: string; legKey: string; legName: string; legShops: number; estimatedRupees: number; holders: { userId: string; shops: number; /** Rupees: the person's own approved amount (split area); else the shop share. */ amount?: number }[]; actor: Actor }) {
   const records = await Suspense.find({ project: i.projectId, legKey: i.legKey, status: { $in: ['PENDING_ISSUE', 'ISSUED'] } });
   const want = new Map(i.holders.filter((h) => h.shops > 0).map((h) => [h.userId, h.shops]));
+  const ownAmount = new Map(i.holders.filter((h) => h.amount != null).map((h) => [h.userId, h.amount as number]));
   const touched = new Set<string>();
   // A person who no longer holds any shop of this area loses the amount (unless typed, or already settled/returned).
   for (const r of records) {
@@ -419,7 +420,7 @@ export async function syncLegSuspense(i: { projectId: string; legKey: string; le
   for (const [userId, shops] of want) {
     if (records.some((r) => String(r.user) === userId && !isAuto(r))) continue; // a typed amount stays as typed
     // Each holder shows their share: estimated cost x their shops / the area's shops.
-    const paise = toPaise(i.legShops > 0 ? (i.estimatedRupees * shops) / i.legShops : i.estimatedRupees);
+    const paise = toPaise(ownAmount.get(userId) ?? (i.legShops > 0 ? (i.estimatedRupees * shops) / i.legShops : i.estimatedRupees));
     const mine = records.find((r) => String(r.user) === userId && isAuto(r) && r.settledPaise === 0 && r.returnedPaise === 0);
     if (mine) {
       if (mine.shopCount !== shops || mine.amountPaise !== paise) {
