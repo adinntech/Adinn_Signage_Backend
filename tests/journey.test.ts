@@ -12,7 +12,7 @@ const as = (r: string) => ({ Authorization: `Bearer ${tokens[r]}` });
 const api = () => request(app);
 let seq = 0;
 const day = (n: number) => new Date(Date.now() + n * 86_400_000);
-type Stage = { key: string; state: string; overdue: boolean; assignee: string | null; pendingActions: string[]; waitingOn: string[]; notes: { text: string }[]; detail: string | null };
+type Stage = { key: string; state: string; overdue: boolean; assignee: string | null; pendingActions: string[]; waitingOn: string[]; notes: { text: string }[]; detail: string | null; comments?: { id: string; text: string; author: string }[] };
 
 const make = async (over: Record<string, unknown> = {}, withOrder = true) => {
   const { Client } = await import('../src/modules/clients/client.model');
@@ -68,7 +68,7 @@ describe('project journey (admin monitoring)', () => {
     await change(project._id, 'RECCE_ASSIGNED', 'PLANNING', day(-5));
     await change(project._id, 'PLANNING', 'IN_PROGRESS', day(-2), 'Dealer visits booked');
     const { CodeRequest } = await import('../src/modules/codeRequests/codeRequest.model');
-    await CodeRequest.create({ order: order!._id, client: order!.client, kind: 'CLIENT_CODE', status: 'CONFIRMED', active: true, confirmedCode: 'CLI-J001', confirmedAt: day(-8), sentAt: day(-9) });
+    await CodeRequest.create({ order: order!._id, client: order!.client ?? undefined, kind: 'CLIENT_CODE', status: 'CONFIRMED', active: true, confirmedCode: 'CLI-J001', confirmedAt: day(-8), sentAt: day(-9) });
     const j = await journey(project._id);
     const st = byKey(j.stages);
     expect(j.stages.map((s: Stage) => s.key)).toEqual(['HANDOVER', 'CLIENT_CODE', 'PROJECT_CODE', 'RECCE_ASSIGNED', 'PLANNING', 'FIELD_RECCE', 'CLIENT_APPROVAL', 'COMPLETED']);
@@ -89,7 +89,7 @@ describe('project journey (admin monitoring)', () => {
   it('shows a pending client code and flags overdue work', async () => {
     const { project, order } = await make({ status: 'RECCE_ASSIGNED', targetDate: day(-2) });
     const { CodeRequest } = await import('../src/modules/codeRequests/codeRequest.model');
-    await CodeRequest.create({ order: order!._id, client: order!.client, kind: 'CLIENT_CODE', status: 'PENDING_CONFIRMATION', active: true, sentAt: day(-6) });
+    await CodeRequest.create({ order: order!._id, client: order!.client ?? undefined, kind: 'CLIENT_CODE', status: 'PENDING_CONFIRMATION', active: true, sentAt: day(-6) });
     const j = await journey(project._id, 'ADMIN');
     const st = byKey(j.stages);
     expect(st.CLIENT_CODE!.state).toBe('IN_PROGRESS');
@@ -128,7 +128,7 @@ describe('project journey (admin monitoring)', () => {
 describe('stage comments', () => {
   it('lets Management comment on a stage, shows it newest first, and only the author or Super Admin removes it', async () => {
     const { project } = await make();
-    const post = (role: string, body: unknown) => api().post(`/api/v1/journey/projects/${project._id}/comments`).set(as(role)).send(body);
+    const post = (role: string, body: object) => api().post(`/api/v1/journey/projects/${project._id}/comments`).set(as(role)).send(body);
     expect((await post('BD', { stage: 'PLANNING', body: 'x' })).status).toBe(403);
     expect((await post('MGMT', { stage: 'NOPE', body: 'x' })).status).toBe(422);
     expect((await post('MGMT', { stage: 'PLANNING', body: '   ' })).status).toBe(422);

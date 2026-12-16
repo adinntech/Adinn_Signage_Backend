@@ -77,7 +77,7 @@ describe('Spaces files of a directly deleted project', () => {
     const { setStorageForTests } = await import('../src/modules/files/storage');
     stopWatching?.(); // the previous test's watcher would erase the same files a second time
     const removed: string[] = [];
-    setStorageForTests({ type: 'space', put: async () => undefined, remove: async (k: string) => void removed.push(k), signedUrl: async () => 'x', stream: async () => { throw new Error('unused'); } });
+    setStorageForTests({ type: 'space', put: async () => undefined, remove: async (k: string) => void removed.push(k), signedUrl: async () => 'x', stream: async () => { throw new Error('unused'); }, get: async () => { throw new Error('unused'); } });
     try {
       const projects = mongoose.connection.collection('projects');
       const id = new mongoose.Types.ObjectId();

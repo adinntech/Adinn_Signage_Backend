@@ -227,12 +227,14 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const todo: PlanItem[] = [];
   for (const i of items) if (!(await InhouseAllowanceRequest.exists({ idempotencyKey: cmdKey(projectId, i) }))) todo.push(i);
   if (!todo.length) return null;
+  // Every line here has a person (filtered above); the list keeps only real ids for the queries.
+  const employees = todo.flatMap((i) => (i.employee ? [i.employee] : []));
   const [project, plan, by, users, profiles, routing] = await Promise.all([
     Project.findById(projectId).select('code name assignedTo').lean(),
     CostPlan.findOne({ project: projectId }).select('requestedBy').lean(),
     User.findById(actor.id).select('name').lean(),
-    User.find({ _id: { $in: todo.map((i) => i.employee) } }).select('name employeeId').lean(),
-    InhouseProfile.find({ user: { $in: todo.map((i) => i.employee) } }).lean(),
+    User.find({ _id: { $in: employees } }).select('name employeeId').lean(),
+    InhouseProfile.find({ user: { $in: employees } }).lean(),
     routingOf('INHOUSE_ALLOWANCE'),
   ]);
   if (!project) return null;

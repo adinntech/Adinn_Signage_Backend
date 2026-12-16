@@ -28,7 +28,7 @@ export async function sessionStatus(userId: string, site: SiteRef): Promise<{ ac
   let rec = await sessionOf(userId, site);
   if (rec?.lifecycle === 'COMPLETED') {
     // A rework or a new shop may have reopened it since: recalculate before answering.
-    const { reconcileFor } = await import('./lifecycle.service');
+    const { reconcileFor } = await import('./lifecycle.service.js');
     await reconcileFor(userId, String(site.project), site.channel as 'VENDOR' | 'IN_HOUSE');
     rec = await sessionOf(userId, site);
   }
@@ -77,7 +77,7 @@ export async function claimUnassignedSite(actor: Actor, site: SiteRef & { vendor
   }
   (site as { assignedTo?: unknown }).assignedTo = new Types.ObjectId(actor.id);
   if (lifecycleOn()) {
-    const { reconcileFor } = await import('./lifecycle.service');
+    const { reconcileFor } = await import('./lifecycle.service.js');
     await reconcileFor(actor.id, String(site.project), 'VENDOR').catch(() => undefined);
   }
 }

@@ -6,6 +6,7 @@ import { MongoMemoryServer } from 'mongodb-memory-server';
 import request from 'supertest';
 import type { Express } from 'express';
 import type { OutgoingMail } from '../src/modules/notifications/mail.service';
+import type { CostRates } from '../src/modules/costing/costing.calc';
 
 let mongod: MongoMemoryServer;
 let app: Express;
@@ -122,8 +123,10 @@ describe('vendor price management', () => {
     const { VendorPrice } = await import('../src/modules/vendors/vendorPrice.model');
     await VendorPrice.create({ zohoContactId: '777000000000111', vendorNo: '12600', name: 'Price Test Signs', zohoStatus: 'active' });
     // A cost above the company rate waits for approval (tests/vendor-rate-approval.test.ts); this test is about storing, so the rate is set high.
-    await (await import('../src/modules/costing/costing.model')).CostPolicy.create({ key: 'default', vendorRatePerShop: 1000, vendorFarRatePerShop: 1500 });
-    const put = (b: unknown) => api().put('/api/v1/vendors/zoho-directory/777000000000111/price').set(as('OPS')).send(b);
+    // The rate fields come from DEFAULT_RATES at run time (costing.model ratesShape), so they are typed from CostRates here.
+    const highRates: Pick<CostRates, 'vendorRatePerShop' | 'vendorFarRatePerShop'> = { vendorRatePerShop: 1000, vendorFarRatePerShop: 1500 };
+    await (await import('../src/modules/costing/costing.model')).CostPolicy.create({ key: 'default', ...highRates });
+    const put = (b: object) => api().put('/api/v1/vendors/zoho-directory/777000000000111/price').set(as('OPS')).send(b);
     expect((await put({ ratePerShop: 320, farRatePerShop: 280 })).status).toBe(400); // far cannot be below normal
     // skills come from the list: an unknown one is refused until it is added
     expect((await put({ ratePerShop: 320, farRatePerShop: 380, skills: ['Flex printing'] })).status).toBe(422);

@@ -98,7 +98,14 @@ afterAll(async () => {
 describe('one board sent back while the others still wait', () => {
   let Notification: typeof import('../src/modules/notifications/notification.model').Notification;
   let RecceSubmission: typeof import('../src/modules/recce-review/recceReview.model').RecceSubmission;
-  const rework = (d: { reworks: { status: string }[] }) => d.reworks.filter((r) => r.status === 'OPEN');
+  type OpenRework = { id: string; status: string; instructions: string; items: { photo: string; type: string }[] };
+  const rework = (d: { reworks: OpenRework[] }) => d.reworks.filter((r) => r.status === 'OPEN');
+  /** The first request; fails clearly when there is none (the length is asserted just before). */
+  const firstOf = (list: OpenRework[]) => {
+    const r = list[0];
+    if (!r) throw new Error('Expected an open rework request');
+    return r;
+  };
   beforeAll(async () => {
     ({ Notification } = await import('../src/modules/notifications/notification.model'));
     ({ RecceSubmission } = await import('../src/modules/recce-review/recceReview.model'));
@@ -123,14 +130,14 @@ describe('one board sent back while the others still wait', () => {
     const open = rework(d);
     expect(open).toHaveLength(1);
     expect(open[0]).toMatchObject({ versionNo: 1, stage: 'CS', status: 'OPEN' });
-    expect(open[0].instructions).toContain('Wrong angle: this new wrong');
-    expect(open[0].items).toHaveLength(1);
-    expect(open[0].items[0]).toMatchObject({ photo: photoOf['b1-u1'], type: 'REPLACE_PHOTO' });
+    expect(firstOf(open).instructions).toContain('Wrong angle: this new wrong');
+    expect(firstOf(open).items).toHaveLength(1);
+    expect(firstOf(open).items[0]).toMatchObject({ photo: photoOf['b1-u1'], type: 'REPLACE_PHOTO' });
     const flagged = (d.photos as { id: string; review: { status: string; openRework: { note: string } | null } }[]).filter((p) => p.review.status === 'REWORK_REQUIRED');
     expect(flagged.map((p) => p.id)).toEqual([photoOf['b1-u1']]); // only the exact rejected photo
     expect(flagged[0]!.review.openRework!.note).toContain('Wrong angle');
     // the id is stable: another refresh is the same request, never a "new" one
-    expect(rework(await detail())[0].id).toBe(open[0].id);
+    expect(firstOf(rework(await detail())).id).toBe(firstOf(open).id);
 
     const notes = await Notification.find({ recipient: ids.va, title: 'Rework required' }).lean();
     expect(notes).toHaveLength(1);
@@ -160,7 +167,7 @@ describe('one board sent back while the others still wait', () => {
     expect(['SUBMITTED', 'UNDER_REVIEW']).toContain(d.rawStatus);
     const open = rework(d);
     expect(open).toHaveLength(1);
-    expect((open[0].items as { photo: string }[]).map((i) => i.photo).sort()).toEqual([photoOf['b1-u1']!, photoOf['b2-u1']!].sort());
+    expect(firstOf(open).items.map((i) => i.photo).sort()).toEqual([photoOf['b1-u1']!, photoOf['b2-u1']!].sort());
     const flagged = (d.photos as { id: string; review: { status: string } }[]).filter((p) => p.review.status === 'REWORK_REQUIRED').map((p) => p.id).sort();
     expect(flagged).toEqual([photoOf['b1-u1']!, photoOf['b2-u1']!].sort());
     expect(await Notification.countDocuments({ recipient: ids.va, title: 'Rework required' })).toBe(2);
@@ -176,7 +183,7 @@ describe('one board sent back while the others still wait', () => {
     expect(d.editable).toBe(false); // named photo rework: only the rejected items may be corrected (2026-12-09)
     expect(d.correction.targets.length).toBeGreaterThan(0);
     expect(rework(d)).toHaveLength(1);
-    expect(rework(d)[0].id).toBe(String(sub!.reworks![0]!._id));
+    expect(firstOf(rework(d)).id).toBe(String(sub!.reworks![0]!._id));
     expect(await Notification.countDocuments({ recipient: ids.va, kind: 'RECCE_REVIEWED' })).toBeGreaterThanOrEqual(3);
   });
 

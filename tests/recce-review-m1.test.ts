@@ -4,6 +4,8 @@ import request from 'supertest';
 import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
+import type { Role } from '../src/modules/roles/roles';
+import type { Types } from 'mongoose';
 
 /**
  * Mobile field recce flow (2026-11-21): six GPS-tagged photos, board items, installation feasibility, version history and compare.
@@ -17,6 +19,12 @@ const tokens: Record<string, string> = {};
 const as = (k: string) => ({ Authorization: `Bearer ${tokens[k]}` });
 const api = () => request(app);
 const ids: Record<string, string> = {};
+/** A stored test id; fails loudly when the setup did not create it. */
+const idOf = (key: string): string => {
+  const id = ids[key];
+  if (!id) throw new Error(`Test setup did not create ${key}`);
+  return id;
+};
 let RecceConfig: typeof import('../src/modules/recce-review/recceReview.model').RecceConfig;
 
 let n = 0;
@@ -32,7 +40,8 @@ const put = (who: string, siteId: string, body: Record<string, unknown>) => api(
 const submit = (who: string, siteId: string, key = `key-${Math.random().toString(36).slice(2)}-12345`) => api().post(`${base(siteId)}/submit`).set(as(who)).send({ idempotencyKey: key });
 const detail = async (who: string, siteId: string) => (await api().get(base(siteId)).set(as(who))).body.data;
 const answers = { ladderRequired: 'NO', scaffoldingRequired: 'NO', craneRequired: 'NO', hydraRequired: 'NO', manualInstallationPossible: 'YES' };
-const photoOf = (d: { photos: { id: string; category: string }[] }, category: string) => d.photos.find((p) => p.category === category)!;
+type PhotoView = { id: string; category: string; review: { status: string; openRework: { note: string; stage: string; stageLabel: string; requestedBy: string } | null } };
+const photoOf = (d: { photos: PhotoView[] }, category: string) => d.photos.find((p) => p.category === category)!;
 
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();
@@ -57,14 +66,14 @@ beforeAll(async () => {
   const a = await mk('VND-A');
   const b = await mk('VND-B');
   const passwordHash = await hashPassword('Passw0rd!x');
-  const users: [string, string, unknown?][] = [['VA', 'VENDOR', a._id], ['VB', 'VENDOR', b._id], ['OPS', 'OPERATIONS'], ['CS', 'CLIENT_SERVICING'], ['ADMIN', 'SUPER_ADMIN']];
+  const users: [string, Role, Types.ObjectId?][] = [['VA', 'VENDOR', a._id], ['VB', 'VENDOR', b._id], ['OPS', 'OPERATIONS'], ['CS', 'CLIENT_SERVICING'], ['ADMIN', 'SUPER_ADMIN']];
   for (const [key, role, vendorId] of users) {
     const u = await User.create({ name: key, email: `${key.toLowerCase()}@t.com`, role, passwordHash, ...(vendorId ? { vendorId } : {}) });
     ids[key] = String(u._id);
     tokens[key] = (await api().post('/api/v1/auth/login').send({ email: `${key.toLowerCase()}@t.com`, password: 'Passw0rd!x' })).body.data.accessToken;
   }
   const client = await Client.create({ name: 'Amul', code: 'AM' });
-  const p = await Project.create({ code: 'P-M1', name: 'Recce M1', client: client._id, status: 'IN_PROGRESS', assignedTo: ids.OPS, createdBy: ids.CS, requirementType: 'SHOP_DETAILS' });
+  const p = await Project.create({ code: 'P-M1', name: 'Recce M1', client: client._id, status: 'IN_PROGRESS', assignedTo: idOf('OPS'), createdBy: idOf('CS'), requirementType: 'SHOP_DETAILS' });
   const mkSite = (i: number, extra: Record<string, unknown>) => Site.create({ project: p._id, seq: i, siteCode: `P-M1-S${i}`, scenario: 'MEASUREMENT_REQUIRED', shopName: `Shop ${i}`, boardType: 'GSB Single Side', quantity: 1, width: 6, height: 4, district: 'Madurai', lat: 9.9, lng: 78.1, ...extra });
   ids.S1 = String((await mkSite(1, { channel: 'VENDOR', vendor: a._id }))._id);
   ids.S2 = String((await mkSite(2, { channel: 'VENDOR', vendor: b._id }))._id);
@@ -77,7 +86,7 @@ afterAll(async () => {
 
 describe('six photo categories and photo metadata', () => {
   it('accepts the six field categories with source and device, and reports GPS verification and who captured it', async () => {
-    const r = await upload('VA', ids.S1, [meta('SHOP_FRONT'), meta('SIDE_VIEW'), meta('LONG_SHOT'), meta('ANNOTATED_VIEW'), meta('LOCATION_VIEW'), meta('ACCESS_PATH'), meta('NAME_BOARD'), meta('ADDITIONAL', { lat: 0, lng: 0, source: 'GALLERY' })]);
+    const r = await upload('VA', idOf('S1'), [meta('SHOP_FRONT'), meta('SIDE_VIEW'), meta('LONG_SHOT'), meta('ANNOTATED_VIEW'), meta('LOCATION_VIEW'), meta('ACCESS_PATH'), meta('NAME_BOARD'), meta('ADDITIONAL', { lat: 0, lng: 0, source: 'GALLERY' })]);
     expect(r.status).toBe(201);
     const d = r.body.data;
     expect(d.photos).toHaveLength(8);
@@ -93,51 +102,51 @@ describe('six photo categories and photo metadata', () => {
     expect((front.review as { status: string }).status).toBe('PENDING');
     expect(d.status).toBe('READY_TO_SUBMIT');
     // Every photo needs a usable GPS to be submitted, so the 0,0 photo is removed again (the later tests submit this shop).
-    expect((await api().delete(`/api/v1/recce/shops/${ids.S1}/photos/${zero.id}`).set(as('VA'))).status).toBe(200);
+    expect((await api().delete(`/api/v1/recce/shops/${idOf('S1')}/photos/${zero.id}`).set(as('VA'))).status).toBe(200);
   });
   it('rejects an unknown category or source', async () => {
-    expect((await upload('VA', ids.S1, [meta('FRONT_VIEW')])).status).toBe(422);
-    expect((await upload('VA', ids.S1, [meta('SIDE_VIEW', { source: 'WEBCAM' })])).status).toBe(422);
+    expect((await upload('VA', idOf('S1'), [meta('FRONT_VIEW')])).status).toBe(422);
+    expect((await upload('VA', idOf('S1'), [meta('SIDE_VIEW', { source: 'WEBCAM' })])).status).toBe(422);
   });
 });
 
 describe('installation feasibility is required at submit', () => {
   it('blocks submit without installation and names the five fields', async () => {
-    const r = await submit('VA', ids.S1);
+    const r = await submit('VA', idOf('S1'));
     expect(r.status).toBe(400);
     for (const f of Object.keys(answers)) expect(r.body.error.message).toContain(f);
-    expect((await detail('VA', ids.S1)).installationPending).toHaveLength(5);
-    expect((await detail('VA', ids.S1)).installation.ladderRequired).toBe('NOT_ASSESSED'); // never read as NO
+    expect((await detail('VA', idOf('S1'))).installationPending).toHaveLength(5);
+    expect((await detail('VA', idOf('S1'))).installation.ladderRequired).toBe('NOT_ASSESSED'); // never read as NO
   });
   it('saves installation alone, validates it, and an answer left NOT_ASSESSED still blocks submit', async () => {
-    expect((await put('VA', ids.S1, { installation: { ladderRequired: 'MAYBE' } })).status).toBe(422);
-    expect((await put('VA', ids.S1, { installation: { installationHeightFt: 600 } })).status).toBe(422);
-    expect((await put('VA', ids.S1, { installation: { accessRestrictions: Array(11).fill('x') } })).status).toBe(422);
-    const ok = await put('VA', ids.S1, { installation: { ...answers, craneRequired: 'NOT_ASSESSED', electricalAccess: 'AVAILABLE', installationHeightFt: 18, accessRestrictions: ['Narrow lane'] } });
+    expect((await put('VA', idOf('S1'), { installation: { ladderRequired: 'MAYBE' } })).status).toBe(422);
+    expect((await put('VA', idOf('S1'), { installation: { installationHeightFt: 600 } })).status).toBe(422);
+    expect((await put('VA', idOf('S1'), { installation: { accessRestrictions: Array(11).fill('x') } })).status).toBe(422);
+    const ok = await put('VA', idOf('S1'), { installation: { ...answers, craneRequired: 'NOT_ASSESSED', electricalAccess: 'AVAILABLE', installationHeightFt: 18, accessRestrictions: ['Narrow lane'] } });
     expect(ok.status).toBe(200);
     expect(ok.body.data.installation.electricalAccess).toBe('AVAILABLE');
     expect(ok.body.data.installationPending).toEqual(['craneRequired']);
-    const r = await submit('VA', ids.S1);
+    const r = await submit('VA', idOf('S1'));
     expect(r.status).toBe(400);
     expect(r.body.error.message).toContain('craneRequired');
     expect(r.body.error.message).not.toContain('ladderRequired');
   });
   it('a later save keeps earlier answers (only sent fields change) and is logged', async () => {
-    const r = await put('VA', ids.S1, { installation: { craneRequired: 'NO', notes: 'Shutter opens outward' } });
+    const r = await put('VA', idOf('S1'), { installation: { craneRequired: 'NO', notes: 'Shutter opens outward' } });
     expect(r.body.data.installation).toMatchObject({ ...answers, installationHeightFt: 18, accessRestrictions: ['Narrow lane'], notes: 'Shutter opens outward' });
     expect(r.body.data.installationPending).toEqual([]);
-    const t = await api().get(`${base(ids.S1)}/activity`).set(as('VA'));
+    const t = await api().get(`${base(idOf('S1'))}/activity`).set(as('VA'));
     expect(t.body.data.map((e: { type: string }) => e.type)).toContain('INSTALLATION_UPDATED');
   });
   it('submit always fails when a photo has no usable GPS, whatever the GPS setting (and the shop stays editable)', async () => {
-    await upload('VA', ids.S3, [meta('SHOP_FRONT', { lat: undefined, lng: undefined, gpsAccuracy: undefined }), meta('NAME_BOARD')]).expect(201);
-    await put('VA', ids.S3, { installation: answers }).expect(200);
+    await upload('VA', idOf('S3'), [meta('SHOP_FRONT', { lat: undefined, lng: undefined, gpsAccuracy: undefined }), meta('NAME_BOARD')]).expect(201);
+    await put('VA', idOf('S3'), { installation: answers }).expect(200);
     await RecceConfig.updateOne({ key: 'default' }, { requireGps: false });
-    const r = await submit('VA', ids.S3);
+    const r = await submit('VA', idOf('S3'));
     expect(r.status).toBe(422);
     expect(r.body.error.code).toBe('GPS_REQUIRED');
     expect(JSON.stringify(r.body.error.details)).toContain('SHOP_FRONT');
-    expect((await detail('VA', ids.S3)).editable).toBe(true);
+    expect((await detail('VA', idOf('S3'))).editable).toBe(true);
   });
 });
 
@@ -145,8 +154,8 @@ describe('version 1, rework flag, version 2 and compare', () => {
   let sub = '';
   let oldFront = '';
   it('submits version 1 with board details and an installation snapshot', async () => {
-    await put('VA', ids.S1, { mediaItems: [{ key: 'm1', name: 'GSB Single Side', quantity: 1, width: 6, height: 4, unit: 'FT', sided: 'DOUBLE', condition: 'PROPOSED', position: 'Above the entrance', installationNotes: 'Needs two people' }] }).expect(200);
-    const s = await submit('VA', ids.S1);
+    await put('VA', idOf('S1'), { mediaItems: [{ key: 'm1', name: 'GSB Single Side', quantity: 1, width: 6, height: 4, unit: 'FT', sided: 'DOUBLE', condition: 'PROPOSED', position: 'Above the entrance', installationNotes: 'Needs two people' }] }).expect(200);
+    const s = await submit('VA', idOf('S1'));
     expect(s.status).toBe(200);
     expect(s.body.data.version).toBe(1);
     sub = s.body.data.detail.submissionId;
@@ -157,24 +166,24 @@ describe('version 1, rework flag, version 2 and compare', () => {
   it('shows an open rework as a flag on the marked photo only, with its history', async () => {
     const r = await api().post(`/api/v1/recce-review/submissions/${sub}/decision`).set(as('OPS')).send({ stage: 'OPS', decision: 'REWORK', versionNo: 1, comment: 'Front view is blurred, retake it.', checklist: [], items: [{ type: 'REPLACE_PHOTO', photo: oldFront, note: 'Blurred' }, { type: 'FIX_MEASUREMENT', mediaKey: 'm1', note: 'Re-measure the width' }] });
     expect(r.status).toBe(200);
-    const d = await detail('VA', ids.S1);
+    const d = await detail('VA', idOf('S1'));
     const front = photoOf(d, 'SHOP_FRONT') as { review: { status: string; openRework: { note: string; stage: string; stageLabel: string; requestedBy: string } | null } };
     expect(front.review.status).toBe('REWORK_REQUIRED');
     expect(front.review.openRework).toMatchObject({ note: 'Blurred', stage: 'OPS', requestedBy: 'OPS' });
     expect((photoOf(d, 'SIDE_VIEW') as typeof front).review).toEqual({ status: 'PENDING', openRework: null });
-    const h = await api().get(`${base(ids.S1)}/photos/${oldFront}/history`).set(as('VA'));
+    const h = await api().get(`${base(idOf('S1'))}/photos/${oldFront}/history`).set(as('VA'));
     expect(h.status).toBe(200);
     expect(h.body.data.revisions).toHaveLength(1);
     expect(h.body.data.reworks[0]).toMatchObject({ photoId: oldFront, note: 'Blurred', resolved: false });
-    expect((await api().get(`${base(ids.S2)}/photos/${oldFront}/history`).set(as('VA'))).status).toBe(404);
+    expect((await api().get(`${base(idOf('S2'))}/photos/${oldFront}/history`).set(as('VA'))).status).toBe(404);
   });
   it('version 2: width 6 to 8, crane YES, front photo replaced; version 1 snapshot stays as it was', async () => {
-    await put('VA', ids.S1, { mediaItems: [{ key: 'm1', name: 'GSB Single Side', quantity: 1, width: 8, height: 4, unit: 'FT', sided: 'DOUBLE', condition: 'PROPOSED', position: 'Above the entrance', installationNotes: 'Needs two people' }], installation: { craneRequired: 'YES' } }).expect(200);
-    await upload('VA', ids.S1, [meta('SHOP_FRONT', { replaces: oldFront })]).expect(201);
-    const s = await submit('VA', ids.S1);
+    await put('VA', idOf('S1'), { mediaItems: [{ key: 'm1', name: 'GSB Single Side', quantity: 1, width: 8, height: 4, unit: 'FT', sided: 'DOUBLE', condition: 'PROPOSED', position: 'Above the entrance', installationNotes: 'Needs two people' }], installation: { craneRequired: 'YES' } }).expect(200);
+    await upload('VA', idOf('S1'), [meta('SHOP_FRONT', { replaces: oldFront })]).expect(201);
+    const s = await submit('VA', idOf('S1'));
     expect(s.status).toBe(200);
     expect(s.body.data.version).toBe(2);
-    const v = await api().get(`${base(ids.S1)}/versions`).set(as('VA'));
+    const v = await api().get(`${base(idOf('S1'))}/versions`).set(as('VA'));
     expect(v.status).toBe(200);
     expect(v.body.data.map((x: { version: number }) => x.version)).toEqual([1, 2]);
     const [v1, v2] = v.body.data;
@@ -188,11 +197,11 @@ describe('version 1, rework flag, version 2 and compare', () => {
     expect(v1.reworks).toHaveLength(1);
     expect(v2.reworks).toHaveLength(0);
     expect(v2.submittedBy).toBe('VA');
-    const hist = await api().get(`${base(ids.S1)}/photos/${photoOf(s.body.data.detail, 'SHOP_FRONT').id}/history`).set(as('VA'));
+    const hist = await api().get(`${base(idOf('S1'))}/photos/${photoOf(s.body.data.detail, 'SHOP_FRONT').id}/history`).set(as('VA'));
     expect(hist.body.data.revisions.map((x: { revision: number; id: string }) => x.id)).toEqual([oldFront, photoOf(s.body.data.detail, 'SHOP_FRONT').id]);
   });
   it('compares v1 to v2: width 6 to 8, one replaced front photo, the rest unchanged, crane changed', async () => {
-    const r = await api().get(`${base(ids.S1)}/versions/compare`).query({ from: 1, to: 2 }).set(as('VA'));
+    const r = await api().get(`${base(idOf('S1'))}/versions/compare`).query({ from: 1, to: 2 }).set(as('VA'));
     expect(r.status).toBe(200);
     const c = r.body.data;
     expect(c.photos.replaced).toHaveLength(1);
@@ -211,12 +220,12 @@ describe('version 1, rework flag, version 2 and compare', () => {
     expect(c.from.reviewerComments[0].comment).toContain('blurred');
     expect(c.to.reviewerComments).toEqual([]);
     expect(c.changed).toBe(true);
-    expect((await api().get(`${base(ids.S1)}/versions/compare`).query({ from: 1, to: 9 }).set(as('VA'))).status).toBe(404);
-    expect((await api().get(`${base(ids.S1)}/versions/compare`).query({ from: 'x', to: 2 }).set(as('VA'))).status).toBe(422);
+    expect((await api().get(`${base(idOf('S1'))}/versions/compare`).query({ from: 1, to: 9 }).set(as('VA'))).status).toBe(404);
+    expect((await api().get(`${base(idOf('S1'))}/versions/compare`).query({ from: 'x', to: 2 }).set(as('VA'))).status).toBe(422);
   });
   it('another vendor gets 404 on versions and compare; reviewers use the review routes', async () => {
-    expect((await api().get(`${base(ids.S1)}/versions`).set(as('VB'))).status).toBe(404);
-    expect((await api().get(`${base(ids.S1)}/versions/compare`).query({ from: 1, to: 2 }).set(as('VB'))).status).toBe(404);
+    expect((await api().get(`${base(idOf('S1'))}/versions`).set(as('VB'))).status).toBe(404);
+    expect((await api().get(`${base(idOf('S1'))}/versions/compare`).query({ from: 1, to: 2 }).set(as('VB'))).status).toBe(404);
     const rv = await api().get(`/api/v1/recce-review/submissions/${sub}/versions`).set(as('OPS'));
     expect(rv.status).toBe(200);
     expect(rv.body.data).toHaveLength(2);

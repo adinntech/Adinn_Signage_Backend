@@ -15,7 +15,7 @@ const tokens: Record<string, string> = {};
 const as = (r: string) => ({ Authorization: `Bearer ${tokens[r]}` });
 const api = () => request(app);
 const CONTACT = '555000000000001';
-const put = (b: unknown) => api().put(`/api/v1/vendors/zoho-directory/${CONTACT}/price`).set(as('OPS')).send(b);
+const put = (b: object) => api().put(`/api/v1/vendors/zoho-directory/${CONTACT}/price`).set(as('OPS')).send(b);
 
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();

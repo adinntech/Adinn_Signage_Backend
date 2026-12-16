@@ -96,7 +96,7 @@ async function approvalTypes(orderId: unknown) {
 /** What still has to be done before `stage` can be completed (empty when it can). */
 async function missingFor(
   stage: LeadStage,
-  o: { _id: unknown; client: unknown; clientType: string; currentRevision?: number | null; requirementNotesArray?: unknown[]; onboardingPdf?: { fileId?: unknown } | null; csAssignee?: unknown; recceAssignee?: unknown },
+  o: { _id: unknown; client?: unknown; clientType: string; currentRevision?: number | null; requirementNotesArray?: unknown[]; onboardingPdf?: { fileId?: unknown } | null; csAssignee?: unknown; recceAssignee?: unknown },
 ) {
   if (stage === 'PROJECT_ASSIGN') return o.csAssignee || o.recceAssignee ? [] : ['Assign the project to Client Servicing or the Recce team'];
   if (stage === 'CLIENT_REGISTERED') {

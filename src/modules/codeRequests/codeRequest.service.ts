@@ -274,7 +274,7 @@ export async function sendRequests(orderId: string, input: z.infer<typeof sendBo
     const idType = m.kinds.length === 2 ? ('COMBINED_CODE' as const) : m.kinds[0]!;
     const routing = await routingOf(m.kinds.includes('PROJECT_CODE') ? 'PROJECT_CODE' : 'CLIENT_CODE');
     for (const kind of m.kinds) {
-      const set = { client: o.client, mailBatchId, mode, requestKey: keyOf(i), bcc: m.bcc, source: 'CS' as const, createdBy: actor.id };
+      const set = { client: client._id, mailBatchId, mode, requestKey: keyOf(i), bcc: m.bcc, source: 'CS' as const, createdBy: actor.id };
       const r =
         (await CodeRequest.findOneAndUpdate({ order: o._id, kind, status: 'DRAFT' }, { $set: set }, { returnDocument: 'after' })) ??
         (await CodeRequest.findOneAndUpdate({ order: o._id, kind, requestKey: keyOf(i) }, { $set: set }, { returnDocument: 'after' })) ??
@@ -315,7 +315,7 @@ export async function markAlreadySent(orderId: string, input: z.infer<typeof alr
   for (const kind of input.kinds) await assertRequestable(o, client, kind);
   const mailBatchId = randomUUID();
   for (const kind of input.kinds) {
-    const set = { client: o.client, mailBatchId, mode: 'MANUAL' as const, source: 'CS' as const, status: 'PENDING_CONFIRMATION' as const, active: true, sentAt: new Date(), sentBy: actor.id, evidenceNote: input.note, draft: null, createdBy: actor.id };
+    const set = { client: client._id, mailBatchId, mode: 'MANUAL' as const, source: 'CS' as const, status: 'PENDING_CONFIRMATION' as const, active: true, sentAt: new Date(), sentBy: actor.id, evidenceNote: input.note, draft: null, createdBy: actor.id };
     try {
       const r = (await CodeRequest.findOneAndUpdate({ order: o._id, kind, status: 'DRAFT' }, { $set: set }, { returnDocument: 'after' })) ?? (await CodeRequest.create({ order: o._id, kind, ...set }));
       await audit(actor, r._id, o, 'CODE_REQUEST_MARKED_SENT', `${LABEL[kind]} request marked as already sent: ${input.note}`);
@@ -374,7 +374,7 @@ async function liveRequest(o: Doc, kind: CodeKind, actor: Actor) {
   const bd = kind === 'PROJECT_CODE' ? (await bdMails(String(o._id)))[0] : undefined;
   if (!bd) throw AppError.conflict(`Request the ${LABEL[kind].toLowerCase()} first: there is no request waiting for confirmation.`);
   try {
-    return await CodeRequest.create({ order: o._id, client: o.client, kind, status: 'PENDING_CONFIRMATION', active: true, source: 'BD', mode: 'BD', mailRef: bd._id, mailStatus: bd.status, sentAt: bd.sentAt, createdBy: actor.id });
+    return await CodeRequest.create({ order: o._id, client: o.client ?? undefined, kind, status: 'PENDING_CONFIRMATION', active: true, source: 'BD', mode: 'BD', mailRef: bd._id, mailStatus: bd.status, sentAt: bd.sentAt, createdBy: actor.id });
   } catch (e) {
     if ((e as { code?: number }).code === 11000) throw already('This request was picked up at the same time. Reload the page.');
     throw e;

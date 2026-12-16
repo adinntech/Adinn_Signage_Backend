@@ -90,4 +90,6 @@ versionSchema.index({ 'items.status': 1, status: 1 });
 
 export type PlanVersionDoc = InferSchemaType<typeof versionSchema>;
 export type PlanItem = PlanVersionDoc['items'][number];
+/** The plain fields of one line (no sub-document methods): what the service builds before the version is saved. */
+export type PlanItemFields = InferSchemaType<typeof itemSchema>;
 export const PlanVersion = model('CostPlanVersion', versionSchema);

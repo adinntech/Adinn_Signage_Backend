@@ -488,7 +488,7 @@ function shopTableOf(o: TableDoc): VersionTable {
     columns: cols.map(({ id, header }) => ({ id, header })),
     rows: rows.map((r, i) => ({
       rowId: text(r.rowId) || `row-${r.rowNumber ?? i + 1}`,
-      cells: Object.fromEntries(cols.map((c) => [c.id, text(c.get(r))]).filter(([, v]) => v.trim() !== '')),
+      cells: Object.fromEntries(cols.map((c): [string, string] => [c.id, text(c.get(r))]).filter(([, v]) => v.trim() !== '')),
     })),
   };
 }
@@ -778,7 +778,7 @@ export async function listShops(id: string, q: { page: number; limit: number; st
 export const shopTemplate = (type: 'SHOP_DETAILS' | 'SHOP_MEASUREMENT' = 'SHOP_MEASUREMENT') =>
   buildTemplate('CLIENT_PROVIDED', type === 'SHOP_DETAILS' ? ['size'] : []);
 
-async function storeHandoverFile(o: CsInput & { _id: Types.ObjectId; orderNo: string; client: unknown; clientDetails?: unknown }, file: UploadedFile, actor: Actor, category: 'SALES_HANDOVER_DOCUMENT' | 'SALES_HANDOVER_VOICE_NOTE' = 'SALES_HANDOVER_DOCUMENT', shopList = false) {
+async function storeHandoverFile(o: CsInput & { _id: Types.ObjectId; orderNo: string; client?: unknown; clientDetails?: unknown }, file: UploadedFile, actor: Actor, category: 'SALES_HANDOVER_DOCUMENT' | 'SALES_HANDOVER_VOICE_NOTE' = 'SALES_HANDOVER_DOCUMENT', shopList = false) {
   const client = { name: await clientNameOf(o) };
   // Shop list files (Excel, shop images) of the assigned Client Servicing person completing a handover sent without
   // details are stored without sales:write; everything else (chat files included) keeps the category permission.

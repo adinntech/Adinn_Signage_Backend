@@ -19,6 +19,12 @@ let disconnectDb: () => Promise<unknown>;
 let root: string;
 const tokens: Record<string, string> = {};
 const ids: Record<string, string> = {};
+/** A stored test id; fails loudly when the setup did not create it. */
+const idOf = (key: string): string => {
+  const id = ids[key];
+  if (!id) throw new Error(`Test setup did not create ${key}`);
+  return id;
+};
 const as = (k: string) => ({ Authorization: `Bearer ${tokens[k]}` });
 const api = () => request(app);
 const BASE = '/api/v1';
@@ -101,7 +107,7 @@ beforeAll(async () => {
     ids[key] = String(u._id);
   }
   const client = await Client.create({ name: 'DEMO', code: 'DM' });
-  const p = await Project.create({ code: '20262026', name: 'DEMO - 2026-FIRST', client: client._id, status: 'IN_PROGRESS', assignedTo: ids.OPS, createdBy: ids.CS, requirementType: 'SHOP_DETAILS' });
+  const p = await Project.create({ code: '20262026', name: 'DEMO - 2026-FIRST', client: client._id, status: 'IN_PROGRESS', assignedTo: idOf('OPS'), createdBy: idOf('CS'), requirementType: 'SHOP_DETAILS' });
   ids.P = String(p._id);
   for (let i = 1; i <= 9; i++) {
     ids[`S${i}`] = String((await Site.create({ project: p._id, seq: i, siteCode: `20262026-S00${i}`, scenario: 'MEASUREMENT_REQUIRED', dealerName: i === 1 ? 'All India Hardware' : `Dealer ${i}`, boardType: 'Board', quantity: 1, district: 'CHENNAI', location: 'T. Nagar', lat: 13.041, lng: 80.234, channel: 'VENDOR', vendor: i === 9 ? other._id : srGlass._id }))._id);
@@ -121,7 +127,7 @@ afterAll(async () => {
 describe('one shop from login to final approval', () => {
   let frontId = '';
   let sub = '';
-  const siteId = () => ids.S1;
+  const siteId = () => idOf('S1');
 
   it('step 0 (Admin, one time): both stages review at the same time, and the six angle photos are the required ones', async () => {
     const body = { sequential: false, requiredPhotos: { default: SIX.map((s) => s[0]) } };
@@ -153,13 +159,13 @@ describe('one shop from login to final approval', () => {
   });
 
   it('step 3: shops of the project; another vendor\'s shop is not listed', async () => {
-    const r = await api().get(`${BASE}/recce/shops`).query({ projectId: ids.P, page: 1, limit: 50 }).set(as('VA'));
+    const r = await api().get(`${BASE}/recce/shops`).query({ projectId: idOf('P'), page: 1, limit: 50 }).set(as('VA'));
     const rows = r.body.data as { siteId: string; siteCode: string; status: string }[];
-    note('Step 3 - Project shops', 'GET', `/api/v1/recce/shops?projectId=${ids.P}&page=1&limit=50`, undefined, r, { count: rows?.length, first: rows?.[0], meta: r.body.meta });
+    note('Step 3 - Project shops', 'GET', `/api/v1/recce/shops?projectId=${idOf('P')}&page=1&limit=50`, undefined, r, { count: rows?.length, first: rows?.[0], meta: r.body.meta });
     expect(r.status).toBe(200);
     expect(rows).toHaveLength(8);
-    expect(rows.some((s) => s.siteId === ids.S9)).toBe(false);
-    expect((await api().get(shop(ids.S9)).set(as('VA'))).status).toBe(404);
+    expect(rows.some((s) => s.siteId === idOf('S9'))).toBe(false);
+    expect((await api().get(shop(idOf('S9'))).set(as('VA'))).status).toBe(404);
   });
 
   it('step 4: open the shop', async () => {
@@ -338,62 +344,62 @@ describe('one shop from login to final approval', () => {
 
 describe('two reviewers, no dependency: every order and every mix', () => {
   it('A. Client Servicing then Operations approve: APPROVED', async () => {
-    const sub = await readyAndSubmit(ids.S2);
+    const sub = await readyAndSubmit(idOf('S2'));
     const x = await decide('CS', sub, 'CS', 'APPROVE', 1);
-    const mid = await stateOf(ids.S2);
+    const mid = await stateOf(idOf('S2'));
     const y = await decide('OPS', sub, 'OPS', 'APPROVE', 1);
-    const end = await stateOf(ids.S2);
+    const end = await stateOf(idOf('S2'));
     remark(`Scenario A (CS first, then OPS): CS ${x.status}, after CS = ${mid.status}, OPS ${y.status}, final = ${end.status} ${JSON.stringify(end.reviews)}`);
     expect([x.status, y.status]).toEqual([200, 200]);
     expect(mid.status).toBe('UNDER_REVIEW');
     expect(end.status).toBe('APPROVED');
   });
   it('B. Operations then Client Servicing approve (the other order): APPROVED', async () => {
-    const sub = await readyAndSubmit(ids.S3);
+    const sub = await readyAndSubmit(idOf('S3'));
     const x = await decide('OPS', sub, 'OPS', 'APPROVE', 1);
     const y = await decide('CS', sub, 'CS', 'APPROVE', 1);
-    const end = await stateOf(ids.S3);
+    const end = await stateOf(idOf('S3'));
     remark(`Scenario B (OPS first, then CS): OPS ${x.status}, CS ${y.status}, final = ${end.status} ${JSON.stringify(end.reviews)}`);
     expect([x.status, y.status]).toEqual([200, 200]);
     expect(end.status).toBe('APPROVED');
   });
   it('C. both approve at the very same moment: both 200, APPROVED, both decisions kept', async () => {
-    const sub = await readyAndSubmit(ids.S4);
+    const sub = await readyAndSubmit(idOf('S4'));
     const [x, y] = await Promise.all([decide('CS', sub, 'CS', 'APPROVE', 1), decide('OPS', sub, 'OPS', 'APPROVE', 1)]);
-    const end = await stateOf(ids.S4);
+    const end = await stateOf(idOf('S4'));
     remark(`Scenario C (both approve together): CS ${x.status}, OPS ${y.status}, final = ${end.status} ${JSON.stringify(end.reviews)}`);
     expect([x.status, y.status]).toEqual([200, 200]);
     expect(end).toEqual({ status: 'APPROVED', version: 1, reviews: ['CS:APPROVED', 'OPS:APPROVED'] });
   });
   it('D. both reject at the same moment: REJECTED (the second call may answer 200 or 409, never 500)', async () => {
-    const sub = await readyAndSubmit(ids.S5);
+    const sub = await readyAndSubmit(idOf('S5'));
     const [x, y] = await Promise.all([decide('CS', sub, 'CS', 'REJECT', 1), decide('OPS', sub, 'OPS', 'REJECT', 1)]);
-    const end = await stateOf(ids.S5);
+    const end = await stateOf(idOf('S5'));
     remark(`Scenario D (both reject together): CS ${x.status}, OPS ${y.status}, final = ${end.status} ${JSON.stringify(end.reviews)}`);
     expect([x.status, y.status].every((s) => s === 200 || s === 409)).toBe(true);
     expect([x.status, y.status]).toContain(200);
     expect(end.status).toBe('REJECTED');
   });
   it('E. one approves, one rejects at the same moment: REJECTED', async () => {
-    const sub = await readyAndSubmit(ids.S6);
+    const sub = await readyAndSubmit(idOf('S6'));
     const [x, y] = await Promise.all([decide('CS', sub, 'CS', 'APPROVE', 1), decide('OPS', sub, 'OPS', 'REJECT', 1)]);
-    const end = await stateOf(ids.S6);
+    const end = await stateOf(idOf('S6'));
     remark(`Scenario E (CS approves, OPS rejects, together): CS ${x.status}, OPS ${y.status}, final = ${end.status} ${JSON.stringify(end.reviews)}`);
     expect([x.status, y.status].every((s) => s === 200 || s === 409)).toBe(true);
     expect(y.status).toBe(200);
     expect(end.status).toBe('REJECTED');
   });
   it('F. one approves, one asks for rework at the same moment: REWORK_REQUIRED', async () => {
-    const sub = await readyAndSubmit(ids.S7);
+    const sub = await readyAndSubmit(idOf('S7'));
     const [x, y] = await Promise.all([decide('CS', sub, 'CS', 'APPROVE', 1), decide('OPS', sub, 'OPS', 'REWORK', 1, { items: [{ type: 'FIX_MEASUREMENT', mediaKey: 'b1', note: 'Width is 8 ft' }] })]);
-    const end = await stateOf(ids.S7);
+    const end = await stateOf(idOf('S7'));
     remark(`Scenario F (CS approves, OPS rework, together): CS ${x.status}, OPS ${y.status}, final = ${end.status} ${JSON.stringify(end.reviews)}`);
     expect([x.status, y.status].every((s) => s === 200 || s === 409)).toBe(true);
     expect(y.status).toBe(200);
     expect(end.status).toBe('REWORK_REQUIRED');
   });
   it('G. a stage cannot decide twice, and a vendor cannot approve', async () => {
-    const sub = await readyAndSubmit(ids.S8);
+    const sub = await readyAndSubmit(idOf('S8'));
     expect((await decide('CS', sub, 'CS', 'APPROVE', 1)).status).toBe(200);
     const twice = await decide('CS', sub, 'CS', 'APPROVE', 1);
     const vendor = await decide('VA', sub, 'CS', 'APPROVE', 1);
@@ -410,7 +416,7 @@ describe('two reviewers, no dependency: every order and every mix', () => {
     const { Site } = await import('../src/modules/sites/site.model');
     const { Vendor } = await import('../src/modules/vendors/vendor.model');
     const v = await Vendor.findOne({ code: 'VND-0048' }).select('_id').lean();
-    const site = await Site.create({ project: ids.P, seq: 20, siteCode: '20262026-S020', scenario: 'MEASUREMENT_REQUIRED', dealerName: 'Dealer 20', boardType: 'Board', quantity: 1, district: 'CHENNAI', lat: 13.041, lng: 80.234, channel: 'VENDOR', vendor: v!._id });
+    const site = await Site.create({ project: idOf('P'), seq: 20, siteCode: '20262026-S020', scenario: 'MEASUREMENT_REQUIRED', dealerName: 'Dealer 20', boardType: 'Board', quantity: 1, district: 'CHENNAI', lat: 13.041, lng: 80.234, channel: 'VENDOR', vendor: v!._id });
     const sub = await readyAndSubmit(String(site._id));
     const { RecceSubmission } = await import('../src/modules/recce-review/recceReview.model');
     await RecceSubmission.updateOne({ _id: sub }, { $set: { 'versions.$[].sequential': true } }); // a version made while the old rule was on

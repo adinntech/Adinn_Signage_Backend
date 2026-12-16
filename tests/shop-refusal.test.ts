@@ -78,8 +78,8 @@ async function makeProject(shops: Shop[], legs: { district: string; vendor: stri
   const { Site } = await import('../src/modules/sites/site.model');
   const ids: string[] = [];
   for (const [i, s] of shops.entries()) {
-    const base = { project: projectId, seq: i + 1, scenario: 'MEASUREMENT_REQUIRED', siteCode: `RF${counter}-S${i + 1}`, shopName: `R${counter}-${i}`, district: s.district ?? 'Madurai', mobile: `9843${String(400000 + counter * 100 + i)}`, lat: 9.9, lng: 78.1 };
-    const doc = s.channel === 'VENDOR' ? { ...base, channel: 'VENDOR', vendor: vendor[s.vendor ?? 'A'], assignedTo: uid[s.person], assignedToAt: new Date() } : { ...base, channel: 'IN_HOUSE', assignedTo: uid[s.person], assignedToAt: new Date() };
+    const base = { project: projectId, seq: i + 1, scenario: 'MEASUREMENT_REQUIRED' as const, siteCode: `RF${counter}-S${i + 1}`, shopName: `R${counter}-${i}`, district: s.district ?? 'Madurai', mobile: `9843${String(400000 + counter * 100 + i)}`, lat: 9.9, lng: 78.1 };
+    const doc = s.channel === 'VENDOR' ? { ...base, channel: 'VENDOR' as const, vendor: vendor[s.vendor ?? 'A'], assignedTo: uid[s.person], assignedToAt: new Date() } : { ...base, channel: 'IN_HOUSE' as const, assignedTo: uid[s.person], assignedToAt: new Date() };
     const [created] = await Site.create([doc]);
     ids.push(String(created!._id));
   }

@@ -678,7 +678,7 @@ export function fromBoards(sub: Row): Row[] {
       condition: b.condition ?? line?.condition ?? undefined, position: b.position ?? line?.position ?? undefined, notes: line?.notes ?? undefined, installationNotes: line?.installationNotes ?? undefined,
       units: (b.units ?? []).map((u: Row) => {
         const unitId = unitIdOf(sideType, u.unitNo);
-        const photosById = new Map((u.photos ?? []).map((p: Row) => [String(p._id), p]));
+        const photosById = new Map<string, Row>((u.photos ?? []).map((p: Row): [string, Row] => [String(p._id), p]));
         const reviews: Row[] = [];
         const reworks: Row[] = [];
         const versions = (u.versions ?? []).map((v: Row, i: number, all: Row[]) => {

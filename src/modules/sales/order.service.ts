@@ -13,7 +13,7 @@ import { discardStoredFiles, eraseStoredFile, storeEmbeddedFile, storedFileUrl, 
 import type { StoredFile } from '../files/storedFile.schema';
 import { EmailTemplate } from '../templates/template.model';
 import { User } from '../users/user.model';
-import { Project } from '../projects/project.model';
+import { Project, type PROJECT_STATUSES } from '../projects/project.model';
 import { ORDER_STAGES, SalesOrder, WITHOUT_ARRAYS, type OrderStage } from './sales.model';
 import { revisionLabel } from '../ratecards/ratecard.model';
 import type { boardQuery, createOrderBody, orderListQuery, registerBody } from './sales.validators';
@@ -221,8 +221,11 @@ export async function resolveOrderClient(input: { clientId?: string | undefined;
 /* ---------------------- Client Servicing: My Orders workflow status ---------------------- */
 
 export type CsStatus = 'PROJECT_ASSIGN' | 'RECCE_ASSIGNED' | 'COMPLETED' | 'CLOSED';
-const PROJECT_DONE = ['COMPLETED'];
-const PROJECT_CLOSED = ['CANCELLED', 'LOSS'];
+type ProjectStatus = (typeof PROJECT_STATUSES)[number];
+const PROJECT_DONE: ProjectStatus[] = ['COMPLETED'];
+const PROJECT_CLOSED: ProjectStatus[] = ['CANCELLED', 'LOSS'];
+/** True when a project status (stored as text) is one of the given statuses. */
+const statusIn = (list: readonly string[], s: string | null | undefined) => !!s && list.includes(s);
 
 /** Operations projects of this person's orders by end state (the order's `recce.project`). */
 async function csProjectIds(actorId: string) {
@@ -230,8 +233,8 @@ async function csProjectIds(actorId: string) {
   const ids = orders.map((o) => o.recce!.project!);
   const ended = ids.length ? await Project.find({ _id: { $in: ids }, status: { $in: [...PROJECT_DONE, ...PROJECT_CLOSED] } }).select('status').lean() : [];
   return {
-    done: ended.filter((p) => PROJECT_DONE.includes(p.status as string)).map((p) => p._id),
-    closed: ended.filter((p) => PROJECT_CLOSED.includes(p.status as string)).map((p) => p._id),
+    done: ended.filter((p) => statusIn(PROJECT_DONE, p.status)).map((p) => p._id),
+    closed: ended.filter((p) => statusIn(PROJECT_CLOSED, p.status)).map((p) => p._id),
   };
 }
 
@@ -262,8 +265,8 @@ export async function csOrderSummary(actor: Actor) {
 const EMAIL_SENT = ['SENT', 'SKIPPED'];
 /** Current step of the Client Servicing workflow, with the labels of its mind map (assign-steps / lead-mind-map). */
 function csStageOf(o: { lead?: { status?: string | null } | null; handoverFull?: boolean | null; recce?: { handoverDoneAt?: Date | null; projectCode?: string | null; clientId?: string | null; assignee?: unknown } | null; clientType?: string | null; salesprofile?: { kind?: string | null; status?: string | null }[] | null }, projectStatus: string | null): { status: CsStatus; stage: string } {
-  if (o.lead?.status === 'CLOSED' || (projectStatus && PROJECT_CLOSED.includes(projectStatus))) return { status: 'CLOSED', stage: 'Closed' };
-  if (o.recce?.assignee) return { status: projectStatus && PROJECT_DONE.includes(projectStatus) ? 'COMPLETED' : 'RECCE_ASSIGNED', stage: 'Lead Completed' };
+  if (o.lead?.status === 'CLOSED' || statusIn(PROJECT_CLOSED, projectStatus)) return { status: 'CLOSED', stage: 'Closed' };
+  if (o.recce?.assignee) return { status: statusIn(PROJECT_DONE, projectStatus) ? 'COMPLETED' : 'RECCE_ASSIGNED', stage: 'Lead Completed' };
   const sent = (o.salesprofile ?? []).some((e) => e.kind === 'PROJECT_CODE_REQUEST' && EMAIL_SENT.includes(e.status ?? ''));
   const stage =
     o.handoverFull === false && !o.recce?.handoverDoneAt && !sent
