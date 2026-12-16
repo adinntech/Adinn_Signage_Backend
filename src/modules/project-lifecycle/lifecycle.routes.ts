@@ -7,6 +7,7 @@ import * as svc from './lifecycle.service';
 import * as sess from './sessions.service';
 import * as trk from './tracking.service';
 import * as grant from './tracking.grant';
+import * as auto from './automation.service';
 import * as travel from '../travel/travel.service';
 
 /** Project Start / End work sessions: the field person's own state (mobile) and the read-only view for the office (web). */
@@ -52,6 +53,7 @@ projectLifecycleRouter.get(`${base}/sessions/:sessionId/road-route/plan`, ...rev
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/route`,...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoute(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/visits`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionVisits(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/alerts`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionAlerts(A(req), p.projectId, p.sessionId)); }));
+projectLifecycleRouter.get(`${base}/start-monitor`, ...review, asyncHandler(async (req, res) => ok(res, await auto.startMonitor(A(req), P(req), auto.monitorQuery.parse(req.query)))));
 projectLifecycleRouter.get(`${base}/alerts`, ...review, asyncHandler(async (req, res) => ok(res, await sess.sessionAlerts(A(req), P(req)))));
 projectLifecycleRouter.get(`${base}/live`, ...review, asyncHandler(async (req, res) => ok(res, await sess.liveView(A(req), P(req), z.object({ shopId: objectId.optional() }).parse(req.query).shopId))));
 projectLifecycleRouter.post(`${base}/sessions/:sessionId/force-end`, authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.forceEnd(A(req), p.projectId, p.sessionId, sess.forceEndBody.parse(req.body))); }));
