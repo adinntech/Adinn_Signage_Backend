@@ -286,10 +286,11 @@ type DupFields = { shopName?: string | undefined; dealerName?: string | undefine
  * Nothing else counts: a wrong GST number is reported on the row (to be corrected) but never makes a duplicate, and the same
  * shop name with another dealer or in another area, or one dealer with several shops, are different shops.
  */
-export function dupKeysOf(v: DupFields): string[] {
+export function dupKeysOf(v: DupFields, opts: { mobile?: boolean } = {}): string[] {
   const keys: string[] = [];
   const m = (v.mobile ?? '').replace(/\D/g, '').slice(-10);
-  if (m.length === 10) keys.push(`mob:${m}`);
+  // A sheet import does not treat a shared mobile as a duplicate: one dealer / owner often has many shops on one number.
+  if (m.length === 10 && opts.mobile !== false) keys.push(`mob:${m}`);
   const who = normKey(v.shopName) || normKey(v.dealerName);
   if (who) keys.push(`name:${who}|${normKey(v.dealerName)}|${normKey(v.location)}`);
   return keys;
