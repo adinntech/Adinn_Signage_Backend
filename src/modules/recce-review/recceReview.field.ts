@@ -371,7 +371,7 @@ export async function shopDetail(actor: Actor, siteId: string) {
   const presented = await Promise.all(photos.map(async (p) => ({ ...(await presentPhoto(p as never, names, { withHistory: false, roles, angleNo: numbers.get(String(p._id)) })), review: reviewOf.get(String(p._id))! })));
   return {
     siteId: String(site._id), siteCode: site.siteCode, shopName: shopDisplayName(site), dealerName: site.dealerName ?? null, district: site.district ?? null, contactPerson: site.contactPerson ?? null, mobile: site.mobile ?? null,
-    address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, remarks: site.remarks ?? null, salesManager: presentSalesManager(sub?.salesManager as never), gstNumber: sub?.gstNumber ?? '', gstCheck: sub?.gstCheck?.gstin && sub.gstCheck.gstin === sub.gstNumber ? sub.gstCheck : null,
+    address: [site.address1, site.address2, site.address3, site.pincode].filter(Boolean).join(', '), lat: site.lat ?? null, lng: site.lng ?? null, geoQuality: (site as { geoQuality?: string | null }).geoQuality ?? null, remarks: site.remarks ?? null, salesManager: presentSalesManager(sub?.salesManager as never), gstNumber: sub?.gstNumber ?? '', gstCheck: sub?.gstCheck?.gstin && sub.gstCheck.gstin === sub.gstNumber ? sub.gstCheck : null,
     project: { id: String(project._id), code: project.code, name: project.name, client: await clientNameFor(project), expectedBy: project.targetDate ?? null, closed: CLOSED_PROJECT.includes(String(project.status)) },
     // Derived scope of the rework the phone may correct while the shop is still under review (never client input); `editable` stays as is.
     correction: correctionBlock(sub),

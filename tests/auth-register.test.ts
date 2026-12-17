@@ -241,7 +241,7 @@ describe('platform separation', () => {
   });
 
   it('a super admin may sign in on the phone (Media catalog screens) as well as on the web, only under the Admin card', async () => {
-    const admin = { ...web, role: 'SUPER_ADMIN', email: 'admin@adinn.test', phone: '9000000100', employeeId: 'ADM1' };
+    const admin: Record<string, unknown> = { ...web, role: 'SUPER_ADMIN', email: 'admin@adinn.test', phone: '9000000100', employeeId: 'ADM1' };
     expect((await post('/register', admin)).status).toBe(201);
     const onPhone = await post('/login', { identifier: admin.email, mpin: admin.mpin, loginRole: 'ADMIN', platform: 'mobile' });
     expect(onPhone.status).toBe(200);

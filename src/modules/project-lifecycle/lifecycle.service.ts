@@ -68,7 +68,7 @@ function shopClass(sub: any): { cls: 'DONE' | 'REWORK' | 'PENDING'; approved: bo
 }
 
 /** Everything is read from the database: the shops currently given to this person (assignedTo = them) and what became of each. */
-async function evaluate(userId: string, role: string, projectId: string): Promise<Ev> {
+export async function evaluate(userId: string, role: string, projectId: string): Promise<Ev> {
   const actor: Actor = { id: userId, role };
   const { $or: _drop, ...base } = (await mineFilter(actor)) as Record<string, unknown>;
   const channel: Channel = role === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE';

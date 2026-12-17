@@ -7,6 +7,8 @@ import * as svc from './lifecycle.service';
 import * as sess from './sessions.service';
 import * as trk from './tracking.service';
 import * as grant from './tracking.grant';
+import * as auto from './automation.service';
+import * as travel from '../travel/travel.service';
 
 /** Project Start / End work sessions: the field person's own state (mobile) and the read-only view for the office (web). */
 export const projectLifecycleRouter = Router();
@@ -15,9 +17,9 @@ const field = [authenticate, requireRole('VENDOR', 'RECCE_EXECUTIVE')];
 const A = actorOf;
 projectLifecycleRouter.get('/recce/projects/lifecycle', ...field, asyncHandler(async (req, res) => ok(res, await svc.myLifecycles(A(req)))));
 projectLifecycleRouter.get('/recce/projects/:projectId/lifecycle', ...field, asyncHandler(async (req, res) => ok(res, await svc.myLifecycle(A(req), svc.projectParam.parse(req.params).projectId))));
-projectLifecycleRouter.post('/recce/projects/:projectId/lifecycle/start', ...field, asyncHandler(async (req, res) => ok(res, await svc.startProject(A(req), svc.projectParam.parse(req.params).projectId, svc.startBody.parse(req.body)))));
-projectLifecycleRouter.post('/recce/projects/:projectId/lifecycle/end', ...field, asyncHandler(async (req, res) => ok(res, await svc.endProject(A(req), svc.projectParam.parse(req.params).projectId, svc.endBody.parse(req.body)))));
-projectLifecycleRouter.post('/recce/projects/:projectId/lifecycle/complete-end', ...field, asyncHandler(async (req, res) => ok(res, await svc.completeAndEnd(A(req), svc.projectParam.parse(req.params).projectId, svc.endBody.parse(req.body)))));
+projectLifecycleRouter.post('/recce/projects/:projectId/lifecycle/start', ...field, asyncHandler(async (req, res) => { await travel.assertTravelModeOnStart(A(req)); ok(res, await svc.startProject(A(req), svc.projectParam.parse(req.params).projectId, svc.startBody.parse(req.body))); }));
+projectLifecycleRouter.post('/recce/projects/:projectId/lifecycle/end', ...field, asyncHandler(async (req, res) => { const pid = svc.projectParam.parse(req.params).projectId; await travel.assertNoOpenBikeJourney(A(req), pid); ok(res, await svc.endProject(A(req), pid, svc.endBody.parse(req.body))); }));
+projectLifecycleRouter.post('/recce/projects/:projectId/lifecycle/complete-end', ...field, asyncHandler(async (req, res) => { const pid = svc.projectParam.parse(req.params).projectId; await travel.assertNoOpenBikeJourney(A(req), pid); ok(res, await svc.completeAndEnd(A(req), pid, svc.endBody.parse(req.body))); }));
 projectLifecycleRouter.post('/recce/shops/:siteId/upload-intents', ...field, asyncHandler(async (req, res) => ok(res, await svc.createIntents(A(req), z.object({ siteId: objectId }).parse(req.params).siteId, svc.intentBody.parse(req.body).clientIds))));
 
 // Recce Operations / Coordinator / Client Servicing / Super Admin (same roles as Recce Tracking). Read only.
@@ -45,9 +47,13 @@ projectLifecycleRouter.get(`${base}/sessions/export`, ...review, asyncHandler(as
   res.send(f.buffer);
 }));
 projectLifecycleRouter.get(`${base}/overall-route`, ...review, asyncHandler(async (req, res) => ok(res, await sess.overallRoute(A(req), P(req), sess.overallQuery.parse(req.query)))));
-projectLifecycleRouter.get(`${base}/sessions/:sessionId/route`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoute(A(req), p.projectId, p.sessionId)); }));
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/road-route`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); const { day } = sess.roadQuery.parse(req.query); ok(res, await sess.sessionRoadRoute(A(req), p.projectId, p.sessionId, day ?? null)); }));
+// Dry run of the same scope: upper bound of provider requests, never calls the road service.
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/road-route/plan`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); const { day } = sess.roadQuery.parse(req.query); ok(res, await sess.sessionRoadPlan(A(req), p.projectId, p.sessionId, day ?? null)); }));
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/route`,...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoute(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/visits`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionVisits(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/alerts`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionAlerts(A(req), p.projectId, p.sessionId)); }));
+projectLifecycleRouter.get(`${base}/start-monitor`, ...review, asyncHandler(async (req, res) => ok(res, await auto.startMonitor(A(req), P(req), auto.monitorQuery.parse(req.query)))));
 projectLifecycleRouter.get(`${base}/alerts`, ...review, asyncHandler(async (req, res) => ok(res, await sess.sessionAlerts(A(req), P(req)))));
 projectLifecycleRouter.get(`${base}/live`, ...review, asyncHandler(async (req, res) => ok(res, await sess.liveView(A(req), P(req), z.object({ shopId: objectId.optional() }).parse(req.query).shopId))));
 projectLifecycleRouter.post(`${base}/sessions/:sessionId/force-end`, authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.forceEnd(A(req), p.projectId, p.sessionId, sess.forceEndBody.parse(req.body))); }));

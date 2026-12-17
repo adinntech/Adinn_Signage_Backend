@@ -481,7 +481,7 @@ export async function decideApproval(projectId: string, body: z.infer<typeof dec
 }
 
 /** Head approval flow: the lines of the latest version; null for an older plan (Finance special approval, no gate here). */
-export async function headLines(plan: { project: unknown; approvalFlow?: string | null }): Promise<PlanItem[] | null> {
+export async function headLines(plan: { project: Types.ObjectId; approvalFlow?: string | null }): Promise<PlanItem[] | null> {
   if (plan.approvalFlow !== 'HEAD') return null;
   const v = await PlanVersion.findOne({ project: plan.project }).sort({ versionNo: -1 }).lean();
   return (v?.items as PlanItem[] | undefined) ?? [];
@@ -528,7 +528,7 @@ export async function assignPlan(projectId: string, actor: Actor) {
     const filters = mine
       ? mine.map((i) => ({
           project: projectId, deletedAt: null, _id: { $in: i.siteIds },
-          $or: i.kind === 'VENDOR' ? [{ channel: { $ne: 'VENDOR' } }, { vendor: { $ne: i.vendor } }] : [{ channel: { $ne: 'IN_HOUSE' } }, { assignedTo: { $nin: [null, i.employee] } }],
+          $or: i.kind === 'VENDOR' ? [{ channel: { $ne: 'VENDOR' as const } }, { vendor: { $ne: i.vendor } }] : [{ channel: { $ne: 'IN_HOUSE' as const } }, { assignedTo: { $nin: [null, i.employee] } }],
         }))
       : [legShopFilter(projectId, leg)];
     for (const filter of filters) {

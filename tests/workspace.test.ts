@@ -165,7 +165,7 @@ describe('activity', () => {
   it('lists business events from the project, its order and its code requests, newest first, without shop-level noise', async () => {
     const { AuditLog } = await import('../src/modules/audit/auditLog.model');
     const { CodeRequest } = await import('../src/modules/codeRequests/codeRequest.model');
-    const req = await CodeRequest.create({ order: orderId, client: (await (await import('../src/modules/projects/project.model')).Project.findById(projectId))!.client, kind: 'CLIENT_CODE', status: 'CONFIRMED', active: true, confirmedCode: 'CLI-W001' });
+    const req = await CodeRequest.create({ order: orderId, client: (await (await import('../src/modules/projects/project.model')).Project.findById(projectId))!.client ?? undefined, kind: 'CLIENT_CODE', status: 'CONFIRMED', active: true, confirmedCode: 'CLI-W001' });
     const log = (over: Record<string, unknown>) => AuditLog.create({ user: uid.CS, entity: 'Project', entityId: projectId, project: projectId, action: 'UPDATE', ...over } as never);
     await log({ action: 'CREATE' });
     await log({ action: 'STATUS_CHANGE', changes: [{ field: 'status', oldValue: 'PLANNING', newValue: 'IN_PROGRESS' }] });

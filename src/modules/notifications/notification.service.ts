@@ -13,7 +13,7 @@ import { Notification, type NotificationKind } from './notification.model';
 
 /** Kinds that need someone to act, so they are also emailed. The rest stay in the app to avoid inbox noise. */
 /** Events that must reach a phone with the app closed. */
-const MOBILE_PUSH_KINDS = new Set<NotificationKind>(['TRACKING_ALERT']);
+const MOBILE_PUSH_KINDS = new Set<NotificationKind>(['TRACKING_ALERT', 'START_REMINDER', 'SESSION_AUTO_ENDED']);
 const EMAIL_KINDS = new Set<NotificationKind>(['PROJECT_ASSIGNED', 'PROJECT_REASSIGNED', 'PROJECT_CANCELLED', 'PROJECT_LOSS', 'APPROVAL_CORRECTION', 'ORDER_ASSIGNED']);
 const MAX_ATTEMPTS = 3;
 const OPS_ROLES = new Set(['OPERATIONS', 'RECCE_COORDINATOR']);
@@ -150,7 +150,7 @@ export async function deliverMobilePush(notificationId: string): Promise<void> {
   d.attempts = (d.attempts ?? 0) + 1;
   d.updatedAt = new Date();
   try {
-    const r = await sendMobilePush(String(n.recipient), { title: n.title, body: n.body, channelId: 'tracking_alerts', tag: String(n._id), data: { route: n.kind === 'TRACKING_ALERT' ? 'tracking_status' : 'notifications', notificationId: String(n._id) } });
+    const r = await sendMobilePush(String(n.recipient), { title: n.title, body: n.body, channelId: 'tracking_alerts', tag: String(n._id), data: { route: n.kind === 'TRACKING_ALERT' ? 'tracking_status' : n.kind === 'START_REMINDER' || n.kind === 'SESSION_AUTO_ENDED' ? 'project' : 'notifications', notificationId: String(n._id), ...(n.project ? { projectId: String(n.project) } : {}) } });
     if (r.sent > 0) { d.status = 'SENT'; d.sentAt = new Date(); d.lastError = undefined as never; }
     else { d.status = 'FAILED'; d.lastError = r.error ?? 'No phone accepted the notification'; }
   } catch (e) {
@@ -245,6 +245,9 @@ const WEB_KIND: Record<NotificationKind, string> = {
   RECCE_REVIEWED: 'activity',
   RECCE_MESSAGE: 'activity',
   TRACKING_ALERT: 'activity',
+  START_REMINDER: 'activity',
+  START_ESCALATION: 'activity',
+  SESSION_AUTO_ENDED: 'activity',
 };
 
 type NotificationRow = {

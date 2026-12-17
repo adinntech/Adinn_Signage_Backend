@@ -5,6 +5,7 @@ import { AppError } from '../../common/errors';
 import { assertNotCancelled } from '../../common/project-access';
 import { objectId, type Actor } from '../../common/query';
 import { recordAudit } from '../audit/audit.service';
+import type { Role } from '../roles/roles';
 import { clientNameOf } from '../clients/clientDetails';
 import { getPolicy as getApprovalPolicy, needsCmd } from '../inhouse-approval/inhouseApproval.service';
 import { notify } from '../notifications/notification.service';
@@ -17,7 +18,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { calculateLeg } from './costing.calc';
 import { CostPlan } from './costing.model';
 import { autoAssignApproved, getPlan, getPolicy, legInput, legShopFilter, personTrip, ratesOf, requireProject, syncInhouseSuspense, tripContext, vendorKmForLeg, withLiveTravel, type LegDoc } from './costing.service';
-import { PlanVersion, type ItemStatus, type PlanItem } from './planVersion.model';
+import { PlanVersion, type ItemStatus, type PlanItem, type PlanItemFields } from './planVersion.model';
 import { mailCmdApprovedSafe } from '../inhouse-allowance/inhouseAllowance.service';
 
 /**
@@ -87,9 +88,9 @@ export const sumNums = (a: Nums, b: Nums): Nums => ({
   tripStart: [a.tripStart, b.tripStart].filter(Boolean).sort()[0], tripEnd: [a.tripEnd, b.tripEnd].filter(Boolean).sort().pop(),
 });
 const nameOf = async (id: string) => (await User.findById(id).select('name').lean())?.name ?? null;
-const usersWithRole = async (role: string) => (await User.find({ role, isActive: true, deletedAt: null }).select('_id').lean()).map((u) => u._id);
+const usersWithRole = async (role: Role) => (await User.find({ role, isActive: true, deletedAt: null }).select('_id').lean()).map((u) => u._id);
 
-type NewItem = Omit<PlanItem, 'decisions' | 'status' | 'change' | 'carriedFrom' | 'fingerprint' | 'needsCmd'>;
+type NewItem = Omit<PlanItemFields, 'decisions' | 'status' | 'change' | 'carriedFrom' | 'fingerprint' | 'needsCmd'>;
 
 /** The plan's areas as lines: one per vendor area, one per in-house person (shops split when several people share an area). */
 async function buildItems(projectId: string, body: z.infer<typeof submitBody>) {
@@ -289,7 +290,7 @@ export async function getApproval(projectId: string) {
   const onPhone = new Map<string, number>();
   for (const i of (versions[0]?.items ?? []) as PlanItem[]) {
     if (i.status !== 'APPROVED' || !i.siteIds.length) continue;
-    const q = i.kind === 'IN_HOUSE' ? { assignedTo: i.employee } : { channel: 'VENDOR', vendor: i.vendor, assignedTo: { $ne: null } };
+    const q = i.kind === 'IN_HOUSE' ? { assignedTo: i.employee } : { channel: 'VENDOR' as const, vendor: i.vendor, assignedTo: { $ne: null } };
     onPhone.set(i.key, await Site.countDocuments({ _id: { $in: i.siteIds }, deletedAt: null, ...q }));
   }
   return {

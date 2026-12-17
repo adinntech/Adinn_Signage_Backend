@@ -31,7 +31,7 @@ async function vendorOf(actor: Actor) {
 
 /** The vendor's shops that this login may see: shops given to this login, and shops not yet given to any login of the vendor. */
 const mine = (vendor: Types.ObjectId, actor: Actor) => ({
-  channel: 'VENDOR', vendor, deletedAt: null,
+  channel: 'VENDOR' as const, vendor, deletedAt: null,
   $or: [{ assignedTo: new Types.ObjectId(actor.id) }, { assignedTo: null }],
 });
 

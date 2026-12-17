@@ -19,6 +19,7 @@ import { suspenseRouter } from './modules/suspense/suspense.routes';
 import { inhouseAllowanceRouter } from './modules/inhouse-allowance/inhouseAllowance.routes';
 import { recceBillRouter } from './modules/recce-bills/recceBill.routes';
 import { recceReturnRouter } from './modules/recce-returns/recceReturn.routes';
+import { travelRouter } from './modules/travel/travel.routes';
 import { shopContactRouter } from './modules/shop-contact/shopContact.routes';
 import { shopRefusalRouter } from './modules/shop-refusal/shopRefusal.routes';
 import { projectLifecycleRouter } from './modules/project-lifecycle/lifecycle.routes';
@@ -95,6 +96,7 @@ export function createApp() {
   app.use('/api/v1', inhouseAllowanceRouter);
   app.use('/api/v1', recceBillRouter);
   app.use('/api/v1', recceReturnRouter);
+  app.use('/api/v1', travelRouter);
   app.use('/api/v1', shopContactRouter);
   app.use('/api/v1', shopRefusalRouter);
   app.use('/api/v1', projectLifecycleRouter);

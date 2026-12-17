@@ -78,8 +78,8 @@ async function makeProject(shops: Shop[], legs: { district: string; vendor: stri
   const { Site } = await import('../src/modules/sites/site.model');
   const ids: string[] = [];
   for (const [i, s] of shops.entries()) {
-    const base = { project: projectId, seq: i + 1, scenario: 'MEASUREMENT_REQUIRED', siteCode: `RF${counter}-S${i + 1}`, shopName: `R${counter}-${i}`, district: s.district ?? 'Madurai', mobile: `9843${String(400000 + counter * 100 + i)}`, lat: 9.9, lng: 78.1 };
-    const doc = s.channel === 'VENDOR' ? { ...base, channel: 'VENDOR', vendor: vendor[s.vendor ?? 'A'], assignedTo: uid[s.person], assignedToAt: new Date() } : { ...base, channel: 'IN_HOUSE', assignedTo: uid[s.person], assignedToAt: new Date() };
+    const base = { project: projectId, seq: i + 1, scenario: 'MEASUREMENT_REQUIRED' as const, siteCode: `RF${counter}-S${i + 1}`, shopName: `R${counter}-${i}`, district: s.district ?? 'Madurai', mobile: `9843${String(400000 + counter * 100 + i)}`, lat: 9.9, lng: 78.1 };
+    const doc = s.channel === 'VENDOR' ? { ...base, channel: 'VENDOR' as const, vendor: vendor[s.vendor ?? 'A'], assignedTo: uid[s.person], assignedToAt: new Date() } : { ...base, channel: 'IN_HOUSE' as const, assignedTo: uid[s.person], assignedToAt: new Date() };
     const [created] = await Site.create([doc]);
     ids.push(String(created!._id));
   }
@@ -402,6 +402,36 @@ describe('shop refusal: review, entitlement and revert', () => {
     // Tracking rows on the web carry the badge too.
     const rows = (await api().get(`/api/v1/recce-review/tracking/projects/${p.projectId}/shops`).set(as('OPS'))).body.data;
     expect((rows.items ?? rows).find((r: { siteId: string }) => r.siteId === s)?.refusal).toMatchObject({ status: 'REVERTED' });
+  });
+
+  it('tracking status: an approved latest refusal is its own state (not In Progress); pending / reverted keep the recce status', async () => {
+    const p = await makeProject([{ person: 'EXEC', channel: 'IN_HOUSE' }, { person: 'EXEC', channel: 'IN_HOUSE' }]);
+    const [a, b] = p.ids as [string, string];
+    await ready('EXEC', p.projectId, a);
+    expect((await attempt('EXEC', b, true, 0)).status).toBe(201);
+    expect((await refuse('EXEC', a)).status).toBe(201);
+    expect((await refuse('EXEC', b)).status).toBe(201);
+    const [ra] = (await review('OPS', a)).body.data.items;
+    await decide('OPS', ra.id, 'approve', { expectedRev: 0 }); // b stays PENDING_REVIEW
+    const shops = async (status?: string) => {
+      const r = await api().get(`/api/v1/recce-review/tracking/projects/${p.projectId}/shops`).set(as('OPS')).query(status ? { status } : {});
+      expect(r.status).toBe(200);
+      return r.body.data.items as { siteId: string; status: string; refusalApproved: boolean; refusal: { status: string } | null }[];
+    };
+    const all = await shops();
+    const rowA = all.find((r) => r.siteId === a)!;
+    const rowB = all.find((r) => r.siteId === b)!;
+    expect(rowA).toMatchObject({ refusalApproved: true, refusal: { status: 'APPROVED' } });
+    expect(rowB).toMatchObject({ refusalApproved: false, refusal: { status: 'PENDING_REVIEW' } });
+    // The recce status filter never returns the approved-refusal shop; the pending one keeps its own status.
+    expect((await shops(rowA.status)).some((r) => r.siteId === a)).toBe(false);
+    expect((await shops(rowB.status)).some((r) => r.siteId === b)).toBe(true);
+    expect((await shops('REFUSAL_APPROVED')).map((r) => r.siteId)).toEqual([a]);
+    // Revert: back to the recce status, no longer counted as refused.
+    await decide('OPS', ra.id, 'revert', { expectedRev: 1, reason: 'Owner agreed later', confirm: true });
+    expect((await shops('REFUSAL_APPROVED')).length).toBe(0);
+    expect((await shops()).find((r) => r.siteId === a)).toMatchObject({ refusalApproved: false, refusal: { status: 'REVERTED' } });
+    expect((await api().get(`/api/v1/recce-review/tracking/projects/${p.projectId}/shops`).set(as('OPS')).query({ status: 'SHOP_REFUSED' })).status).toBe(422);
   });
 
   it('files: reviewers stream the visit photo; other users and unknown ids get nothing', async () => {

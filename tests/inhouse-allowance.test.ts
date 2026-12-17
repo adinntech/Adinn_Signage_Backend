@@ -20,7 +20,7 @@ const plus = (n: number) => new Date(Date.now() + n * 86_400_000 + 5.5 * 3_600_0
 const ROWS = [
   { fromDate: plus(2), toDate: plus(3), description: 'Karuppasami Food', days: 2, perDay: 300 },
   { fromDate: plus(2), toDate: plus(3), description: 'Bus fare from Madurai to Perambalur, Ariyalur to Madurai Up & Down', days: 1, perDay: 900 },
-];
+] as const;
 
 beforeAll(async () => {
   mongod = await MongoMemoryServer.create();

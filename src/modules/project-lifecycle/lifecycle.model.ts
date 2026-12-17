@@ -66,7 +66,7 @@ const sessionSchema = new Schema(
     startKey: { type: String, required: true },
     endedAt: { type: Date, default: null },
     endedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
-    endKind: { type: String, enum: ['END', 'COMPLETE_END', 'FORCE_END', null], default: null },
+    endKind: { type: String, enum: ['END', 'COMPLETE_END', 'FORCE_END', 'AUTO_END', null], default: null },
     endKey: { type: String, default: null },
     /** End location: the fix, or why there is none (never invented, never the Start fix). */
     endGps: { type: gpsSchema, default: undefined },
@@ -97,6 +97,9 @@ const sessionSchema = new Schema(
       ),
       default: () => ({ health: 'UNKNOWN', fixCount: 0 }),
     },
+    /** Automatic daily End (9:30 PM IST): `endedAt` = the effective cutoff, `endProcessedAt` = when the server really closed it. */
+    endProcessedAt: { type: Date, default: null },
+    autoEnd: { type: new Schema({ reason: String, businessDate: String, executionId: String, late: Boolean }, { _id: false }), default: undefined },
     /** What the person had when the session closed (server counted). */
     endSummary: { type: Schema.Types.Mixed, default: null },
   },

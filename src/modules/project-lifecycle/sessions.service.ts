@@ -1,4 +1,5 @@
 import ExcelJS from 'exceljs';
+import { onSessionForceEnded } from '../travel/travel.service';
 import { Types } from 'mongoose';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
@@ -15,6 +16,9 @@ import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert } from './lifecycle.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
+import { buildRoadRoute, planSummary, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
+import { BikeJourney, TravelRecord } from '../travel/travel.model';
+import { timelineOf } from './timeline';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const MAX_ROUTE_POINTS = 1500;
@@ -32,6 +36,9 @@ export const sessionsQuery = z.object({
   limit: z.coerce.number().int().min(1).max(100).default(20),
 });
 export const sessionParam = z.object({ projectId: objectId, sessionId: objectId });
+/** Optional day scope of the road route: a real calendar day, read as an Asia/Kolkata day. Strict: a mistyped parameter never routes the whole session. */
+const istDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine((v) => { const d = new Date(`${v}T00:00:00Z`); return !Number.isNaN(+d) && d.toISOString().slice(0, 10) === v; }, 'Not a calendar day');
+export const roadQuery = z.object({ day: istDay.optional() }).strict();
 export const forceEndBody = z.object({ reason: z.string().trim().min(5).max(500), confirm: z.literal(true), idempotencyKey: z.string().trim().min(8).max(80).optional() }).strict();
 
 /* ------------------------------------------------ helpers ------------------------------------------------ */
@@ -129,6 +136,7 @@ function itemOf(s: any, who: Map<string, any>, current: Map<string, number>, dis
     start: { at: s.startedAt, gps: s.startGps ? { lat: s.startGps.lat, lng: s.startGps.lng, accuracy: s.startGps.accuracy, flags: s.startGps.flags ?? [] } : null },
     end: s.endedAt ? { at: s.endedAt, gps: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy, flags: s.endGps.flags ?? [] } : null, locationUnavailable: s.endLocation?.unavailable ? { reason: s.endLocation.reason, attemptedAt: s.endLocation.attemptedAt } : null } : null,
     endKind: s.endKind ?? null,
+    autoEnded: s.endKind === 'AUTO_END' ? { reason: s.autoEnd?.reason ?? 'DAILY_CUTOFF', businessDate: s.autoEnd?.businessDate ?? null, effectiveAt: s.endedAt, processedAt: s.endProcessedAt ?? null, late: !!s.autoEnd?.late } : null,
     forced: s.endKind === 'FORCE_END' ? { reason: s.forceReason ?? '' } : null,
     durationMs: fullMs(s, now),
     applicableMs: overlapMs(s, now, from, to),
@@ -202,9 +210,94 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
     sessionDurationMs: fullMs(s, now),
     latestAccepted: r.points.length ? { at: r.points[r.points.length - 1]!.capturedAt, lat: r.points[r.points.length - 1]!.lat, lng: r.points[r.points.length - 1]!.lng, accuracy: r.points[r.points.length - 1]!.accuracy } : null,
     totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
+    // Additive, derived (never stored): stationary episodes, travel / stationary / unknown intervals and the cleaned path to draw.
+    analysis: analysisOf(timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null }), MAX_ROUTE_POINTS),
     distanceNote: `Estimated from GPS samples (straight lines between accepted points), not road distance. Points less accurate than ${r.rules.maxAccuracyM} m, repeated readings and jumps faster than ${r.rules.maxSpeedKmh} km/h are left out; missing intervals are not filled in.`,
     tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, lastFix: s.tracking?.lastFix ?? null, failure: s.tracking?.failure ?? null, nextCaptureAt: s.endedAt || !s.tracking?.lastFixAt ? null : new Date(+s.tracking.lastFixAt + 10 * 60_000), stale: !s.endedAt && +now - +(s.tracking?.lastFixAt ?? s.startedAt) > env.TRACKING_ALERT_MINUTES * 60_000 },
   };
+}
+
+const roadOff = () => env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_KEY;
+
+/** Recorded points and routing rule of ONE session (always the whole session: a day scope is applied later, pair by pair). Reads only. */
+async function roadInputs(s: Awaited<ReturnType<typeof sessionOf>>) {
+  const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
+  // The cleaned path (stationary jitter collapsed to one place, single outliers left out): no request is spent on GPS noise.
+  const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
+  const first = pts[0], last = pts[pts.length - 1];
+  const grace = 5 * 60_000;
+  const journeys = first && last
+    ? await BikeJourney.find({ user: s.assignee, status: { $in: ['ACTIVE', 'CLOSED'] }, 'start.capturedAt': { $lte: new Date(+last.capturedAt + grace) }, $or: [{ status: 'ACTIVE' }, { 'end.capturedAt': { $gte: new Date(+first.capturedAt - grace) } }] }).select('status start.capturedAt end.capturedAt').lean()
+    : [];
+  // Travel-mode resolver (route display only; petrol claim evidence and travel records are never changed). Precedence per pair:
+  //  A confirmed bike journey -> TWO_WHEELER / JOURNEY (always wins, only its own interval)
+  //  B declared BIKE / WITH_BIKE -> TWO_WHEELER / DECLARED_MODE (whole session; no odometer needed)
+  //  C travel mode genuinely unknown (vendor / legacy: no record) -> TWO_WHEELER / ASSUMED (labelled)
+  //  D explicit PUBLIC_TRANSPORT / WITHOUT_BIKE -> DRIVE / PUBLIC_TRANSPORT_ESTIMATE (a road estimate, not proof of a car or bus)
+  //  E BOTH -> journeys TWO_WHEELER, every other interval DRIVE / PUBLIC_TRANSPORT_ESTIMATE
+  const record = await TravelRecord.findOne({ project: s.project, user: s.assignee }).select('mode sessions').lean();
+  const entry = record?.sessions?.find((x) => String(x.session) === String(s._id));
+  const declared = entry?.mode ?? record?.mode ?? null;
+  const intervals = journeys.map((j) => ({ from: j.start.capturedAt, to: j.status === 'ACTIVE' ? null : j.end?.capturedAt ?? new Date(+j.start.capturedAt) }));
+  const whole: PairPlan = declared === 'BIKE' || declared === 'WITH_BIKE' ? { mode: 'TWO_WHEELER', basis: 'DECLARED_MODE' }
+    : declared === 'PUBLIC_TRANSPORT' || declared === 'WITHOUT_BIKE' || declared === 'BOTH' ? { mode: 'DRIVE', basis: 'PUBLIC_TRANSPORT_ESTIMATE' }
+    : { mode: 'TWO_WHEELER', basis: 'ASSUMED' };
+  const bikeBasis = journeys.length ? 'JOURNEY' : whole.basis;
+  const rule = travelPairRule(intervals, new Date(), { ...whole, from: s.startedAt, to: s.endedAt ?? null });
+  return { pts, rule, journeys, bikeBasis };
+}
+
+/**
+ * Dry run for the same scope and access rule as `sessionRoadRoute`: window count and the most provider requests one load can send now.
+ * Never calls the road service and never takes budget. The limits are per build (each explicit load), not cumulative over loads.
+ */
+export async function sessionRoadPlan(actor: Actor, projectId: string, sessionId: string, day: string | null = null) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  if (roadOff()) return { sessionId: String(s._id), day, enabled: false, eligible: 0, notBike: 0, stationary: 0, gaps: 0, windows: 0, buildCap: env.TRACKING_ROAD_ROUTE_MAX_REQUESTS, capped: 0, remainingToday: 0, upperBound: 0 };
+  const { pts, rule } = await roadInputs(s);
+  return { sessionId: String(s._id), day, enabled: true, ...planSummary(pts, rule, day) };
+}
+
+/**
+ * Estimated road route of ONE session (web History view). Same access rule and the same accepted points as `sessionRoute`; the road
+ * path between two recorded points is reconstructed geometry for display only (never stored, never a visit, never money).
+ * `day` (YYYY-MM-DD, Asia/Kolkata, END-point rule) limits windows, requests and the answer to that day; without it the whole session.
+ * TRACKING_ROAD_ROUTE=OFF (default) answers `enabled:false` and sends no request to any map service.
+ */
+export async function sessionRoadRoute(actor: Actor, projectId: string, sessionId: string, day: string | null = null) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  const off = roadOff();
+  // TWO_WHEELER is used only inside CONFIRMED bike journeys (odometer evidence); every other interval stays sampled GPS.
+  const base = { sessionId: String(s._id), day, enabled: !off, provider: off ? null : 'GOOGLE_ROUTES', travelMode: 'PER_SEGMENT', modeAssumed: false,
+    note: 'Estimated Road Route: a plausible road path between two recorded GPS points (two-wheeler for a confirmed journey, declared bike mode or — when the travel mode was not recorded — an explicitly labelled assumption; ordinary roads for public transport / Without Bike). The person may have taken a different road. Recorded points are unchanged; gaps over 30 minutes are never joined. It is not proof of the road actually travelled or of the vehicle used.' };
+  if (off) return { ...base, segments: [], gaps: [], roadDistanceM: null, coverage: null, bikeJourneys: 0, bikeBasis: 'NONE', usage: null, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
+  const { pts, rule, journeys, bikeBasis } = await roadInputs(s);
+  const last = pts[pts.length - 1];
+  const key = `${String(s._id)}|${day ?? 'ALL'}|${pts.length}|${last ? +last.capturedAt : 0}`;
+  const r = await buildRoadRoute(key, pts, ROAD_MODE, rule, day);
+  const count = (k: string) => r.segments.filter((x) => x.kind === k).length;
+  const notBike = r.segments.filter((x) => x.reason === 'NOT_BIKE_JOURNEY').length;
+  const byBasis = (k: string) => r.segments.filter((x) => x.kind === 'ROAD' && x.basis === k).length;
+  const moving = r.segments.filter((x) => x.kind !== 'STATIONARY');
+  const unroutedM = r.segments.filter((x) => x.kind === 'UNRESOLVED').reduce((n, x) => n + x.straightM, 0);
+  const byConfidence = (k: string) => r.segments.filter((x) => x.kind === 'ROAD' && x.confidence === k).length;
+  const gapMs = r.gaps.reduce((n, g) => n + (+g.toAt - +g.fromAt), 0);
+  return {
+    ...base,
+    segments: r.segments, gaps: r.gaps,
+    roadDistanceM: r.segments.reduce((n, x) => n + (x.kind === 'ROAD' ? x.roadM ?? 0 : 0), 0),
+    coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), notBike, roadByBasis: { JOURNEY: byBasis('JOURNEY'), DECLARED_MODE: byBasis('DECLARED_MODE'), ASSUMED: byBasis('ASSUMED'), PUBLIC_TRANSPORT_ESTIMATE: byBasis('PUBLIC_TRANSPORT_ESTIMATE') },
+      // Routed share of the MOVING intervals; unrouted distance is the straight sampled distance of unresolved pairs (kept out of the road total).
+      confidence: { HIGH: byConfidence('HIGH'), ACCEPTABLE: byConfidence('ACCEPTABLE'), LOW: byConfidence('LOW') }, maxSnapM: Math.max(0, ...r.segments.map((x) => Math.max(x.snapStartM ?? 0, x.snapEndM ?? 0))),
+      roadSharePercent: moving.length ? Math.round((count('ROAD') / moving.length) * 100) : null, unroutedStraightM: Math.round(unroutedM), gapMs, requests: r.requests, notRequested: r.notRequested },
+    bikeJourneys: journeys.length, bikeBasis, usage: roadUsage(),
+    issue: r.issue,
+  };
+}
+
+/** The timeline with its drawn path thinned to max points (episodes, intervals and the summary always come from every accepted point). */
+function analysisOf(t: ReturnType<typeof timelineOf>, max: number) {
+  return { ...t, path: sample(t.path, max), thinned: t.path.length > max };
 }
 
 const VISIT_MERGE_GAP_MS = 10 * 60_000; // app back in front within 10 min on the same shop = the same visit
@@ -402,6 +495,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       end: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy } : null,
       distanceM: Math.round(r.distanceM), acceptedPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy,
       stationaryMs: st.episodes.reduce((n, e) => n + e.durationMs, 0), missingIntervals: st.missingIntervals,
+      analysis: analysisOf(timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null }), MAX_POINTS_PER_SESSION),
       points: sample(r.points, MAX_POINTS_PER_SESSION).map((x) => ({ at: x.capturedAt, lat: x.lat, lng: x.lng, accuracy: x.accuracy, source: x.source, legM: Math.round(x.legM), quality: x.quality ?? null, sync: +x.receivedAt - +x.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME' })),
       lastLocation: s.tracking?.lastFix?.lat != null ? { lat: s.tracking.lastFix.lat, lng: s.tracking.lastFix.lng, accuracy: s.tracking.lastFix.accuracy, at: lastAt, stale, live: !stale && !s.endedAt } : null,
       tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },
@@ -449,6 +543,7 @@ export async function forceEnd(actor: Actor, projectId: string, sessionId: strin
   const ev = await Site.find({ project: s.project, assignedTo: s.assignee, deletedAt: null }).select('_id').lean();
   await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: now, endedBy: oid(actor.id), endKind: 'FORCE_END', forcedBy: oid(actor.id), forceReason: input.reason, endKey: input.idempotencyKey ?? `force-${String(s._id)}`, assignedAtEnd: { count: ev.length, ids: ev.map((x) => x._id) }, endLocation: { unavailable: true, reason: 'FORCE_ENDED', attemptedAt: now }, 'tracking.health': 'STOPPED' } });
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
+  await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence is invented)
   await recordAudit({ actor, action: 'PROJECT_FORCE_ENDED', entity: 'ProjectLifecycle', entityId: String(rec._id), project: s.project, reason: input.reason }).catch(() => undefined);
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'ACTIVITY', title: 'Project session ended by Operations', body: `Recce Operations ended your session on ${project?.code ?? 'the project'}. Reason: ${input.reason}`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), actorId: actor.id, dedupe: () => `force-end:${String(s._id)}` });

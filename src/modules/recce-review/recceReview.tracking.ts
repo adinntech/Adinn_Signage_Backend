@@ -27,7 +27,8 @@ export const trackingShopsQuery = z.object({
   channel: z.enum(['all', 'VENDOR', 'IN_HOUSE']).default('all'),
   vendor: member.optional(),
   staff: member.optional(),
-  status: z.enum(['all', ...TRACK_STATUSES]).default('all'),
+  // REFUSAL_APPROVED (additive filter value): shops whose latest refusal is approved. Those shops never match a recce status filter.
+  status: z.enum(['all', ...TRACK_STATUSES, 'REFUSAL_APPROVED']).default('all'),
   approval: z.enum(['all', 'PENDING', 'APPROVED', 'REJECTED']).default('all'),
   district: z.string().trim().max(80).optional(),
   q: z.string().trim().max(100).optional(),
@@ -136,12 +137,17 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
   const team = (s: Row) => (s.channel === 'VENDOR' ? (vNames.get(String(s.vendor)) ?? null) : s.channel === 'IN_HOUSE' ? (uNames.get(String(s.assignedTo)) ?? null) : null);
   const csOf = (s: Row) => stageDecision(subBy.get(String(s._id)), 'CS')?.decision ?? null;
 
+  // The latest refusal per shop decides the effective state: an APPROVED latest refusal = resolved as refused (a reverted /
+  // rejected / pending one does not). Only read when a status filter is used; the page rows read their own below.
+  const latestAll = q.status !== 'all' ? await latestRefusals(sites.map((s) => s._id)) : null;
+  const refusedOf = (s: Row) => latestAll?.get(String(s._id))?.status === 'APPROVED';
   const list = sites.filter((s) => {
     const st = trackStatus(s, subBy.get(String(s._id)));
     if (q.channel !== 'all' && s.channel !== q.channel) return false;
     if (q.vendor && !(s.channel === 'VENDOR' && memberKey(s) === q.vendor)) return false;
     if (q.staff && !(s.channel === 'IN_HOUSE' && memberKey(s) === q.staff)) return false;
-    if (q.status !== 'all' && st !== q.status) return false;
+    if (q.status === 'REFUSAL_APPROVED') { if (!refusedOf(s)) return false; }
+    else if (q.status !== 'all' && (st !== q.status || refusedOf(s))) return false;
     if (q.approval !== 'all') {
       const d = csOf(s);
       if (q.approval === 'PENDING' && d !== 'PENDING') return false;
@@ -186,6 +192,8 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
       contact: s.channel ? (contacts.get(String(s._id)) ?? null) : null,
       // Shop refusal (additive): latest refusal of the shop, for the badge and the review card.
       refusal: ref ? { id: String(ref._id), status: ref.status as string, reasonLabel: ref.reasonLabel as string } : null,
+      // Additive: the latest refusal is approved, so the recce status (`status` kept unchanged for older consumers) is not the shop's state.
+      refusalApproved: ref?.status === 'APPROVED',
     };
   });
   const districts = [...new Set(sites.map((s) => s.district).filter(Boolean).map(String))].sort();

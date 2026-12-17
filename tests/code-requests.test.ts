@@ -121,7 +121,9 @@ describe('code request email', () => {
     const o1 = await makeOrder();
     await send(o1, [mail(['CLIENT_CODE'])], 'client-key-0001');
     await confirm(o1, 'CLIENT_CODE', 'CLI-ZZ99');
-    const o2 = await makeOrder('CS', (await (await import('../src/modules/sales/sales.model')).SalesOrder.findById(o1).lean())!.client.toString());
+    const o1Client = (await (await import('../src/modules/sales/sales.model')).SalesOrder.findById(o1).lean())?.client;
+    if (!o1Client) throw new Error('The first order has no client');
+    const o2 = await makeOrder('CS', o1Client.toString());
     const again = await send(o2, [mail(['CLIENT_CODE'])], 'client-key-0002');
     expect(again.status).toBe(409);
     expect(again.body.error.message).toContain('CLI-ZZ99');
@@ -285,7 +287,7 @@ describe('create project from the order', () => {
     contacts: [{ name: 'Ravi Kumar', email: 'ravi@client.test', phone: '9876543210' }], instructions: 'Call before visiting', ...over,
   });
   const draft = (order: string, role = 'CS') => api().get(`/api/v1/sales/orders/${order}/project-draft`).set(as(role));
-  const create = (order: string, b: unknown, role = 'CS') => api().post(`/api/v1/sales/orders/${order}/project`).set(as(role)).send(b);
+  const create = (order: string, b: object, role = 'CS') => api().post(`/api/v1/sales/orders/${order}/project`).set(as(role)).send(b);
 
   it('needs both confirmed codes, then creates the project with the confirmed code and assigns it', async () => {
     const order = await makeOrder();
@@ -340,7 +342,7 @@ describe('recce assignment', () => {
     return order;
   };
   const view = (order: string, role = 'CS') => api().get(`/api/v1/sales/orders/${order}/recce-assignment`).set(as(role));
-  const assign = (order: string, b: unknown, role = 'CS') => api().post(`/api/v1/sales/orders/${order}/recce-assignment`).set(as(role)).send(b);
+  const assign = (order: string, b: object, role = 'CS') => api().post(`/api/v1/sales/orders/${order}/recce-assignment`).set(as(role)).send(b);
 
   it('lists the team with workload, assigns with a note and due date, keeps the history and allows a reassignment', async () => {
     const order = await setup();

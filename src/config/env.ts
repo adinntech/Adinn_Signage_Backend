@@ -56,6 +56,15 @@ const schema = z
     GOOGLE_MAPS_API_KEY: z.string().default(''),
     /** Route type used with the Google key. TWO_WHEELER matches a recce person on a bike. */
     GOOGLE_TRAVEL_MODE: z.enum(['TWO_WHEELER', 'DRIVE']).default('TWO_WHEELER'),
+    /**
+     * Estimated road route between recorded tracking points (web History view). OFF by default: GOOGLE turns on extra paid Google
+     * Routes API requests and needs business approval first. The stored GPS points are never changed.
+     */
+    TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE']).default('OFF'),
+    /** Upper bound of Routes API requests for one session route (each request covers up to 25 recorded points). */
+    TRACKING_ROAD_ROUTE_MAX_REQUESTS: z.coerce.number().int().min(1).max(100).default(20),
+    /** Routes API requests the server may send per UTC day (counter in memory; a restart resets it). Route geometry is never cached or stored. */
+    TRACKING_ROAD_ROUTE_DAILY_BUDGET: z.coerce.number().int().min(1).max(100000).default(300),
     /** Email notifications. Leave SMTP_HOST empty to keep notifications in-app only (deliveries are recorded as SKIPPED). */
     /** Browser push (Chrome/Edge/Firefox) for people who have allowed notifications. Generate with `npx web-push generate-vapid-keys`. */
     VAPID_PUBLIC_KEY: optional,
@@ -170,6 +179,19 @@ const schema = z
     /** The periodic-fix purge only runs when this is "true" (off by default; session metadata and START / END fixes are never purged). */
     GPS_RETENTION_PURGE: z.enum(['true', 'false']).default('false'),
     TRACKING_SWEEP_MINUTES: z.coerce.number().int().min(1).max(60).default(5),
+    /** Daily Start reminders + Operations escalation + 9:30 PM automatic session End (all times Asia/Kolkata, "HH:MM"). Off until enabled. */
+    START_REMINDER_ENABLED: z.enum(['true', 'false']).default('false'),
+    START_REMINDER_TIME_1: z.string().regex(/^\d{2}:\d{2}$/).default('08:30'),
+    START_REMINDER_TIME_2: z.string().regex(/^\d{2}:\d{2}$/).default('09:00'),
+    START_REMINDER_TIME_3: z.string().regex(/^\d{2}:\d{2}$/).default('09:30'),
+    START_ESCALATION_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('09:31'),
+    /** A stage that is processed later than this many minutes after its scheduled time is skipped (never a burst of missed reminders). */
+    START_REMINDER_GRACE_MINUTES: z.coerce.number().int().min(1).max(120).default(10),
+    SESSION_AUTO_END_ENABLED: z.enum(['true', 'false']).default('false'),
+    SESSION_AUTO_END_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('21:30'),
+    /** A cutoff older than this many hours is not processed retroactively (the next cutoff ends the session instead). */
+    SESSION_AUTO_END_MAX_LATE_HOURS: z.coerce.number().int().min(1).max(48).default(6),
+    AUTOMATION_TICK_SECONDS: z.coerce.number().int().min(10).max(300).default(60),
     /** Retention purge: most fixes removed per batch (bounded deletes). */
     GPS_RETENTION_BATCH: z.coerce.number().int().min(100).max(50000).default(5000),
     /** Estimated route: samples less accurate than this (metres) or implying a faster speed (km/h) are left out of the distance. */

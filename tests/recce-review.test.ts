@@ -4,6 +4,8 @@ import request from 'supertest';
 import os from 'node:os';
 import path from 'node:path';
 import type { Express } from 'express';
+import type { Role } from '../src/modules/roles/roles';
+import type { Types } from 'mongoose';
 
 let mongod: MongoMemoryServer;
 let app: Express;
@@ -12,6 +14,12 @@ const tokens: Record<string, string> = {};
 const as = (k: string) => ({ Authorization: `Bearer ${tokens[k]}` });
 const api = () => request(app);
 const ids: Record<string, string> = {};
+/** A stored test id; fails loudly when the setup did not create it. */
+const idOf = (key: string): string => {
+  const id = ids[key];
+  if (!id) throw new Error(`Test setup did not create ${key}`);
+  return id;
+};
 let projectId = '';
 let Project: typeof import('../src/modules/projects/project.model').Project;
 let Notification: typeof import('../src/modules/notifications/notification.model').Notification;
@@ -65,19 +73,19 @@ beforeAll(async () => {
   const a = await mk('VND-A');
   const b = await mk('VND-B');
   const passwordHash = await hashPassword('Passw0rd!x');
-  const users: [string, string, unknown?][] = [['VA', 'VENDOR', a._id], ['VB', 'VENDOR', b._id], ['RECCE', 'RECCE_EXECUTIVE'], ['OPS', 'OPERATIONS'], ['OPS2', 'OPERATIONS'], ['CS', 'CLIENT_SERVICING'], ['CS2', 'CLIENT_SERVICING'], ['ADMIN', 'SUPER_ADMIN'], ['MGMT', 'MANAGEMENT']];
+  const users: [string, Role, Types.ObjectId?][] = [['VA', 'VENDOR', a._id], ['VB', 'VENDOR', b._id], ['RECCE', 'RECCE_EXECUTIVE'], ['OPS', 'OPERATIONS'], ['OPS2', 'OPERATIONS'], ['CS', 'CLIENT_SERVICING'], ['CS2', 'CLIENT_SERVICING'], ['ADMIN', 'SUPER_ADMIN'], ['MGMT', 'MANAGEMENT']];
   for (const [key, role, vendorId] of users) {
     const u = await User.create({ name: key, email: `${key.toLowerCase()}@t.com`, role, passwordHash, ...(vendorId ? { vendorId } : {}) });
     ids[key] = String(u._id);
     tokens[key] = (await api().post('/api/v1/auth/login').send({ email: `${key.toLowerCase()}@t.com`, password: 'Passw0rd!x' })).body.data.accessToken;
   }
   const client = await Client.create({ name: 'Amul', code: 'AM' });
-  const p = await Project.create({ code: 'P-RR', name: 'Recce Review', client: client._id, status: 'IN_PROGRESS', assignedTo: ids.OPS, createdBy: ids.CS, requirementType: 'SHOP_DETAILS' });
+  const p = await Project.create({ code: 'P-RR', name: 'Recce Review', client: client._id, status: 'IN_PROGRESS', assignedTo: idOf('OPS'), createdBy: idOf('CS'), requirementType: 'SHOP_DETAILS' });
   projectId = String(p._id);
   const mkSite = (i: number, extra: Record<string, unknown>) => Site.create({ project: p._id, seq: i, siteCode: `P-RR-S${i}`, scenario: 'MEASUREMENT_REQUIRED', shopName: `Shop ${i}`, boardType: 'GSB Single Side', quantity: 2, district: 'Madurai', lat: 9.9, lng: 78.1, ...extra });
   ids.S1 = String((await mkSite(1, { channel: 'VENDOR', vendor: a._id })) ._id);
   ids.S2 = String((await mkSite(2, { channel: 'VENDOR', vendor: b._id }))._id);
-  ids.S3 = String((await mkSite(3, { channel: 'IN_HOUSE', assignedTo: ids.RECCE }))._id);
+  ids.S3 = String((await mkSite(3, { channel: 'IN_HOUSE', assignedTo: idOf('RECCE') }))._id);
   ids.S4 = String((await mkSite(4, { channel: 'VENDOR', vendor: a._id }))._id);
   ids.S5 = String((await mkSite(5, { channel: 'VENDOR', vendor: a._id }))._id);
 });
@@ -92,15 +100,15 @@ describe('assignment and access', () => {
     expect(mine.status).toBe(200);
     expect(mine.body.data.map((s: { siteCode: string }) => s.siteCode).sort()).toEqual(['P-RR-S1', 'P-RR-S4', 'P-RR-S5']);
     expect(mine.body.data[0].status).toBe('NOT_STARTED');
-    expect((await api().get(`/api/v1/recce/shops/${ids.S2}`).set(as('VA'))).status).toBe(404);
-    expect((await upload('VA', ids.S2, [meta('SHOP_FRONT')])).status).toBe(404);
-    expect((await submit('VA', ids.S2)).status).toBe(404);
+    expect((await api().get(`/api/v1/recce/shops/${idOf('S2')}`).set(as('VA'))).status).toBe(404);
+    expect((await upload('VA', idOf('S2'), [meta('SHOP_FRONT')])).status).toBe(404);
+    expect((await submit('VA', idOf('S2'))).status).toBe(404);
   });
   it('an in-house executive sees only the shops given to them; review roles cannot use the field API', async () => {
     const r = await api().get('/api/v1/recce/shops').set(as('RECCE'));
     expect(r.body.data.map((s: { siteCode: string }) => s.siteCode)).toEqual(['P-RR-S3']);
     expect((await api().get('/api/v1/recce/shops').set(as('OPS'))).status).toBe(403);
-    expect((await api().get(`/api/v1/recce/shops/${ids.S3}`).set(as('VA'))).status).toBe(404);
+    expect((await api().get(`/api/v1/recce/shops/${idOf('S3')}`).set(as('VA'))).status).toBe(404);
   });
   it('field roles cannot open the review API', async () => {
     expect((await api().get('/api/v1/recce-review/inbox').set(as('VA'))).status).toBe(403);
@@ -109,7 +117,7 @@ describe('assignment and access', () => {
 
 describe('photo capture and upload', () => {
   it('uploads draft photos with metadata, seeds the media type, and flags suspicious data', async () => {
-    const r = await upload('VA', ids.S1, [meta('SHOP_FRONT'), meta('NAME_BOARD', { capturedAt: new Date(Date.now() + 3600_000).toISOString(), lat: 10.9, lng: 79.1 })]);
+    const r = await upload('VA', idOf('S1'), [meta('SHOP_FRONT'), meta('NAME_BOARD', { capturedAt: new Date(Date.now() + 3600_000).toISOString(), lat: 10.9, lng: 79.1 })]);
     expect(r.status).toBe(201);
     expect(r.body.data.status).toBe('READY_TO_SUBMIT');
     expect(r.body.data.mediaItems[0].name).toBe('GSB Single Side');
@@ -119,31 +127,31 @@ describe('photo capture and upload', () => {
   it('allows the same picture for another angle (a photo of its own), while a retried upload with the same clientId is stored once', async () => {
     const buf = png();
     const m = meta('LEFT_SIDE');
-    expect((await upload('VA', ids.S1, [m], [buf])).status).toBe(201);
-    const other = await upload('VA', ids.S1, [meta('RIGHT_SIDE')], [buf]); // the same picture, another angle
+    expect((await upload('VA', idOf('S1'), [m], [buf])).status).toBe(201);
+    const other = await upload('VA', idOf('S1'), [meta('RIGHT_SIDE')], [buf]); // the same picture, another angle
     expect(other.status).toBe(201);
-    const before = (await detail('VA', ids.S1)).photos.length;
-    expect((await upload('VA', ids.S1, [m])).status).toBe(201); // a retry of the first upload
-    expect((await detail('VA', ids.S1)).photos.length).toBe(before); // stored once, not again
+    const before = (await detail('VA', idOf('S1'))).photos.length;
+    expect((await upload('VA', idOf('S1'), [m])).status).toBe(201); // a retry of the first upload
+    expect((await detail('VA', idOf('S1'))).photos.length).toBe(before); // stored once, not again
   });
   it('accepts a photo without GPS (permission denied) and rejects non-images', async () => {
-    const r = await upload('VA', ids.S4, [{ category: 'SHOP_FRONT', mediaKey: 'm1', clientId: 'no-gps-12345' }]);
+    const r = await upload('VA', idOf('S4'), [{ category: 'SHOP_FRONT', mediaKey: 'm1', clientId: 'no-gps-12345' }]);
     expect(r.status).toBe(201);
-    const bad = await api().post(`/api/v1/recce/shops/${ids.S4}/photos`).set(as('VA')).attach('photos', Buffer.from('not an image'), 'x.png').field('meta', JSON.stringify([meta('SHOP_FRONT')]));
+    const bad = await api().post(`/api/v1/recce/shops/${idOf('S4')}/photos`).set(as('VA')).attach('photos', Buffer.from('not an image'), 'x.png').field('meta', JSON.stringify([meta('SHOP_FRONT')]));
     expect(bad.status).toBe(400);
   });
   it('blocks submit while required photos are missing and names them', async () => {
-    const r = await submit('VA', ids.S4);
+    const r = await submit('VA', idOf('S4'));
     expect(r.status).toBe(422);
     expect(JSON.stringify(r.body.error.details)).toContain('Shop Name Board');
   });
   it('deletes a draft photo for real and records it', async () => {
-    const d = await detail('VA', ids.S4);
+    const d = await detail('VA', idOf('S4'));
     const id = d.photos[0].id;
-    const r = await api().delete(`/api/v1/recce/shops/${ids.S4}/photos/${id}`).set(as('VA'));
+    const r = await api().delete(`/api/v1/recce/shops/${idOf('S4')}/photos/${id}`).set(as('VA'));
     expect(r.status).toBe(200);
     expect(r.body.data.photos).toHaveLength(0);
-    const t = await api().get(`/api/v1/recce/shops/${ids.S4}/activity`).set(as('VA'));
+    const t = await api().get(`/api/v1/recce/shops/${idOf('S4')}/activity`).set(as('VA'));
     expect(t.body.data.map((e: { type: string }) => e.type)).toContain('PHOTO_DELETED');
   });
 });
@@ -152,22 +160,22 @@ describe('submission and two-stage review', () => {
   let sub = '';
   it('submits once as version 1; a double tap with the same key does not create a second version', async () => {
     const key = 'double-tap-key-1';
-    const [x, y] = await Promise.all([submit('VA', ids.S1, key), submit('VA', ids.S1, key)]);
+    const [x, y] = await Promise.all([submit('VA', idOf('S1'), key), submit('VA', idOf('S1'), key)]);
     expect([x.status, y.status].every((s) => s === 200 || s === 409)).toBe(true);
-    const again = await submit('VA', ids.S1, key);
+    const again = await submit('VA', idOf('S1'), key);
     expect(again.status).toBe(200);
     expect(again.body.data.duplicate).toBe(true);
-    const d = await detail('VA', ids.S1);
+    const d = await detail('VA', idOf('S1'));
     sub = d.submissionId;
     expect(d.status).toBe('SUBMITTED');
     expect(d.version).toBe(1);
     expect(d.versions).toHaveLength(1);
   });
   it('locks the shop after submit: no new photos, no deleting submitted photos, no second submit', async () => {
-    expect((await upload('VA', ids.S1, [meta('MOUNTING_AREA')])).status).toBe(409);
-    const d = await detail('VA', ids.S1);
-    expect((await api().delete(`/api/v1/recce/shops/${ids.S1}/photos/${d.photos[0].id}`).set(as('VA')).query({ reason: 'oops' })).status).toBe(409);
-    expect((await submit('VA', ids.S1)).status).toBe(409);
+    expect((await upload('VA', idOf('S1'), [meta('MOUNTING_AREA')])).status).toBe(409);
+    const d = await detail('VA', idOf('S1'));
+    expect((await api().delete(`/api/v1/recce/shops/${idOf('S1')}/photos/${d.photos[0].id}`).set(as('VA')).query({ reason: 'oops' })).status).toBe(409);
+    expect((await submit('VA', idOf('S1'))).status).toBe(409);
   });
   it('shows the submission to Operations and its Client Servicing, but not to other reviewers', async () => {
     for (const who of ['OPS', 'CS', 'ADMIN', 'MGMT']) {
@@ -183,13 +191,13 @@ describe('submission and two-stage review', () => {
     expect(none.body.data).toHaveLength(0);
   });
   it('notifies the Operations reviewer and posts the structured card into the shop thread', async () => {
-    expect(await Notification.countDocuments({ recipient: ids.OPS, kind: 'RECCE_SUBMITTED' })).toBeGreaterThan(0);
-    const thread = await api().get(`/api/v1/recce/shops/${ids.S1}/messages`).set(as('VA'));
+    expect(await Notification.countDocuments({ recipient: idOf('OPS'), kind: 'RECCE_SUBMITTED' })).toBeGreaterThan(0);
+    const thread = await api().get(`/api/v1/recce/shops/${idOf('S1')}/messages`).set(as('VA'));
     expect(thread.body.data[0].card.title).toBe('Shop Recce Submitted');
     expect(thread.body.data[0].card.lines.map((l: { label: string }) => l.label)).toEqual(expect.arrayContaining(['Project', 'Shop', 'Submitted By', 'Media Types', 'Photos', 'Submission Version']));
-    const other = await api().get(`/api/v1/recce/shops/${ids.S4}/messages`).set(as('VA'));
+    const other = await api().get(`/api/v1/recce/shops/${idOf('S4')}/messages`).set(as('VA'));
     expect(other.body.data).toHaveLength(0);
-    const reply = await api().post(`/api/v1/recce/shops/${ids.S1}/messages`).set(as('VA')).send({ body: 'Visited, board is faded' });
+    const reply = await api().post(`/api/v1/recce/shops/${idOf('S1')}/messages`).set(as('VA')).send({ body: 'Visited, board is faded' });
     expect(reply.status).toBe(201);
   });
   it('Client Servicing may decide before Operations (no waiting); Operations cannot decide the CS stage', async () => {
@@ -212,12 +220,12 @@ describe('submission and two-stage review', () => {
     expect(a.body.data.status).toBe('UNDER_REVIEW');
     expect(a.body.data.me.openStage).toBe('CS');
     expect((await decide('OPS', sub, 'OPS', 'APPROVE')).status).toBe(409); // cannot decide twice
-    expect(await Notification.countDocuments({ recipient: ids.CS, kind: 'RECCE_SUBMITTED' })).toBeGreaterThan(0);
+    expect(await Notification.countDocuments({ recipient: idOf('CS'), kind: 'RECCE_SUBMITTED' })).toBeGreaterThan(0);
     const c = await decide('CS', sub, 'CS', 'APPROVE');
     expect(c.body.data.status).toBe('APPROVED');
-    expect((await detail('VA', ids.S1)).status).toBe('APPROVED');
-    expect((await upload('VA', ids.S1, [meta('MOUNTING_AREA')])).status).toBe(409);
-    expect(await Notification.countDocuments({ recipient: ids.VA, kind: 'RECCE_REVIEWED' })).toBeGreaterThan(0);
+    expect((await detail('VA', idOf('S1'))).status).toBe('APPROVED');
+    expect((await upload('VA', idOf('S1'), [meta('MOUNTING_AREA')])).status).toBe(409);
+    expect(await Notification.countDocuments({ recipient: idOf('VA'), kind: 'RECCE_REVIEWED' })).toBeGreaterThan(0);
   });
   it('the timeline keeps every step and hides reviewer-only events from the field person', async () => {
     const types = (await api().get(`/api/v1/recce-review/submissions/${sub}/activity`).set(as('OPS'))).body.data.map((e: { type: string }) => e.type);
@@ -231,8 +239,8 @@ describe('submission and two-stage review', () => {
 describe('rework, additional photos and versions', () => {
   let sub = '';
   it('rework keeps v1, asks for a right-side photo, and renews both reviews on v2', async () => {
-    await fillRequired('RECCE', ids.S3);
-    const first = await submit('RECCE', ids.S3);
+    await fillRequired('RECCE', idOf('S3'));
+    const first = await submit('RECCE', idOf('S3'));
     expect(first.status).toBe(200);
     sub = first.body.data.detail.submissionId;
     expect((await decide('OPS', sub, 'OPS', 'APPROVE')).body.data.status).toBe('UNDER_REVIEW');
@@ -242,18 +250,18 @@ describe('rework, additional photos and versions', () => {
     expect(rw.status).toBe(200);
     expect(rw.body.data.status).toBe('REWORK_REQUIRED');
     expect(rw.body.data.reworks[0].status).toBe('OPEN');
-    const d = await detail('RECCE', ids.S3);
+    const d = await detail('RECCE', idOf('S3'));
     expect(d.status).toBe('REWORK_REQUIRED');
     expect(d.editable).toBe(true);
     expect(d.reworks[0].instructions).toContain('right-side');
-    expect(await Notification.countDocuments({ recipient: ids.RECCE, kind: 'RECCE_REVIEWED' })).toBeGreaterThan(0);
+    expect(await Notification.countDocuments({ recipient: idOf('RECCE'), kind: 'RECCE_REVIEWED' })).toBeGreaterThan(0);
   });
   it('resubmission is blocked until the requested photo is added, then makes version 2 with the change visible', async () => {
-    const blocked = await submit('RECCE', ids.S3);
+    const blocked = await submit('RECCE', idOf('S3'));
     expect(blocked.status).toBe(422);
     expect(blocked.body.error.code).toBe('REWORK_UNRESOLVED');
-    await upload('RECCE', ids.S3, [meta('RIGHT_SIDE')]).expect(201);
-    const second = await submit('RECCE', ids.S3);
+    await upload('RECCE', idOf('S3'), [meta('RIGHT_SIDE')]).expect(201);
+    const second = await submit('RECCE', idOf('S3'));
     expect(second.status).toBe(200);
     expect(second.body.data.version).toBe(2);
     const w = await ws('CS', sub);
@@ -273,13 +281,13 @@ describe('rework, additional photos and versions', () => {
     expect(r.status).toBe(409);
   });
   it('replaces a submitted photo during rework: the old one is superseded, never erased; removal needs a reason', async () => {
-    await decide('OPS', sub, 'OPS', 'REWORK', { comment: 'Name board is blurred, retake it.', items: [{ type: 'REPLACE_PHOTO', photo: (await detail('RECCE', ids.S3)).photos.find((p: { category: string }) => p.category === 'NAME_BOARD').id }] }).then((r) => expect(r.status).toBe(200));
-    const d = await detail('RECCE', ids.S3);
+    await decide('OPS', sub, 'OPS', 'REWORK', { comment: 'Name board is blurred, retake it.', items: [{ type: 'REPLACE_PHOTO', photo: (await detail('RECCE', idOf('S3'))).photos.find((p: { category: string }) => p.category === 'NAME_BOARD').id }] }).then((r) => expect(r.status).toBe(200));
+    const d = await detail('RECCE', idOf('S3'));
     const old = d.photos.find((p: { category: string }) => p.category === 'NAME_BOARD');
-    const noReason = await api().delete(`/api/v1/recce/shops/${ids.S3}/photos/${d.photos[0].id}`).set(as('RECCE'));
+    const noReason = await api().delete(`/api/v1/recce/shops/${idOf('S3')}/photos/${d.photos[0].id}`).set(as('RECCE'));
     expect(noReason.status).toBe(400);
-    await upload('RECCE', ids.S3, [meta('NAME_BOARD', { replaces: old.id })]).expect(201);
-    const done = await submit('RECCE', ids.S3);
+    await upload('RECCE', idOf('S3'), [meta('NAME_BOARD', { replaces: old.id })]).expect(201);
+    const done = await submit('RECCE', idOf('S3'));
     expect(done.status).toBe(200);
     expect(done.body.data.version).toBe(3);
     const w = await ws('OPS', sub);
@@ -289,14 +297,14 @@ describe('rework, additional photos and versions', () => {
     expect(w.versions[2].removedIds).toContain(old.id);
     expect(w.versions[1].photoIds).toContain(old.id);
     expect(w.versions[2].photoIds).not.toContain(old.id);
-    const field = await detail('RECCE', ids.S3);
+    const field = await detail('RECCE', idOf('S3'));
     expect(field.photos.some((p: { id: string }) => p.id === old.id)).toBe(false);
   });
   it('removing a submitted photo while rework is open is a soft delete visible to reviewers only; admin can restore it', async () => {
     await decide('OPS', sub, 'OPS', 'REWORK', { comment: 'One photo is of the wrong shop.', items: [{ type: 'OTHER', note: 'remove wrong photo' }] }).then((r) => expect(r.status).toBe(200));
-    const d = await detail('RECCE', ids.S3);
+    const d = await detail('RECCE', idOf('S3'));
     const target = d.photos.find((p: { category: string }) => p.category === 'LEFT_SIDE' || p.category === 'RIGHT_SIDE');
-    const rm = await api().delete(`/api/v1/recce/shops/${ids.S3}/photos/${target.id}`).query({ reason: 'Wrong shop in the picture' }).set(as('RECCE'));
+    const rm = await api().delete(`/api/v1/recce/shops/${idOf('S3')}/photos/${target.id}`).query({ reason: 'Wrong shop in the picture' }).set(as('RECCE'));
     expect(rm.status).toBe(200);
     expect(rm.body.data.photos.some((p: { id: string }) => p.id === target.id)).toBe(false);
     const w = await ws('CS', sub);
@@ -316,25 +324,25 @@ describe('rework, additional photos and versions', () => {
 describe('rejection, reopen and admin override', () => {
   let sub = '';
   it('reject keeps the evidence, blocks edits and needs an Admin for a new attempt', async () => {
-    await fillRequired('VA', ids.S4);
-    const s = await submit('VA', ids.S4);
+    await fillRequired('VA', idOf('S4'));
+    const s = await submit('VA', idOf('S4'));
     expect(s.status).toBe(200);
     sub = s.body.data.detail.submissionId;
     const rej = await decide('OPS', sub, 'OPS', 'REJECT', { reason: 'Photos are of a different shop.' });
     expect(rej.status).toBe(200);
     expect(rej.body.data.status).toBe('REJECTED');
     expect(rej.body.data.photos).toHaveLength(2);
-    expect((await detail('VA', ids.S4)).editable).toBe(false);
-    expect((await upload('VA', ids.S4, [meta('MOUNTING_AREA')])).status).toBe(409);
+    expect((await detail('VA', idOf('S4'))).editable).toBe(false);
+    expect((await upload('VA', idOf('S4'), [meta('MOUNTING_AREA')])).status).toBe(409);
     expect((await api().post(`/api/v1/recce-review/submissions/${sub}/reopen`).set(as('OPS')).send({ reason: 'let them retry' })).status).toBe(403);
     const re = await api().post(`/api/v1/recce-review/submissions/${sub}/reopen`).set(as('ADMIN')).send({ reason: 'Client agreed to a new visit' });
     expect(re.status).toBe(200);
     expect(re.body.data.status).toBe('IN_PROGRESS');
-    expect((await detail('VA', ids.S4)).editable).toBe(true);
+    expect((await detail('VA', idOf('S4'))).editable).toBe(true);
   });
   it('an Admin override needs a reason, is recorded, and is hidden from the field person', async () => {
-    await fillRequired('VA', ids.S5);
-    const s = await submit('VA', ids.S5);
+    await fillRequired('VA', idOf('S5'));
+    const s = await submit('VA', idOf('S5'));
     const id = s.body.data.detail.submissionId;
     expect((await api().post(`/api/v1/recce-review/submissions/${id}/override`).set(as('OPS')).send({ action: 'APPROVE', reason: 'urgent request' })).status).toBe(403);
     expect((await api().post(`/api/v1/recce-review/submissions/${id}/override`).set(as('ADMIN')).send({ action: 'APPROVE', reason: 'x' })).status).toBe(422);
@@ -343,7 +351,7 @@ describe('rejection, reopen and admin override', () => {
     expect(o.body.data.versions[0].reviews.every((r: { override: unknown }) => !!r.override)).toBe(true);
     const admin = (await api().get(`/api/v1/recce-review/submissions/${id}/activity`).set(as('ADMIN'))).body.data.map((e: { type: string }) => e.type);
     expect(admin).toContain('ADMIN_OVERRIDE');
-    const field = (await api().get(`/api/v1/recce/shops/${ids.S5}/activity`).set(as('VA'))).body.data.map((e: { type: string }) => e.type);
+    const field = (await api().get(`/api/v1/recce/shops/${idOf('S5')}/activity`).set(as('VA'))).body.data.map((e: { type: string }) => e.type);
     expect(field).not.toContain('ADMIN_OVERRIDE');
   });
 });
@@ -351,7 +359,7 @@ describe('rejection, reopen and admin override', () => {
 describe('concurrency, progress, monitoring, closed projects', () => {
   it('two reviewers deciding the same stage at once: exactly one wins', async () => {
     const { Site } = await import('../src/modules/sites/site.model');
-    const extra = await Site.create({ project: projectId, seq: 9, siteCode: 'P-RR-S9', scenario: 'MEASUREMENT_REQUIRED', shopName: 'Shop 9', boardType: 'Lit Board', channel: 'IN_HOUSE', assignedTo: ids.RECCE });
+    const extra = await Site.create({ project: projectId, seq: 9, siteCode: 'P-RR-S9', scenario: 'MEASUREMENT_REQUIRED', shopName: 'Shop 9', boardType: 'Lit Board', channel: 'IN_HOUSE', assignedTo: idOf('RECCE') });
     await fillRequired('RECCE', String(extra._id));
     const s = await submit('RECCE', String(extra._id));
     const sub = s.body.data.detail.submissionId;
@@ -384,8 +392,8 @@ describe('concurrency, progress, monitoring, closed projects', () => {
   });
   it('a completed project takes no more uploads, submissions or decisions', async () => {
     await Project.updateOne({ _id: projectId }, { status: 'COMPLETED' });
-    expect((await upload('VA', ids.S4, [meta('MOUNTING_AREA')])).status).toBe(409);
-    expect((await submit('VA', ids.S4)).status).toBe(409);
+    expect((await upload('VA', idOf('S4'), [meta('MOUNTING_AREA')])).status).toBe(409);
+    expect((await submit('VA', idOf('S4'))).status).toBe(409);
     await Project.updateOne({ _id: projectId }, { status: 'IN_PROGRESS' });
   });
 });

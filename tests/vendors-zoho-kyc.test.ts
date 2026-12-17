@@ -222,7 +222,7 @@ describe('Zoho vendors (read live from Zoho; only vendors with a cost are stored
   it('adding a cost stores only that vendor (name, city, GST... read from Zoho); the cost list and registration read it back', async () => {
     stub();
     const { VendorPrice } = await import('../src/modules/vendors/vendorPrice.model');
-    const put = (b: unknown) => api().put('/api/v1/vendors/zoho-directory/800000000000001/price').set(as('OPS')).send(b);
+    const put = (b: object) => api().put('/api/v1/vendors/zoho-directory/800000000000001/price').set(as('OPS')).send(b);
     expect((await put({ ratePerShop: 300 })).body.data).toMatchObject({ ratePerShop: 300, source: 'ZOHO' });
     expect(await VendorPrice.countDocuments()).toBe(1);
     expect(await VendorPrice.findOne().lean()).toMatchObject({ zohoContactId: '800000000000001', name: 'SRI MURUGAN SIGNS', vendorNo: '12543', city: 'Madurai', gstin: '33ABCDE1234F1Z5', createdByName: 'Accounts Manager' });
@@ -249,7 +249,7 @@ describe('Zoho vendors (read live from Zoho; only vendors with a cost are stored
     const { VendorPrice } = await import('../src/modules/vendors/vendorPrice.model');
     // a vendor that is not registered: price, then no price
     await VendorPrice.deleteMany({});
-    const put = (b: unknown) => api().put('/api/v1/vendors/800000000000010/price'.replace('/vendors/', '/vendors/zoho-directory/')).set(as('OPS')).send(b);
+    const put = (b: object) => api().put('/api/v1/vendors/800000000000010/price'.replace('/vendors/', '/vendors/zoho-directory/')).set(as('OPS')).send(b);
     expect((await put({ ratePerShop: 250 })).status).toBe(200);
     expect(await VendorPrice.countDocuments()).toBe(1);
     expect((await put({ ratePerShop: null })).body.data).toMatchObject({ ratePerShop: null, source: null });

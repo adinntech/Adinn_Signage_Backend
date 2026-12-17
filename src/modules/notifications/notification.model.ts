@@ -19,6 +19,9 @@ export const NOTIFICATION_KINDS = [
   /** Any other create / edit / delete on a project, sent to the people working on it. */
   'ACTIVITY',
   'TRACKING_ALERT',
+  'START_REMINDER',
+  'START_ESCALATION',
+  'SESSION_AUTO_ENDED',
   /** Shop recce evidence: submitted (for reviewers), a review decision or rework request (for the recce person). */
   'RECCE_SUBMITTED',
   'RECCE_REVIEWED',

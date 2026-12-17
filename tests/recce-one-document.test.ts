@@ -3,9 +3,10 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { MongoMemoryServer } from 'mongodb-memory-server';
-import mongoose from 'mongoose';
+import mongoose, { type Types } from 'mongoose';
 import request from 'supertest';
 import type { Express } from 'express';
+import type { Role } from '../src/modules/roles/roles';
 
 /**
  * Recce data of a shop lives in ONE collection, ONE document per shop (RecceSubmission): its photos, versions, reviews and rework
@@ -18,6 +19,12 @@ let disconnectDb: () => Promise<unknown>;
 let root: string;
 const tokens: Record<string, string> = {};
 const ids: Record<string, string> = {};
+/** A stored test id; fails loudly when the setup did not create it. */
+const idOf = (key: string): string => {
+  const id = ids[key];
+  if (!id) throw new Error(`Test setup did not create ${key}`);
+  return id;
+};
 const as = (k: string) => ({ Authorization: `Bearer ${tokens[k]}` });
 const api = () => request(app);
 let Models: typeof import('../src/modules/recce-review/recceReview.model');
@@ -60,14 +67,14 @@ beforeAll(async () => {
 
   const vendor = await Vendor.create({ code: 'VND-1', name: 'VND-1', nameKey: 'VND-1', type: 'ORGANIZATION', mobile: '9000000000', status: 'ACTIVE', kyc: { pan: true, gst: true, bank: true, address: true } });
   const passwordHash = await hashPassword('Passw0rd!x');
-  for (const [key, role, vendorId] of [['VA', 'VENDOR', vendor._id], ['OPS', 'OPERATIONS'], ['CS', 'CLIENT_SERVICING'], ['ADMIN', 'SUPER_ADMIN']] as [string, string, unknown?][]) {
+  for (const [key, role, vendorId] of [['VA', 'VENDOR', vendor._id], ['OPS', 'OPERATIONS'], ['CS', 'CLIENT_SERVICING'], ['ADMIN', 'SUPER_ADMIN']] as [string, Role, Types.ObjectId?][]) {
     const u = await User.create({ name: key, email: `${key.toLowerCase()}@t.com`, role, passwordHash, ...(vendorId ? { vendorId } : {}) });
     ids[key] = String(u._id);
     tokens[key] = (await api().post('/api/v1/auth/login').send({ email: `${key.toLowerCase()}@t.com`, password: 'Passw0rd!x' })).body.data.accessToken;
   }
   const client = await Client.create({ name: 'Amul', code: 'AM' });
   for (const [tag, code] of [['A', 'P-ONE'], ['B', 'P-TWO']] as const) {
-    const p = await Project.create({ code, name: `Project ${tag}`, client: client._id, status: 'IN_PROGRESS', assignedTo: ids.OPS, createdBy: ids.CS, requirementType: 'SHOP_DETAILS' });
+    const p = await Project.create({ code, name: `Project ${tag}`, client: client._id, status: 'IN_PROGRESS', assignedTo: idOf('OPS'), createdBy: idOf('CS'), requirementType: 'SHOP_DETAILS' });
     ids[`P${tag}`] = String(p._id);
     for (const i of [1, 2]) {
       ids[`S${tag}${i}`] = String((await Site.create({ project: p._id, seq: i, siteCode: `${code}-S${i}`, scenario: 'MEASUREMENT_REQUIRED', shopName: `Shop ${tag}${i}`, boardType: 'GSB Single Side', quantity: 2, district: 'Madurai', lat: 9.9, lng: 78.1, channel: 'VENDOR', vendor: vendor._id }))._id);
@@ -82,7 +89,7 @@ afterAll(async () => {
 
 describe('recce data of a shop is one document', () => {
   it('keeps photos, versions, reviews and rework inside the shop document through a full rework cycle', async () => {
-    const siteId = ids.SA1;
+    const siteId = idOf('SA1');
     expect((await upload('VA', siteId, [meta('SHOP_FRONT'), meta('NAME_BOARD')])).status).toBe(201);
     const first = await submit('VA', siteId, 'one-doc-key-1');
     expect(first.status).toBe(200);
@@ -137,16 +144,16 @@ describe('recce data of a shop is one document', () => {
 
   it('stores the same photo once when it arrives twice at the same moment', async () => {
     const cid = 'race-client-id-0001';
-    const [a, b] = await Promise.all([upload('VA', ids.SA2, [meta('SHOP_FRONT', { clientId: cid })]), upload('VA', ids.SA2, [meta('SHOP_FRONT', { clientId: cid })])]);
+    const [a, b] = await Promise.all([upload('VA', idOf('SA2'), [meta('SHOP_FRONT', { clientId: cid })]), upload('VA', idOf('SA2'), [meta('SHOP_FRONT', { clientId: cid })])]);
     expect([a.status, b.status].every((s) => s === 201 || s === 409)).toBe(true);
-    const doc = (await Models.RecceSubmission.findOne({ site: ids.SA2 }).lean())!;
+    const doc = (await Models.RecceSubmission.findOne({ site: idOf('SA2') }).lean())!;
     expect(doc.photos.filter((p) => p.clientId === cid)).toHaveLength(1);
     expect(filesUnder(root).filter((f) => f.includes('P-ONE_P-ONE-S2'))).toHaveLength(1); // the loser's file was removed again
   });
 
   it('allows the same picture for several angles of one shop: each angle is a photo of its own', async () => {
     const { Site } = await import('../src/modules/sites/site.model');
-    const site = await Site.create({ project: ids.PA, seq: 3, siteCode: 'P-ONE-S3', scenario: 'MEASUREMENT_REQUIRED', shopName: 'Shop A3', boardType: 'GSB Single Side', quantity: 2, district: 'Madurai', lat: 9.9, lng: 78.1, channel: 'VENDOR', vendor: (await Site.findById(ids.SA1).lean())!.vendor });
+    const site = await Site.create({ project: idOf('PA'), seq: 3, siteCode: 'P-ONE-S3', scenario: 'MEASUREMENT_REQUIRED', shopName: 'Shop A3', boardType: 'GSB Single Side', quantity: 2, district: 'Madurai', lat: 9.9, lng: 78.1, channel: 'VENDOR', vendor: (await Site.findById(idOf('SA1')).lean())!.vendor });
     const same = png();
     const send = (category: string, clientId: string) => api().post(`/api/v1/recce/shops/${site._id}/photos`).set(as('VA')).attach('photos', same, 'same.png').field('meta', JSON.stringify([meta(category, { clientId })]));
     expect((await send('SHOP_FRONT', 'angle-front-0001')).status).toBe(201);
@@ -161,25 +168,25 @@ describe('recce data of a shop is one document', () => {
   });
 
   it('keeps a draft upload from landing in a shop that was just submitted', async () => {
-    expect((await upload('VA', ids.SA1, [meta('ADDITIONAL')])).status).toBe(409);
-    expect((await Models.RecceSubmission.findOne({ site: ids.SA1 }).lean())!.photos).toHaveLength(3);
+    expect((await upload('VA', idOf('SA1'), [meta('ADDITIONAL')])).status).toBe(409);
+    expect((await Models.RecceSubmission.findOne({ site: idOf('SA1') }).lean())!.photos).toHaveLength(3);
   });
 });
 
 describe('deleting a project removes the embedded recce data and its files', () => {
   it('erases every shop document and photo file of that project, and leaves the other project alone', async () => {
-    expect((await upload('VA', ids.SB1, [meta('SHOP_FRONT'), meta('NAME_BOARD')])).status).toBe(201);
+    expect((await upload('VA', idOf('SB1'), [meta('SHOP_FRONT'), meta('NAME_BOARD')])).status).toBe(201);
     const before = filesUnder(root);
     const ofA = before.filter((f) => f.includes('P-ONE'));
     const ofB = before.filter((f) => f.includes('P-TWO'));
     expect(ofA.length).toBeGreaterThan(0);
     expect(ofB).toHaveLength(2);
 
-    expect((await api().delete(`/api/v1/projects/${ids.PA}`).set(as('ADMIN'))).status).toBe(200);
+    expect((await api().delete(`/api/v1/projects/${idOf('PA')}`).set(as('ADMIN'))).status).toBe(200);
 
-    expect(await Models.RecceSubmission.countDocuments({ project: ids.PA })).toBe(0);
+    expect(await Models.RecceSubmission.countDocuments({ project: idOf('PA') })).toBe(0);
     expect(filesUnder(root).filter((f) => f.includes('P-ONE'))).toEqual([]);
-    const keep = (await Models.RecceSubmission.findOne({ project: ids.PB }).lean())!;
+    const keep = (await Models.RecceSubmission.findOne({ project: idOf('PB') }).lean())!;
     expect(keep.photos).toHaveLength(2);
     expect(filesUnder(root).filter((f) => f.includes('P-TWO'))).toHaveLength(2);
   });

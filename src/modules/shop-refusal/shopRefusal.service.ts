@@ -102,7 +102,7 @@ export async function vendorRatesFor(projectId: string | Types.ObjectId): Promis
   const out = new Map<string, ShopRate>();
   const plan = await CostPlan.findOne({ project: projectId }).lean();
   if (!plan) return out;
-  const { legShopFilter, legInput, ratesOf } = await import('../costing/costing.service');
+  const { legShopFilter, legInput, ratesOf } = await import('../costing/costing.service.js');
   const rates = ratesOf(plan.rates as never);
   for (const leg of (plan.legs ?? []) as any[]) {
     if (leg.channel !== 'VENDOR' || !leg.vendor) continue;
@@ -398,7 +398,7 @@ const fieldRecipients = async (r: RefusalLean) => {
 
 async function chatCard(actor: Actor, site: SiteLean, refusalId: Types.ObjectId | string, step: string, title: string, lines: { label: string; value: string }[], tone: string) {
   try {
-    const { postShopMessage } = await import('../connect/connect.service');
+    const { postShopMessage } = await import('../connect/connect.service.js');
     await postShopMessage(site.project, site._id, actor, { card: { title, lines: [{ label: 'Shop', value: siteLabel(site) }, ...lines], tone }, eventKey: `shop-refusal:${String(refusalId)}:${step}` });
   } catch {
     // the chat card is a convenience; the refusal record and the notification are the source of truth
@@ -530,7 +530,7 @@ async function afterRevert(actor: Actor, r: RefusalLean) {
 
 /** Recalculates the lifecycle of the people the shop belongs to (completion counts and reopening). Never starts or ends a session. */
 async function reconcileShop(r: RefusalLean, site: SiteLean) {
-  const { reconcileFor } = await import('../project-lifecycle/lifecycle.service');
+  const { reconcileFor } = await import('../project-lifecycle/lifecycle.service.js');
   const people = new Set([String(r.assignee), ...(site?.assignedTo ? [String(site.assignedTo)] : [])]);
   for (const u of people) await reconcileFor(u, String(r.project), r.channel).catch(() => undefined);
 }
