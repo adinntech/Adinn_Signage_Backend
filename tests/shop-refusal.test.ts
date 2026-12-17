@@ -200,6 +200,67 @@ describe('shop refusal: visit proof and submission rules', () => {
   });
 });
 
+describe('shop refusal: media-added lock', () => {
+  const board = (key = 'b1') => ({ key, name: 'GSB SINGLE', mediaType: 'GSB', seq: 1, mediaCode: 'GSB', quantity: 1, sided: 'SINGLE', unit: 'FT', width: 6, height: 4, installationType: 'wall_mount', units: [{ key: `${key}-u1`, unitNo: 1, width: 6, height: 4, unit: 'FT', installationType: 'wall_mount', answers: [] }] });
+  const saveMedia = (u: string, siteId: string, items: unknown[]) => api().put(`/api/v1/recce/shops/${siteId}/draft`).set(as(u)).send({ mediaItems: items });
+  const refusalsOf = async (siteId: string) => (await import('../src/modules/shop-refusal/shopRefusal.model')).ShopRefusal.countDocuments({ site: siteId });
+
+  it('refusal is offered before media; after media is saved canRefuse is false and the API answers 409 with nothing written', async () => {
+    const p = await makeProject([{ person: 'EXEC', channel: 'IN_HOUSE' }, { person: 'EXEC', channel: 'IN_HOUSE' }]);
+    const [a, b] = p.ids as [string, string];
+    await ready('EXEC', p.projectId, a);
+    expect((await attempt('EXEC', b, true, 0)).status).toBe(201);
+    expect((await detail('EXEC', a)).refusal.canRefuse).toBe(true);
+    expect((await saveMedia('EXEC', a, [board()])).status).toBe(200);
+    const d = await detail('EXEC', a);
+    expect(d.refusal.canRefuse).toBe(false);
+    expect(d.refusal.blockedReason).toBe('MEDIA_ADDED');
+    const r = await refuse('EXEC', a);
+    expect(r.status).toBe(409);
+    expect(r.body.error.code).toBe('SHOP_REFUSAL_BLOCKED_MEDIA_EXISTS');
+    expect(await refusalsOf(a)).toBe(0);
+    // Shop B of the same project is not affected.
+    expect((await detail('EXEC', b)).refusal.canRefuse).toBe(true);
+  });
+
+  it('deleting the media does not restore refusal eligibility', async () => {
+    const p = await makeProject([{ person: 'EXEC', channel: 'IN_HOUSE' }]);
+    const s = p.ids[0]!;
+    await ready('EXEC', p.projectId, s);
+    expect((await saveMedia('EXEC', s, [board()])).status).toBe(200);
+    expect((await saveMedia('EXEC', s, [])).status).toBe(200);
+    expect((await detail('EXEC', s)).refusal.canRefuse).toBe(false);
+    const r = await refuse('EXEC', s);
+    expect(r.status).toBe(409);
+    expect(r.body.error.code).toBe('SHOP_REFUSAL_BLOCKED_MEDIA_EXISTS');
+  });
+
+  it('an active refusal still blocks media; a draft without media (notes only) does not lock refusal', async () => {
+    const p = await makeProject([{ person: 'EXEC', channel: 'IN_HOUSE' }]);
+    const s = p.ids[0]!;
+    await ready('EXEC', p.projectId, s);
+    expect((await draft('EXEC', s)).status).toBe(200);
+    expect((await detail('EXEC', s)).refusal.blockedReason).toBeNull();
+    expect((await refuse('EXEC', s)).status).toBe(201);
+    expect((await saveMedia('EXEC', s, [board()])).status).toBe(409);
+  });
+
+  it('concurrent media save and refusal: exactly one wins, never both', async () => {
+    for (let i = 0; i < 3; i++) {
+      const p = await makeProject([{ person: 'EXEC', channel: 'IN_HOUSE' }]);
+      const s = p.ids[0]!;
+      await ready('EXEC', p.projectId, s);
+      await draft('EXEC', s);
+      const [m, r] = await Promise.all([saveMedia('EXEC', s, [board()]), refuse('EXEC', s)]);
+      const mediaOk = m.status === 200;
+      const refuseOk = r.status === 201;
+      expect(mediaOk && refuseOk).toBe(false);
+      expect(mediaOk || refuseOk).toBe(true);
+      expect(await refusalsOf(s)).toBe(refuseOk ? 1 : 0);
+    }
+  });
+});
+
 describe('shop refusal: review, entitlement and revert', () => {
   it('E + security: CS approves -> 50% of the plan rate; field / vendor / finance / other-project users cannot review; stale and duplicate requests are safe', async () => {
     const p = await makeProject([{ person: 'VEND', channel: 'VENDOR' }], [{ district: 'Madurai', vendor: 'A', rate: 250 }]);

@@ -476,6 +476,10 @@ const submissionSchema = new Schema(
     /** Number of the latest submitted version (0 = never submitted). */
     currentVersion: { type: Number, default: 0 },
     mediaItems: { type: [mediaItemSchema], default: [] },
+    /** Irreversible: a media type was once saved for this shop (deleting it later does not restore "Shop Refused"). Set atomically by saveDraft. */
+    mediaEverAdded: { type: Boolean, default: false },
+    /** Short-lived guard held only while a shop refusal is being recorded (see submitRefusal / saveDraft). */
+    refusalClaim: { type: Boolean, default: false },
     notes: { type: String, default: '', maxlength: 2000 },
     /** The shop's GST number as the recce person typed it (checksum-valid, upper case; empty = none) and what the GST portal said about it. */
     gstNumber: { type: String, default: '', maxlength: 15 },

@@ -155,15 +155,22 @@ async function presentMany(list: RefusalLean[], opts: { finance: boolean }) {
   }));
 }
 
+/** A media type was saved for the shop (now, or once before: the flag survives deletion). */
+/** The key of the board seeded from the BD shop list when the recce starts (not media the person added). */
+const SEED_KEY = 'm1';
+function hasMedia(sub: { mediaEverAdded?: boolean | null; mediaItems?: unknown[] | null } | null | undefined) {
+  return !!sub && (sub.mediaEverAdded === true || (sub.mediaItems ?? []).some((i) => (i as { mediaKey?: string }).mediaKey !== SEED_KEY));
+}
+
 /**
  * The `refusal` block of a shop for the phone (detail and list row). Derived from the stored refusals and the shop's state; the phone
  * shows the "Shop Refused" action only when `canRefuse` is true, and the server re-checks every condition on submit anyway.
  */
-export function refusalBlock(latest: RefusalLean | null, ctx: { contactConfirmed: boolean; sessionActive: boolean; projectClosed: boolean; sub: { status: string; currentVersion?: number | null } | null }) {
+export function refusalBlock(latest: RefusalLean | null, ctx: { contactConfirmed: boolean; sessionActive: boolean; projectClosed: boolean; sub: { status: string; currentVersion?: number | null; mediaEverAdded?: boolean | null; mediaItems?: unknown[] | null } | null }) {
   const status: RefusalStatus | null = latest?.status ?? null;
   const active = !!status && (ACTIVE_REFUSAL as string[]).includes(status);
   const subOk = !ctx.sub || (ctx.sub.status === 'IN_PROGRESS' && (ctx.sub.currentVersion ?? 0) === 0);
-  const blockedReason = active ? 'REFUSAL_ACTIVE' : ctx.projectClosed ? 'PROJECT_CLOSED' : !ctx.sessionActive ? 'PROJECT_NOT_STARTED' : !ctx.contactConfirmed ? 'CONTACT_NOT_CONFIRMED' : !subOk ? 'RECCE_SUBMITTED' : null;
+  const blockedReason = active ? 'REFUSAL_ACTIVE' : ctx.projectClosed ? 'PROJECT_CLOSED' : !ctx.sessionActive ? 'PROJECT_NOT_STARTED' : !ctx.contactConfirmed ? 'CONTACT_NOT_CONFIRMED' : !subOk ? 'RECCE_SUBMITTED' : hasMedia(ctx.sub) ? 'MEDIA_ADDED' : null;
   return {
     status, active, canRefuse: blockedReason === null, blockedReason,
     current: latest
@@ -195,7 +202,7 @@ async function fieldView(actor: Actor, site: SiteLean) {
   const [list, state, sub, session, project] = await Promise.all([
     ShopRefusal.find({ site: site._id }).sort({ createdAt: -1 }).lean(),
     contactStateOf(site._id),
-    RecceSubmission.findOne({ site: site._id }).select('status currentVersion').lean(),
+    RecceSubmission.findOne({ site: site._id }).select('status currentVersion mediaEverAdded mediaItems.mediaKey').lean(),
     sessionStatus(actor.id, site as never),
     Project.findById(site.project).select('status').lean(),
   ]);
@@ -286,6 +293,16 @@ export async function submitRefusal(actor: Actor, siteId: string, meta: RefusalM
 
   const reason = REFUSAL_REASONS.find((r) => r.code === meta.reasonCode)!;
   const at = new Date();
+  // Media-added lock: the claim is one atomic update that succeeds only while no media was ever saved (saveDraft sets the flag first and
+  // then looks for this claim / an active refusal, so exactly one of "add media" and "refuse" can win).
+  const subId = (sub as { _id?: Types.ObjectId } | null)?._id;
+  const mediaBlocked = () => new AppError(409, 'SHOP_REFUSAL_BLOCKED_MEDIA_EXISTS', 'Shop refusal is not allowed because signage media has already been added.');
+  let claimed = false;
+  if (subId) {
+    const r = await RecceSubmission.updateOne({ _id: subId, mediaEverAdded: { $ne: true }, mediaItems: { $not: { $elemMatch: { mediaKey: { $ne: SEED_KEY } } } } }, { $set: { refusalClaim: true } });
+    if (!r.matchedCount) { await discardStoredFiles(stored); throw mediaBlocked(); }
+    claimed = true;
+  }
   try {
     await ShopRefusal.create({
       _id: refusalId, project: site.project, site: site._id, submission: (sub as any)?._id ?? null, channel: site.channel === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE',
@@ -305,6 +322,15 @@ export async function submitRefusal(actor: Actor, siteId: string, meta: RefusalM
       throw new AppError(409, 'REFUSAL_ALREADY_ACTIVE', 'A refusal for this shop is already waiting for review or approved.');
     }
     throw e;
+  } finally {
+    if (claimed) await RecceSubmission.updateOne({ _id: subId }, { $set: { refusalClaim: false } }).catch(() => undefined);
+  }
+  // Shops without a submission yet had no claim to take: look again now that the refusal exists (saveDraft does the mirror check).
+  const after = await RecceSubmission.findOne({ site: site._id }).select('mediaEverAdded mediaItems.mediaKey').lean();
+  if (hasMedia(after as never)) {
+    await ShopRefusal.deleteOne({ _id: refusalId });
+    await discardStoredFiles(stored);
+    throw mediaBlocked();
   }
 
   await recordAudit({ actor, action: 'SHOP_REFUSAL_SUBMITTED', entity: 'ShopRefusal', entityId: refusalId, project: site.project, reason: reason.label } as never).catch(() => undefined);
