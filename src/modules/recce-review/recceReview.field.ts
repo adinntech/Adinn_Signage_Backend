@@ -1,7 +1,8 @@
 import { Types } from 'mongoose';
 import { assertContactConfirmed, contactBlocks } from '../shop-contact/shopContact.service';
 import { assertRecceWritable } from '../shop-refusal/shopRefusal.gate';
-import { latestRefusals, refusalBlock } from '../shop-refusal/shopRefusal.service';
+import { GUARD_MS, activeMediaCount, latestRefusals, refusalBlock } from '../shop-refusal/shopRefusal.service';
+import { ShopRefusal } from '../shop-refusal/shopRefusal.model';
 import { assertSessionForWrite, claimUnassignedSite, consumeIntents, sessionStatus } from '../project-lifecycle/lifecycle.gate';
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
@@ -487,9 +488,25 @@ export async function saveDraft(actor: Actor, siteId: string, input: z.infer<typ
     if (merged.installationHeightFt === null) delete merged.installationHeightFt;
     sub.set('installation', merged);
   }
+  // Media vs shop refusal: while this save ADDS the first active media type, a short-lived marker is set, THEN a refusal being recorded
+  // (or recorded) is looked for. submitRefusal claims only when no marker / media exists, so exactly one of the two wins. No history is kept.
+  const hadActive = activeMediaCount(raw as never) > 0;
+  const addsFirst = !hadActive && !!input.mediaItems?.some((i) => i.mediaType || (i as { mediaCode?: string }).mediaCode);
+  if (addsFirst) {
+    await RecceSubmission.updateOne({ _id: sub._id }, { $set: { mediaWritingAt: new Date() } });
+    const fresh = await RecceSubmission.findById(sub._id).select('refusalClaimAt').lean();
+    const claimed = fresh?.refusalClaimAt && Date.now() - +fresh.refusalClaimAt < GUARD_MS;
+    if (claimed || (await ShopRefusal.exists({ site: site._id, active: true }))) {
+      await RecceSubmission.updateOne({ _id: sub._id }, { $unset: { mediaWritingAt: 1 } });
+      throw new AppError(409, 'SHOP_REFUSAL_ACTIVE', 'A shop refusal is being recorded for this shop, so media cannot be added now.');
+    }
+  }
   sub.rev = (sub.rev ?? 0) + 1;
-  await sub.save();
-  if (droppedPhotos.length) {
+  try {
+    await sub.save();
+  } finally {
+    if (addsFirst) await RecceSubmission.updateOne({ _id: sub._id }, { $unset: { mediaWritingAt: 1 } }).catch(() => undefined);
+  }  if (droppedPhotos.length) {
     // A stored file may serve several photos (one view for many angles): erase only files no remaining photo uses.
     const inUse = new Set(sub.photos.flatMap((p) => [(p.original as unknown as StoredFile | undefined)?.key, (p.edited as unknown as StoredFile | undefined)?.key]).filter(Boolean));
     for (const p of droppedPhotos) {
