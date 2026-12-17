@@ -774,7 +774,7 @@ export async function presentBoards(rawItems: Row[]) {
   return Promise.all(items.map(async (m: Row) => ({
     key: m.mediaKey, name: m.name ?? m.mediaType ?? m.mediaKey, mediaType: m.mediaType ?? null, sideType: m.sideType ?? null, quantity: m.quantity ?? m.units?.length ?? 1, sided: m.sideType ?? null, condition: m.condition ?? null, position: m.position ?? null,
     units: await Promise.all((m.units ?? []).map(async (u: Row) => ({
-      key: u.unitId, unitId: u.unitId, unitNo: u.unitNo, status: u.status, currentVersion: u.currentVersion ?? 0, approvedAt: u.approvedAt ?? null, installationType: u.installationType ?? null,
+      key: u.unitId, unitId: u.unitId, fieldKey: u.fieldKey ?? null, unitNo: u.unitNo, status: u.status, currentVersion: u.currentVersion ?? 0, approvedAt: u.approvedAt ?? null, installationType: u.installationType ?? null,
       measurement: u.measurement ?? null, answers: answers(u.answers), notes: u.notes ?? '',
       photos: (u.photos ?? []).map((p: Row) => presented.get(String(p._id))).filter(Boolean),
       reworks: (u.reworks ?? []).map((rw: Row) => ({ reworkId: rw.reworkId, sourceVersion: rw.sourceVersion, stage: rw.stage, status: rw.status, requestedAt: rw.requestedAt ?? null, resolvedInVersion: rw.resolvedInVersion ?? null, items: (rw.items ?? []).map((i: Row) => ({ kind: i.kind, ref: i.photoId ? String(i.photoId) : null, category: i.category ?? null, field: i.field ?? null, reason: i.reason })) })),
