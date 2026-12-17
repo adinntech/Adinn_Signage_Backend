@@ -223,16 +223,23 @@ describe('shop refusal: media-added lock', () => {
     expect((await detail('EXEC', b)).refusal.canRefuse).toBe(true);
   });
 
-  it('deleting the media does not restore refusal eligibility', async () => {
+  it('partial deletion keeps refusal hidden; deleting every media type makes refusal available again (count is current, not historical)', async () => {
     const p = await makeProject([{ person: 'EXEC', channel: 'IN_HOUSE' }]);
     const s = p.ids[0]!;
     await ready('EXEC', p.projectId, s);
-    expect((await saveMedia('EXEC', s, [board()])).status).toBe(200);
+    expect((await detail('EXEC', s)).refusal.activeMediaCount).toBe(0);
+    expect((await saveMedia('EXEC', s, [board('b1'), { ...board('b2'), seq: 2 }])).status).toBe(200);
+    expect((await detail('EXEC', s)).refusal.activeMediaCount).toBe(2);
+    expect((await saveMedia('EXEC', s, [board('b1')])).status).toBe(200);
+    const one = await detail('EXEC', s);
+    expect(one.refusal.activeMediaCount).toBe(1);
+    expect(one.refusal.canRefuse).toBe(false);
+    expect((await refuse('EXEC', s)).status).toBe(409);
     expect((await saveMedia('EXEC', s, [])).status).toBe(200);
-    expect((await detail('EXEC', s)).refusal.canRefuse).toBe(false);
-    const r = await refuse('EXEC', s);
-    expect(r.status).toBe(409);
-    expect(r.body.error.code).toBe('SHOP_REFUSAL_BLOCKED_MEDIA_EXISTS');
+    const none = await detail('EXEC', s);
+    expect(none.refusal.activeMediaCount).toBe(0);
+    expect(none.refusal.canRefuse).toBe(true);
+    expect((await refuse('EXEC', s)).status).toBe(201);
   });
 
   it('an active refusal still blocks media; a draft without media (notes only) does not lock refusal', async () => {
