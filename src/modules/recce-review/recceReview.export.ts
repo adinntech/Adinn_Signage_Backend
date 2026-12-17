@@ -346,7 +346,7 @@ async function projectRates(projectId: string): Promise<RateLine[]> {
 
 /**
  * Estimate Excel (same layout as the team's store estimates): one row per approved board with dealer, sub dealer, address, contact, GST,
- * board type, width x height (ft), Sq.ft, the rate card's quoted rate and the amount; then transportation, Sub Total, GST 18% and Grand Total,
+ * board type, width x height (inches), Sq.ft (W x H / 144), the rate card's quoted rate and the amount; then transportation, Sub Total, GST 18% and Grand Total,
  * and a summary by board type below. Sq.ft, amounts and totals are Excel formulas. A board with no matching rate line shows "Rate not set".
  */
 export async function exportExcel(actor: Actor, projectId: string) {
@@ -363,13 +363,14 @@ export async function exportExcel(actor: Actor, projectId: string) {
   const MONEY = '#,##0.00';
   const thin = { style: 'thin' as const, color: { argb: 'FFCBD5E1' } };
   const box = (c: ExcelJS.Cell) => { c.border = { top: thin, left: thin, bottom: thin, right: thin }; };
-  const headers = ['Sr No', 'Store No', 'Dealer name', 'Sub Dealer name', 'Sub Dealer Address', 'Contact Number', 'GST', 'Sample Board Type', 'Width (ft)', 'Height (ft)', 'Sq.ft', 'Rate', 'Amount'];
+  const headers = ['Sr No', 'Store No', 'Dealer name', 'Sub Dealer name', 'Sub Dealer Address', 'Contact Number', 'GST', 'Sample Board Type', 'Width (in)', 'Height (in)', 'Sq.ft', 'Rate', 'Amount'];
   [7, 9, 26, 30, 44, 18, 18, 34, 11, 11, 11, 11, 14].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
   const head = ws.getRow(1);
   headers.forEach((h, i) => { const c = head.getCell(i + 1); c.value = h; c.font = { bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: NAVY } }; c.alignment = { vertical: 'middle', wrapText: true }; box(c); });
   ws.views = [{ state: 'frozen', ySplit: 1 }];
 
-  const ft = (v: number | null | undefined, unit: string) => (v == null ? null : +(v * ((INCH[unit] ?? 12) / 12)).toFixed(2));
+  // Width / height in inches (FT x 12, IN as is); Sq.ft = W x H / 144, so no rounding error from feet.
+  const inch = (v: number | null | undefined, unit: string) => (v == null ? null : +(v * (INCH[unit] ?? 12)).toFixed(2));
   const groups = new Map<string, { label: string; qty: number; sqft: number; rate: number | null; perUnit: boolean }>();
   let store = 0;
   let lastShop = '';
@@ -379,14 +380,14 @@ export async function exportExcel(actor: Actor, projectId: string) {
     const first = i === 0 || rows[i - 1]!.s.siteId !== s.siteId;
     const line = rateOf(u);
     const unit = u.measurement?.unit ?? 'FT';
-    const w = ft(u.measurement?.width, unit);
-    const h = ft(u.measurement?.height, unit);
-    const sqft = w != null && h != null ? +(w * h).toFixed(4) : 0;
+    const w = inch(u.measurement?.width, unit);
+    const h = inch(u.measurement?.height, unit);
+    const sqft = w != null && h != null ? Math.round((w * h / 144) * 100) / 100 : 0;
     const perUnit = line?.unit === 'UNIT';
     const label = line?.particulars || [u.boardName, u.side].filter(Boolean).join(' - ');
     const row = ws.getRow(r);
     row.values = [i + 1, first ? store : null, project.client || null, s.dealer || s.shopName || s.name, [s.address, s.district].filter(Boolean).join(', '), s.mobile || null, s.gst || null, label, w, h,
-      { formula: `I${r}*J${r}`, result: sqft }, line ? line.rate : null, line ? { formula: perUnit ? `L${r}` : `K${r}*L${r}`, result: perUnit ? line.rate : sqft * line.rate } : null];
+      { formula: `ROUND(I${r}*J${r}/144,2)`, result: sqft }, line ? line.rate : null, line ? { formula: perUnit ? `L${r}` : `K${r}*L${r}`, result: perUnit ? line.rate : sqft * line.rate } : null];
     for (let c = 1; c <= 13; c++) box(row.getCell(c));
     row.getCell(5).alignment = { wrapText: true, vertical: 'top' };
     [11, 12, 13].forEach((c) => { row.getCell(c).numFmt = MONEY; });
