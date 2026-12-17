@@ -18,6 +18,7 @@ import { InhouseAllowanceRequest, InhouseProfile } from './inhouseAllowance.mode
 import { CostPlan } from '../costing/costing.model';
 import { PlanVersion, type PlanItem } from '../costing/planVersion.model';
 import { notify } from '../notifications/notification.service';
+import { Suspense } from '../suspense/suspense.model';
 
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const text = (min: number, max: number, what: string) => z.string().trim().min(min, `Enter ${what}`).max(max, `${what} is too long`);
@@ -243,6 +244,9 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
     const u = userOf.get(String(i.employee));
     const bank = bankOf.get(String(i.employee));
     const rows = linesOf(i);
+    // 2026-12-15: a first release less than the amount: the balance row is taken off, so the total is what to pay now.
+    const bal = i.releaseAmount != null && i.releaseAmount < i.amount ? r2(i.amount - i.releaseAmount) : 0;
+    if (bal > 0) rows.push({ fromDate: ymdOf(i.tripStart), toDate: ymdOf(i.tripEnd ?? i.tripStart), description: `Less: balance, released after the bills of this first ${rupees(i.releaseAmount!)} are approved (approved total ${rupees(i.amount)})`, days: 1, perDay: -bal, amount: -bal });
     return {
       item: i, userId: i.employee!, name: u?.name ?? i.employeeName ?? 'Person', employeeId: u?.employeeId ?? null,
       account: (bank?.accountNumber ? bank : {}) as Record<string, string | undefined>, hasBank: !!bank?.accountNumber,
@@ -255,7 +259,17 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const subject = defaultSubject(project.code).slice(0, 200);
   const shopCount = people.reduce((n, p) => n + (p.shops ?? 0), 0) || null;
   const who = people.map((p) => escapeHtml(p.name)).join(', ');
-  const body = `<p>Dear Sir/Madam,</p><p>CMD (${escapeHtml(cmdName)}) has approved the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>: <strong>${who}</strong>${shopCount ? ` = <strong>${shopCount} shop${shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(grand)}</strong>.</p><p>The allowance lines and the account details are given below.</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}`;
+  // 2026-12-15: an added share. Add-on (2026-12-16): only the added shops; merged: the parts.
+  const notes = people.flatMap((p) => {
+    const i = p.item;
+    // 2026-12-16: an add-on is a separate mail: only these shops, their amount and the first release; never the earlier line.
+    if (i.addOnTo) return [`<li><strong>${escapeHtml(p.name)}</strong>: added ${i.shops} shops${i.addOnFromName ? ` (of ${escapeHtml(i.addOnFromName)})` : ""} · amount ${rupees(i.amount)}${i.releaseAmount != null && i.releaseAmount < i.amount ? ` · <strong>1st release now ${rupees(i.releaseAmount)}</strong>` : ""}</li>`];
+    if (i.parts?.length) return [`<li><strong>${escapeHtml(p.name)}</strong>: ${i.parts.map((x) => `${x.kind === 'EXTRA' ? `added ${x.shops} shops${x.fromName ? ` of ${escapeHtml(x.fromName)}` : ''}` : `own ${x.shops} shops`} ${rupees(x.amount)}`).join(' + ')} = ${rupees(i.amount)} (${i.shops} shops)</li>`];
+    return [];
+  });
+  const releases = people.filter((p) => p.item.releaseAmount != null && p.item.releaseAmount < p.item.amount)
+    .map((p) => `<li><strong>${escapeHtml(p.name)}</strong>: approved ${rupees(p.item.amount)} · <strong>1st release now ${rupees(p.item.releaseAmount!)}</strong> · balance ${rupees(r2(p.item.amount - p.item.releaseAmount!))} after the bills of the 1st release are approved</li>`);
+  const body = `<p>Dear Sir/Madam,</p><p>CMD (${escapeHtml(cmdName)}) has approved the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>: <strong>${who}</strong>${shopCount ? ` = <strong>${shopCount} shop${shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(grand)}</strong>.</p><p>The allowance lines and the account details are given below.</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}${notes.length ? `<p>Added shops:</p><ul>${notes.join('')}</ul>` : ''}${releases.length ? `<p>Released in two parts:</p><ul>${releases.join('')}</ul>` : ''}`;
   const dataOf = (p: (typeof people)[number]) => mailData({ rows: p.rows, total: p.total, account: p.account, projectCode: project.code, projectName: project.name, shopCount: p.shops, employee: p.name, employeeId: p.employeeId, requestedBy: cmdName });
   // One person: the usual layout. Several: `people` (the PHP template draws a block per person and the grand total).
   const allowance = people.length === 1 ? dataOf(people[0]!) : { project: dataOf(people[0]!).project, requestedBy: cmdName, total: rupees(grand), people: people.map(dataOf) };
@@ -287,6 +301,83 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: requestId, project: projectId, reason: `Allowance mail ${requestId} sent on CMD approval for ${people.map((p) => p.name).join(', ')}: ${rupees(grand)}`, changes: [] }).catch(() => undefined);
   if (missingBank.length) await tell(`Save bank details: ${project.code}`, `The allowance mail went to Accounts without account details for ${missingBank.join(', ')}. Save them in In-house allowance and share them with Accounts.`);
   return { sent: people.length, people: people.map((p) => p.name), missingBank };
+}
+
+// ---------- 2026-12-15: balance release (2nd part) after the bills of the first release are approved ----------
+
+/** In-house suspense released in part: approved total, released, used by approved bills / returns, and whether it is clear. */
+export async function balanceReleases() {
+  const rows = await Suspense.find({ auto: true, status: 'ISSUED', $expr: { $lt: ['$issuedPaise', '$amountPaise'] } }).sort({ createdAt: -1 }).limit(500).lean();
+  const [users, projects] = await Promise.all([
+    User.find({ _id: { $in: rows.map((r) => r.user) } }).select('name employeeId').lean(),
+    Project.find({ _id: { $in: rows.map((r) => r.project) } }).select('code name').lean(),
+  ]);
+  const u = new Map(users.map((x) => [String(x._id), x]));
+  const p = new Map(projects.map((x) => [String(x._id), x]));
+  return rows.map((r) => {
+    const used = r.settledPaise + r.returnedPaise;
+    return {
+      id: String(r._id), projectId: String(r.project), projectCode: p.get(String(r.project))?.code ?? null, projectName: p.get(String(r.project))?.name ?? null,
+      userId: String(r.user), name: u.get(String(r.user))?.name ?? null, employeeId: u.get(String(r.user))?.employeeId ?? null, area: r.legName ?? r.legKey, shops: r.shopCount,
+      approved: r.amountPaise / 100, released: r.issuedPaise / 100, used: used / 100, balance: (r.amountPaise - r.issuedPaise) / 100,
+      /** The first release is fully covered by approved bills and returns. */
+      cleared: used >= r.issuedPaise,
+    };
+  });
+}
+
+/** Releases the balance of one in-house suspense (only once the first release is cleared) and mails Accounts. */
+export async function releaseBalance(id: string, actor: Actor) {
+  const r = await Suspense.findById(id);
+  if (!r || !r.auto || r.status !== 'ISSUED') throw AppError.notFound('That suspense is not open');
+  if (r.issuedPaise >= r.amountPaise) throw AppError.conflict('The whole amount is already released');
+  const used = r.settledPaise + r.returnedPaise;
+  if (used < r.issuedPaise) throw AppError.conflict(`The first release is not cleared yet: approved bills and returns ₹${used / 100} of ₹${r.issuedPaise / 100}`);
+  const first = r.issuedPaise;
+  const bal = r.amountPaise - r.issuedPaise;
+  const done = await Suspense.findOneAndUpdate(
+    { _id: r._id, issuedPaise: first, status: 'ISSUED' },
+    { $set: { issuedPaise: r.amountPaise, balanceReleasedAt: new Date(), balanceReleasedBy: actor.id }, $push: { history: { by: actor.id, action: 'BALANCE_RELEASED', note: `Balance ₹${bal / 100} released (first ₹${first / 100} cleared)` } } },
+    { returnDocument: 'after' },
+  );
+  if (!done) throw AppError.conflict('This balance was just released');
+  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}` });
+  const mail = await mailBalance(done, first / 100, bal / 100, actor).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }));
+  return { released: bal / 100, mail };
+}
+
+/** The 2nd allowance mail: only the balance, with the approved total and the first release shown. */
+async function mailBalance(s: { _id: unknown; project: unknown; user: unknown; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor) {
+  const key = `bal:${String(s._id)}`;
+  if (await InhouseAllowanceRequest.exists({ idempotencyKey: key })) return { sent: 0 };
+  const [project, user, profile, by, routing] = await Promise.all([
+    Project.findById(s.project).select('code name').lean(), User.findById(s.user).select('name employeeId').lean(), InhouseProfile.findOne({ user: s.user }).lean(),
+    User.findById(actor.id).select('name').lean(), routingOf('INHOUSE_ALLOWANCE'),
+  ]);
+  if (!project) return { sent: 0 };
+  const name = user?.name ?? 'Person';
+  const total = s.amountPaise / 100;
+  const account = (profile?.bank?.accountNumber ? profile.bank : {}) as Record<string, string | undefined>;
+  const today = todayIst();
+  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared)`, days: 1, perDay: bal, amount: bal }];
+  const requestId = await newRequestId('INHOUSE_ALLOWANCE');
+  const subject = `${defaultSubject(project.code)} · balance`.slice(0, 200);
+  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li><li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
+  const allowance = mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' });
+  const base = {
+    requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, user: s.user, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}),
+    rows, totalAmount: bal, account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id, source: 'CMD_APPROVAL' as const,
+  };
+  try {
+    if (!routing.to.length) throw new Error('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
+    await postSignageMail({ mailtype: 'allowance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), subject, requestId, requestDate: new Date().toISOString(), source: 'Balance release', ...(routing.replyTo ? { replyTo: routing.replyTo } : {}), bodyHtml: sanitizeHtml(body), allowance, attachments: [] });
+  } catch (e) {
+    const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
+    await InhouseAllowanceRequest.create({ ...base, status: 'FAILED', error }).catch(() => undefined);
+    return { sent: 0, error };
+  }
+  await InhouseAllowanceRequest.create({ ...base, status: 'SENT', sentAt: new Date(), idempotencyKey: key }).catch((x) => console.error('allowance record failed', x));
+  return { sent: 1 };
 }
 
 /** Same, never throwing: the approval is already saved. */

@@ -647,8 +647,12 @@ export async function syncInhouseSuspense(projectId: string, actor: Actor) {
         projectId, legKey: leg.key, legName: leg.name, legShops: leg.shops, actor,
         estimatedRupees: calculateLeg(await legCalcInput(leg as unknown as LegDoc, projectId), rates).inHouse.total,
         holders: holders.map((h) => {
-          const line = lines.find((i) => i.legKey === leg.key && String(i.employee) === String(h._id) && i.shops === h.n);
-          return { userId: String(h._id), shops: h.n, ...(line ? { amount: line.amount } : {}) };
+          // 2026-12-15: a person may hold two approved lines in one area (their own + an add-on): their amounts add up.
+          const mine = lines.filter((i) => i.legKey === leg.key && String(i.employee) === String(h._id));
+          const shops = mine.reduce((a, i) => a + i.shops, 0);
+          // 2026-12-15: the first release of each line (the whole amount when none was set) is what is issued now.
+          const r = (n: number) => Math.round(n * 100) / 100;
+          return { userId: String(h._id), shops: h.n, ...(mine.length && shops === h.n ? { amount: r(mine.reduce((a, i) => a + i.amount, 0)), release: r(mine.reduce((a, i) => a + (i.releaseAmount ?? i.amount), 0)) } : {}) };
         }),
       });
     }
@@ -695,14 +699,16 @@ export async function assignLogins(projectId: string, body: z.infer<typeof login
     if (lines) {
       const mine = lines.filter((i) => i.legKey === leg.key && lineMatchesLeg(i, leg));
       if (leg.channel === 'IN_HOUSE') {
-        const line = mine.find((i) => String(i.employee) === pick.userId);
-        if (!line) throw AppError.conflict(`That person is not approved for ${view.name}. Only the person the Operation Head approved can take these shops.`);
-        only = line.siteIds as Types.ObjectId[];
+        // Their own line and any add-on line (2026-12-15): every approved shop of this person in the area.
+        const theirs = mine.filter((i) => String(i.employee) === pick.userId);
+        if (!theirs.length) throw AppError.conflict(`That person is not approved for ${view.name}. Only the person the Operation Head approved can take these shops.`);
+        only = theirs.flatMap((i) => i.siteIds as Types.ObjectId[]);
       } else if (!mine.length) throw AppError.conflict(`${view.name} is not approved yet`);
     }
     if (!view.logins.some((u) => u.id === pick.userId)) throw AppError.conflict(`That login cannot take ${view.name}. Pick one of the ${view.channel === 'VENDOR' ? 'vendor' : 'in-house'} logins.`);
     const now = new Date();
-    const r = await Site.updateMany({ ...legShopFilter(projectId, leg), channel: leg.channel, ...(only ? { _id: { $in: only } } : {}) }, { $set: { assignedTo: pick.userId, assignedToAt: now, assignedToBy: actor.id, status: 'IN_PROGRESS' } });
+    // Shops this login already holds are left as they are (2026-12-15): an added share never resets their recce status.
+    const r = await Site.updateMany({ ...legShopFilter(projectId, leg), channel: leg.channel, assignedTo: { $ne: new Types.ObjectId(pick.userId) }, ...(only ? { _id: { $in: only } } : {}) }, { $set: { assignedTo: pick.userId, assignedToAt: now, assignedToBy: actor.id, status: 'IN_PROGRESS' } });
     given += r.modifiedCount;
     if (r.modifiedCount > 0) {
       await notify({
@@ -750,7 +756,7 @@ export async function autoAssignApproved(projectId: string, actor: Actor) {
       if (leg.channel === 'IN_HOUSE') {
         for (const i of goLines(lines.filter((x) => x.legKey === leg.key), leg).filter((x) => x.employee)) {
           const waiting = await Site.exists({ _id: { $in: i.siteIds }, project: projectId, deletedAt: null, channel: 'IN_HOUSE', assignedTo: { $ne: i.employee } });
-          if (waiting) picks.push({ key: leg.key, userId: String(i.employee) });
+          if (waiting && !picks.some((x) => x.key === leg.key && x.userId === String(i.employee))) picks.push({ key: leg.key, userId: String(i.employee) });
         }
       } else {
         // A vendor has one mobile login.
@@ -1295,11 +1301,15 @@ export const splitShareBody = z.object({
  * A vendor takes whole areas only, so the rejected person's shops become a new area ("<area> · part N") given to the vendor.
  * The other people keep their own shops, so their lines (and approvals) stay as they are; the new area waits for the Head.
  */
+/** 2026-12-15: off. A rejected in-house share goes to another in-house person only (vendor -> vendor likewise). */
+const SPLIT_INHOUSE_TO_VENDOR = false as boolean;
 export async function splitShareToVendor(projectId: string, body: z.infer<typeof splitShareBody>, actor: Actor) {
   const plan = await loadEditable(projectId, actor, false);
   const latest = await PlanVersion.findOne({ project: projectId }).sort({ versionNo: -1 }).select('items').lean();
   const item = ((latest?.items ?? []) as PlanItem[]).find((i) => i.key === body.lineKey);
   if (!item || item.status !== 'REJECTED' || item.kind !== 'IN_HOUSE') throw AppError.conflict('Only a rejected in-house share can be given to a vendor this way');
+  // 2026-12-15: in-house -> in-house and vendor -> vendor only.
+  if (!SPLIT_INHOUSE_TO_VENDOR) throw AppError.conflict('A rejected in-house area can be given only to another in-house person');
   const leg = plan.legs.find((l) => l.key === item.legKey);
   if (!leg || leg.channel !== 'IN_HOUSE') throw AppError.conflict('That area is no longer an in-house area of the plan');
   if (plan.legs.some((l) => (l as LegDoc).splitFrom === body.lineKey)) throw AppError.conflict('This share is already a separate area. Change its vendor there');

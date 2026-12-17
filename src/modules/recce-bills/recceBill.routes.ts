@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { authenticate, requireRole } from '../../common/auth.middleware';
+import { authenticate, requireAnyPermission, requirePermission, requireRole } from '../../common/auth.middleware';
 import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
 import { env } from '../../config/env';
@@ -47,5 +47,22 @@ recceBillRouter.get(`${P}/:billId/files/:fileId`, ...inhouse, asyncHandler(async
 const ops = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
 recceBillRouter.get('/cost/recce-bills', ...ops, asyncHandler(async (req, res) => ok(res, await svc.reviewList(actorOf(req), svc.reviewListQuery.parse(req.query)))));
 recceBillRouter.get('/cost/recce-bills/:id/files/:fileId', ...ops, asyncHandler(async (req, res) => { const p = reviewParam.extend({ fileId: objectId }).parse(req.params); sendFile(res, await svc.reviewBillFile(actorOf(req), p.id, p.fileId)); }));
+// 2026-12-16: approve = verify; verified bills go to the Operation Head together.
+recceBillRouter.post('/cost/recce-bills/verify-bulk', ...ops, asyncHandler(async (req, res) => ok(res, await svc.verifyBulk(actorOf(req), svc.verifyBulkBody.parse(req.body ?? {})))));
+recceBillRouter.post('/cost/recce-bills/move-to-head', ...ops, asyncHandler(async (req, res) => ok(res, await svc.moveToHead(actorOf(req), svc.moveBody.parse(req.body ?? {})))));
+recceBillRouter.post('/cost/recce-bills/:id/unverify', ...ops, asyncHandler(async (req, res) => ok(res, await svc.unverifyBill(actorOf(req), reviewParam.parse(req.params).id))));
 recceBillRouter.post('/cost/recce-bills/:id/approve', ...ops, asyncHandler(async (req, res) => ok(res, await svc.approveBill(actorOf(req), reviewParam.parse(req.params).id, svc.reviewBody.parse(req.body)))));
 recceBillRouter.post('/cost/recce-bills/:id/reject', ...ops, asyncHandler(async (req, res) => ok(res, await svc.rejectBill(actorOf(req), reviewParam.parse(req.params).id, svc.rejectBody.parse(req.body)))));
+
+// 2026-12-15: Operation Head, then CMD approve the bills Operations approved; CMD's approval settles them.
+const approvers = [authenticate, requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd')];
+const stagePerm = { HEAD: 'inhouse:approve-head', CMD: 'inhouse:approve-cmd' } as const;
+recceBillRouter.get('/cost/recce-bills/approvals/counts', ...approvers, asyncHandler(async (req, res) => ok(res, await svc.approverCounts(svc.approverCountsQuery.parse(req.query)))));
+recceBillRouter.get('/cost/recce-bills/approvals/projects/:id', ...approvers, asyncHandler(async (req, res) => ok(res, await svc.approverProject(reviewParam.parse(req.params).id))));
+recceBillRouter.get('/cost/recce-bills/approvals', ...approvers, asyncHandler(async (req, res) => ok(res, await svc.approverList(svc.approverListQuery.parse(req.query)))));
+recceBillRouter.get('/cost/recce-bills/:id/approver-files/:fileId', ...approvers, asyncHandler(async (req, res) => { const p = reviewParam.extend({ fileId: objectId }).parse(req.params); sendFile(res, await svc.approverBillFile(p.id, p.fileId)); }));
+for (const stage of ['HEAD', 'CMD'] as const) {
+  const path = stage.toLowerCase();
+  recceBillRouter.post(`/cost/recce-bills/${path}/bulk`, authenticate, requirePermission(stagePerm[stage]), asyncHandler(async (req, res) => ok(res, await svc.approverBulkApprove(actorOf(req), stage, svc.approverBulk.parse(req.body ?? {})))));
+  recceBillRouter.post(`/cost/recce-bills/:id/${path}`, authenticate, requirePermission(stagePerm[stage]), asyncHandler(async (req, res) => ok(res, await svc.approverDecide(actorOf(req), stage, reviewParam.parse(req.params).id, svc.approverDecision.parse(req.body ?? {})))));
+}

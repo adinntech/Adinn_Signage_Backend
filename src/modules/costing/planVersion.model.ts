@@ -25,6 +25,35 @@ const decisionSchema = new Schema(
     /** A Head rejection may suggest a vendor; Operations decides. */
     suggestedVendor: { type: Schema.Types.ObjectId, ref: 'Vendor' },
     suggestedVendorName: String,
+    /** 2026-12-16: a Head rejection of an in-house share may suggest a person; Operations decides. */
+    suggestedUser: { type: Schema.Types.ObjectId, ref: 'User' },
+    suggestedUserName: String,
+  },
+  { _id: false },
+);
+
+/** 2026-12-15: one part of a merged in-house line: the person's own shops and the rejected share added to them. */
+const partSchema = new Schema(
+  {
+    kind: { type: String, enum: ['ORIGINAL', 'EXTRA'], required: true },
+    siteIds: { type: [Schema.Types.ObjectId], default: [] },
+    shops: { type: Number, default: 0 },
+    days: { type: Number, default: 0 },
+    nights: { type: Number, default: 0 },
+    routeKm: { type: Number, default: 0 },
+    travel: { type: Number, default: 0 },
+    food: { type: Number, default: 0 },
+    stay: { type: Number, default: 0 },
+    local: { type: Number, default: 0 },
+    other: { type: Number, default: 0 },
+    amount: { type: Number, default: 0 },
+    tripStart: String,
+    tripEnd: String,
+    /** First release of this part (2026-12-15); absent = the whole amount. */
+    releaseAmount: Number,
+    /** EXTRA: the rejected line the shops came from. */
+    fromKey: String,
+    fromName: String,
   },
   { _id: false },
 );
@@ -54,6 +83,11 @@ const itemSchema = new Schema(
     other: { type: Number, default: 0 },
     /** Worked out by the server, never taken from the client. */
     amount: { type: Number, required: true },
+    /**
+     * 2026-12-15, in-house: the first release Operations set (less than the amount). The rest is released when the bills of
+     * this first part are approved ("Release balance"). Absent = the whole amount at once.
+     */
+    releaseAmount: Number,
     needsCmd: { type: Boolean, default: false },
     status: { type: String, enum: ITEM_STATUSES, required: true },
     change: { type: String, enum: ITEM_CHANGES, default: 'NEW' },
@@ -62,6 +96,19 @@ const itemSchema = new Schema(
     /** Who / which shops / which vendor / how much: a decision is accepted only for the line the approver saw. */
     fingerprint: { type: String, required: true },
     decisions: { type: [decisionSchema], default: [] },
+    /**
+     * 2026-12-15, a rejected in-house share given to a person already in the area:
+     * - not finally approved yet: one merged line, `parts` = their own shops + the added share (amount = the two added up);
+     * - already finally approved (allowance mailed): a separate add-on line (`addOnTo` = their approved line), approved and
+     *   mailed on its own.
+     */
+    parts: { type: [partSchema], default: undefined },
+    addOnTo: String,
+    addOnFrom: String,
+    addOnFromName: String,
+    /** A rejected line whose shops the Operation Head gave to another in-house person of the area (nothing left to fix). */
+    givenTo: { type: Schema.Types.ObjectId, ref: 'User' },
+    givenToName: String,
   },
   { _id: false },
 );

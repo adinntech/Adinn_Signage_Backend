@@ -10,6 +10,9 @@ export const inhouseAllowanceRouter = Router();
 // Recce Operations and Finance (and the Super Admin) manage the in-house payee details and send the allowance request.
 inhouseAllowanceRouter.use('/inhouse-allowance', authenticate, requireRole('OPERATIONS', 'FINANCE'));
 const P = '/inhouse-allowance';
+// 2026-12-15: suspense released in two parts; the balance goes once the first release is cleared by approved bills.
+inhouseAllowanceRouter.get(`${P}/balance-releases`, asyncHandler(async (_req, res) => ok(res, await svc.balanceReleases())));
+inhouseAllowanceRouter.post(`${P}/balance-releases/:id/release`, asyncHandler(async (req, res) => ok(res, await svc.releaseBalance(objectId.parse(req.params.id), actorOf(req)))));
 inhouseAllowanceRouter.get(`${P}/people`, asyncHandler(async (_req, res) => ok(res, await svc.listInhouse())));
 inhouseAllowanceRouter.get(`${P}/people/:userId`, asyncHandler(async (req, res) => ok(res, await svc.getProfile(svc.userParam.parse(req.params).userId))));
 inhouseAllowanceRouter.put(`${P}/people/:userId`, asyncHandler(async (req, res) => ok(res, await svc.saveProfile(svc.userParam.parse(req.params).userId, svc.bankBody.parse(req.body), actorOf(req)))));

@@ -12,6 +12,8 @@ import { storedFileSchema } from '../files/storedFile.schema';
  */
 export const RECCE_BILL_STATUSES = ['PENDING', 'REJECTED', 'SETTLING', 'SETTLED'] as const;
 export type RecceBillStatus = (typeof RECCE_BILL_STATUSES)[number];
+export const BILL_STAGES = ['OPS', 'HEAD', 'CMD'] as const;
+export type BillStage = (typeof BILL_STAGES)[number];
 
 /** One submitted version of a bill. Versions are only ever appended. */
 const versionSchema = new Schema(
@@ -47,6 +49,22 @@ const recceBillSchema = new Schema(
     project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
     user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     status: { type: String, enum: RECCE_BILL_STATUSES, default: 'PENDING' },
+    /**
+     * 2026-12-15: a PENDING bill goes Operations -> Operation Head -> CMD; this is whose turn it is (missing = OPS, older
+     * bills). Only CMD's approval settles it. The status stays PENDING meanwhile (the mobile app sees "waiting").
+     */
+    stage: { type: String, enum: BILL_STAGES },
+    /** 2026-12-16: Operations verified this bill; it moves to the Operation Head with "Move to Operation Head". */
+    opsVerifiedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    opsVerifiedAt: Date,
+    /** Test data made by src/scripts/dummy-recce-bills.ts (removed by its --clean). */
+    dummy: { type: Boolean },
+    opsApprovedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    opsApprovedAt: Date,
+    headApprovedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    headApprovedAt: Date,
+    /** Which step rejected it. */
+    rejectedStage: { type: String, enum: BILL_STAGES },
     currentVersion: { type: Number, required: true, default: 1 },
     amountPaise: { type: Number, required: true, min: 1 },
     /** Compare-and-set counter: every change moves it, so a stale edit / approval / rejection is refused. */

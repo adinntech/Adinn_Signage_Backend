@@ -29,7 +29,13 @@ export const submitBody = z.object({
   justification: z.string().trim().max(1000).optional(),
   /** In-house areas: who does them. One person without siteIds = the whole area; several people = each with their own shops. */
   inhouse: z
-    .array(z.object({ legKey: z.string().trim().min(1).max(80), userId: objectId, siteIds: z.array(objectId).max(3000).optional() }))
+    .array(z.object({
+      legKey: z.string().trim().min(1).max(80), userId: objectId, siteIds: z.array(objectId).max(3000).optional(),
+      /** 2026-12-15: a rejected share added to a person already in this area (the rejected line's key). */
+      fromKey: z.string().trim().min(1).max(200).optional(),
+      /** 2026-12-15: first release (rupees) Operations sets; empty = the whole amount. */
+      release: z.number().positive().max(10_000_000).optional(),
+    }))
     .max(300)
     .default([]),
 });
@@ -42,7 +48,13 @@ const decisionBase = {
   comment: z.string().trim().max(1000).optional(),
 };
 export const headBody = z
-  .object({ ...decisionBase, decision: z.enum(['APPROVE', 'REJECT', 'CHANGE_VENDOR']), vendorId: objectId.optional(), suggestedVendorId: objectId.optional() })
+  .object({ ...decisionBase, decision: z.enum(['APPROVE', 'REJECT', 'CHANGE_VENDOR']), vendorId: objectId.optional(), suggestedVendorId: objectId.optional(),
+    /** Head rejecting an in-house share: give its shops to another in-house person (2026-12-16: anyone of the area who is not rejected, or any other in-house person). */
+    giveToUserId: objectId.optional(),
+    /** 2026-12-16: Head rejecting an in-house share may suggest another in-house person (Operations assigns). */
+    suggestedUserId: objectId.optional(),
+    /** 2026-12-16, release set by the Head (Admin policy): the first release of this in-house line, less than its amount. */
+    release: z.number().positive().max(10_000_000).optional() })
   .refine((v) => v.decision !== 'REJECT' || (v.comment?.length ?? 0) >= 3, { path: ['comment'], message: 'Give the reason for rejecting' })
   .refine((v) => v.decision !== 'CHANGE_VENDOR' || !!v.vendorId, { path: ['vendorId'], message: 'Choose the vendor' });
 export const cmdBody = z
@@ -51,10 +63,29 @@ export const cmdBody = z
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const PENDING: ItemStatus[] = ['PENDING_HEAD', 'PENDING_CMD'];
-const fingerprintOf = (i: { kind: string; employee?: unknown; vendor?: unknown; siteIds: unknown[]; amount: number }) =>
-  createHash('sha1').update(JSON.stringify([i.kind, String(i.employee ?? ''), String(i.vendor ?? ''), i.siteIds.map(String).sort(), r2(i.amount).toFixed(2)])).digest('hex').slice(0, 24);
-const planStatusOf = (items: { status: string }[]) =>
-  items.some((i) => PENDING.includes(i.status as ItemStatus)) ? 'APPROVAL_PENDING' : items.some((i) => i.status === 'REJECTED') ? 'REJECTED' : 'APPROVED';
+// The first release is part of what is approved; a line without one keeps the fingerprint it always had.
+const fingerprintOf = (i: { kind: string; employee?: unknown; vendor?: unknown; siteIds: unknown[]; amount: number; releaseAmount?: number | null }) =>
+  createHash('sha1').update(JSON.stringify([i.kind, String(i.employee ?? ''), String(i.vendor ?? ''), i.siteIds.map(String).sort(), r2(i.amount).toFixed(2), ...(i.releaseAmount != null ? [r2(i.releaseAmount).toFixed(2)] : [])])).digest('hex').slice(0, 24);
+/** The first release kept only when it is less than the amount (else the whole amount goes at once). */
+const releaseOf = (release: number | null | undefined, amount: number) => (release != null && release > 0 && r2(release) < r2(amount) ? r2(release) : undefined);
+/** 2026-12-16: a typed first release must be less than the total (the whole amount is never typed as a release). */
+const relCheck = (release: number | null | undefined, amount: number) => {
+  if (release != null && r2(release) >= r2(amount)) throw AppError.badRequest(`The first release ₹${r2(release)} must be less than the total ₹${r2(amount)}`);
+  return releaseOf(release, amount);
+};
+// A rejected line the Head already gave to another person (givenTo) has nothing left to fix.
+const planStatusOf = (items: { status: string; givenTo?: unknown }[]) =>
+  items.some((i) => PENDING.includes(i.status as ItemStatus)) ? 'APPROVAL_PENDING' : items.some((i) => i.status === 'REJECTED' && !i.givenTo) ? 'REJECTED' : 'APPROVED';
+/** The add-on line of a person for a rejected share added after their own line was finally approved (same key everywhere). */
+export const addOnKey = (ownKey: string, fromKey: string) => `${ownKey}:add:${createHash('sha1').update(fromKey).digest('hex').slice(0, 10)}`;
+type Nums = { days: number; nights: number; routeKm: number; travel: number; food: number; stay: number; local: number; other: number; amount: number; tripStart?: string | undefined; tripEnd?: string | undefined };
+const numsOfLine = (x: Nums): Nums => ({ days: x.days, nights: x.nights, routeKm: x.routeKm, travel: x.travel, food: x.food, stay: x.stay, local: x.local, other: x.other, amount: x.amount, tripStart: x.tripStart ?? undefined, tripEnd: x.tripEnd ?? undefined });
+/** Two trips of one person added up (the merged line): every head summed, the trip from the earlier start to the later end. */
+export const sumNums = (a: Nums, b: Nums): Nums => ({
+  days: a.days + b.days, nights: a.nights + b.nights, routeKm: r2(a.routeKm + b.routeKm), travel: r2(a.travel + b.travel), food: r2(a.food + b.food), stay: r2(a.stay + b.stay),
+  local: r2(a.local + b.local), other: r2(a.other + b.other), amount: r2(a.amount + b.amount),
+  tripStart: [a.tripStart, b.tripStart].filter(Boolean).sort()[0], tripEnd: [a.tripEnd, b.tripEnd].filter(Boolean).sort().pop(),
+});
 const nameOf = async (id: string) => (await User.findById(id).select('name').lean())?.name ?? null;
 const usersWithRole = async (role: string) => (await User.find({ role, isActive: true, deletedAt: null }).select('_id').lean()).map((u) => u._id);
 
@@ -94,9 +125,14 @@ async function buildItems(projectId: string, body: z.infer<typeof submitBody>) {
     }
     const picks = body.inhouse.filter((e) => e.legKey === leg.key);
     if (!picks.length) throw new AppError(422, 'VALIDATION_ERROR', 'Validation failed', [{ path: 'inhouse', message: `Choose the in-house person for ${leg.name}` }]);
-    if (new Set(picks.map((p) => p.userId)).size !== picks.length) throw AppError.badRequest(`The same person is chosen twice for ${leg.name}`);
+    const own = picks.filter((p) => !p.fromKey);
+    const extras = picks.filter((p) => !!p.fromKey);
+    if (new Set(own.map((p) => p.userId)).size !== own.length) throw AppError.badRequest(`The same person is chosen twice for ${leg.name}`);
+    // 2026-12-15: a rejected share added to a person already in the area (one share per person per send).
+    if (new Set(extras.map((p) => p.userId)).size !== extras.length) throw AppError.badRequest(`Add only one rejected share to the same person in ${leg.name}`);
+    if (extras.some((e) => !own.some((o) => o.userId === e.userId))) throw AppError.badRequest(`An added share needs that person's own shops in ${leg.name}`);
     // One person: the whole area. Several: every shop of the area exactly once.
-    const parts = picks.length === 1 && !picks[0]!.siteIds ? [{ userId: picks[0]!.userId, siteIds: ids }] : picks.map((p) => ({ userId: p.userId, siteIds: p.siteIds ?? [] }));
+    const parts = picks.length === 1 && !picks[0]!.siteIds ? [{ userId: picks[0]!.userId, siteIds: ids, fromKey: undefined as string | undefined, release: picks[0]!.release }] : picks.map((p) => ({ userId: p.userId, siteIds: p.siteIds ?? [], fromKey: p.fromKey, release: p.release }));
     if (picks.length > 1 || picks[0]!.siteIds) {
       const all = parts.flatMap((p) => p.siteIds);
       const inLeg = new Set(ids);
@@ -109,7 +145,15 @@ async function buildItems(projectId: string, body: z.infer<typeof submitBody>) {
     // 2026-12-10: a split area is costed person by person (each person's own road km, days, nights, travel, food and stay,
     // the recce engine's rules). One person keeps the whole area's figures. An approved line sent again unchanged keeps its numbers.
     const ctx = parts.length > 1 ? await tripContext(projectId, leg as LegDoc) : null;
+    // The numbers of an added share: the rejected line's own, when the shops are the same; else worked out for these shops.
+    const extraNums = async (e: { siteIds: string[]; fromKey?: string | undefined }) => {
+      const src = prev.find((x) => x.key === e.fromKey);
+      if (src && sameShops(src.siteIds, e.siteIds)) return { nums: numsOfLine(src as unknown as Nums), name: src.employeeName ?? null };
+      const t = await personTrip(projectId, leg as LegDoc, e.siteIds, ctx!);
+      return { nums: { days: t.days, nights: t.nights, routeKm: t.routeKm, travel: t.travel, food: t.food, stay: t.stay, local: t.local, other: t.other, amount: t.total, tripStart: t.tripStart, tripEnd: t.tripEnd }, name: src?.employeeName ?? null };
+    };
     for (const p of parts) {
+      if (p.fromKey) continue; // handled with the person's own row below
       const key = `IN_HOUSE:${leg.key}:${p.userId}`;
       const was = prev.find((x) => x.key === key && (x.status === 'APPROVED' || x.status === 'PENDING_CMD') && sameShops(x.siteIds, p.siteIds));
       const own = parts.length === 1 ? null : was ? null : await personTrip(projectId, leg as LegDoc, p.siteIds, ctx!);
@@ -120,11 +164,44 @@ async function buildItems(projectId: string, body: z.infer<typeof submitBody>) {
         : was
           ? { days: was.days, nights: was.nights, routeKm: was.routeKm, travel: was.travel, food: was.food, stay: was.stay, local: was.local, other: was.other, amount: was.amount, tripStart: was.tripStart ?? undefined, tripEnd: was.tripEnd ?? undefined }
           : { days: own!.days, nights: own!.nights, routeKm: own!.routeKm, travel: own!.travel, food: own!.food, stay: own!.stay, local: own!.local, other: own!.other, amount: own!.total, tripStart: own!.tripStart, tripEnd: own!.tripEnd };
-      items.push({
-        ...base, key, kind: 'IN_HOUSE', employee: new Types.ObjectId(p.userId), employeeName: person.get(p.userId),
-        siteIds: p.siteIds.map((id) => new Types.ObjectId(id)), shops: p.siteIds.length || leg.shops, ...nums,
-      });
-      p.siteIds.forEach((id) => {
+      const ex = parts.find((x) => x.fromKey && x.userId === p.userId);
+      const oid = (xs: string[]) => xs.map((id) => new Types.ObjectId(id));
+      const who = { kind: 'IN_HOUSE' as const, employee: new Types.ObjectId(p.userId), employeeName: person.get(p.userId) };
+      if (!ex) {
+        items.push({ ...base, key, ...who, siteIds: oid(p.siteIds), shops: p.siteIds.length || leg.shops, ...nums, releaseAmount: relCheck(p.release, nums.amount) });
+      } else {
+        const union = [...p.siteIds, ...ex.siteIds];
+        const prevOwn = prev.find((x) => x.key === key);
+        const addKey = addOnKey(key, ex.fromKey!);
+        if (prevOwn?.parts?.length && sameShops(prevOwn.siteIds, union)) {
+          // Sent again unchanged: the merged line keeps its numbers and parts.
+          const n = numsOfLine(prevOwn as unknown as Nums);
+          const ownPart = prevOwn.parts.find((x) => x.kind === 'ORIGINAL');
+          const exPart = prevOwn.parts.find((x) => x.kind === 'EXTRA');
+          const relOwn = relCheck(p.release, ownPart?.amount ?? 0) ?? ownPart?.amount ?? 0;
+          const relEx = relCheck(ex.release, exPart?.amount ?? 0) ?? exPart?.amount ?? 0;
+          const merged = prevOwn.parts.map((x) => ({ ...(x as unknown as Record<string, unknown>), releaseAmount: x.kind === 'ORIGINAL' ? relOwn : relEx }));
+          items.push({ ...base, key, ...who, siteIds: oid(union), shops: union.length, ...n, parts: merged, releaseAmount: releaseOf(relOwn + relEx, n.amount) } as unknown as NewItem);
+        } else if (prevOwn && prevOwn.status === 'APPROVED' && !prevOwn.parts?.length && sameShops(prevOwn.siteIds, p.siteIds)) {
+          // Finally approved already (allowance mailed): the person's line stays as it is; the share is an add-on line.
+          items.push({ ...base, key, ...who, siteIds: oid(p.siteIds), shops: p.siteIds.length, ...nums, releaseAmount: relCheck(p.release, nums.amount) });
+          const wasAdd = prev.find((x) => x.key === addKey && (x.status === 'APPROVED' || x.status === 'PENDING_CMD') && sameShops(x.siteIds, ex.siteIds));
+          const e = wasAdd ? { nums: numsOfLine(wasAdd as unknown as Nums), name: wasAdd.addOnFromName ?? null } : await extraNums(ex);
+          items.push({ ...base, key: addKey, ...who, siteIds: oid(ex.siteIds), shops: ex.siteIds.length, ...e.nums, addOnTo: key, addOnFrom: ex.fromKey, addOnFromName: e.name ?? undefined, releaseAmount: relCheck(ex.release, e.nums.amount) });
+        } else {
+          // Not finally approved yet: one line, the person's own trip and the added share added up (both shown as parts).
+          const e = await extraNums(ex);
+          const part = (k: 'ORIGINAL' | 'EXTRA', sids: string[], n: Nums, rel: number, extra?: { fromKey?: string | undefined; fromName?: string | undefined }) => ({ kind: k, siteIds: oid(sids), shops: sids.length, ...n, releaseAmount: rel, ...extra });
+          const relOwn = relCheck(p.release, nums.amount) ?? nums.amount;
+          const relEx = relCheck(ex.release, e.nums.amount) ?? e.nums.amount;
+          const total = sumNums(nums as Nums, e.nums);
+          items.push({
+            ...base, key, ...who, siteIds: oid(union), shops: union.length, ...total, releaseAmount: releaseOf(relOwn + relEx, total.amount),
+            parts: [part('ORIGINAL', p.siteIds, nums as Nums, relOwn), part('EXTRA', ex.siteIds, e.nums, relEx, { fromKey: ex.fromKey, fromName: e.name ?? undefined })],
+          } as unknown as NewItem);
+        }
+      }
+      [...p.siteIds, ...(ex?.siteIds ?? [])].forEach((id) => {
         if (seen.has(id)) throw AppError.conflict('A shop is in two areas of the plan');
         seen.add(id);
       });
@@ -228,7 +305,7 @@ export async function getApproval(projectId: string) {
           amount: sum(() => true), inHouse: sum((i) => i.kind === 'IN_HOUSE'), vendor: sum((i) => i.kind === 'VENDOR'), shops: items.reduce((a, i) => a + i.shops, 0),
           approved: items.filter((i) => i.status === 'APPROVED').length, pending: items.filter((i) => PENDING.includes(i.status as ItemStatus)).length, rejected: items.filter((i) => i.status === 'REJECTED').length,
         },
-        items: items.map((i) => ({ ...i, onPhone: v.versionNo === versions[0]!.versionNo ? (onPhone.get(i.key) ?? 0) : null, employee: i.employee ? String(i.employee) : null, vendor: i.vendor ? String(i.vendor) : null, siteIds: i.siteIds.map(String), decisions: (i.decisions ?? []).map((d) => ({ ...d, by: String(d.by), suggestedVendor: d.suggestedVendor ? String(d.suggestedVendor) : null })) })),
+        items: items.map((i) => ({ ...i, onPhone: v.versionNo === versions[0]!.versionNo ? (onPhone.get(i.key) ?? 0) : null, employee: i.employee ? String(i.employee) : null, vendor: i.vendor ? String(i.vendor) : null, siteIds: i.siteIds.map(String), decisions: (i.decisions ?? []).map((d) => ({ ...d, by: String(d.by), suggestedVendor: d.suggestedVendor ? String(d.suggestedVendor) : null, suggestedUser: (d as { suggestedUser?: unknown }).suggestedUser ? String((d as { suggestedUser?: unknown }).suggestedUser) : null })) })),
       };
     }),
   };
@@ -274,7 +351,7 @@ async function afterDecision(projectId: string, v: { items: unknown[]; versionNo
 
 export async function headDecision(projectId: string, b: z.infer<typeof headBody>, actor: Actor) {
   const r = await headOne(projectId, b, actor);
-  if (r.status === 'APPROVED') await autoAssignApproved(projectId, actor); // final approval: straight to the phone
+  if (r.status === 'APPROVED' || r.addOnApproved) await autoAssignApproved(projectId, actor); // final approval: straight to the phone
   return getApproval(projectId);
 }
 
@@ -286,16 +363,50 @@ async function headOne(projectId: string, b: z.infer<typeof headBody>, actor: Ac
   const who = item.employeeName ?? item.vendorName ?? '-';
   let set: Record<string, unknown>;
   const decision: Record<string, unknown> = { stage: 'HEAD', by: actor.id, byName, at, comment: b.comment };
+  // 2026-12-16: Admin may let the Operation Head type the first release of each in-house line (then it is mandatory).
+  const headRelease = item.kind === 'IN_HOUSE' && (await getApprovalPolicy()).releaseBy === 'HEAD';
+  let giveFrom = item;
   if (b.decision === 'APPROVE') {
     set = { status: item.needsCmd ? 'PENDING_CMD' : 'APPROVED' };
     decision.decision = 'APPROVED';
+    if (headRelease) {
+      if (b.release == null) throw AppError.badRequest(`Enter the first release amount for ${who}`);
+      const rel = relCheck(b.release, item.amount)!;
+      Object.assign(set, { releaseAmount: rel, fingerprint: fingerprintOf({ ...item, releaseAmount: rel }) });
+    }
   } else if (b.decision === 'REJECT') {
     set = { status: 'REJECTED' };
     decision.decision = 'REJECTED';
+    // 2026-12-15: a rejected in-house line goes to another in-house person only, so no vendor suggestion for it.
+    if (b.suggestedVendorId && item.kind === 'IN_HOUSE') throw AppError.conflict('An in-house area can be given only to another in-house person. Suggest a vendor only for a vendor area');
     if (b.suggestedVendorId) {
       const s = await Vendor.findOne({ _id: b.suggestedVendorId, deletedAt: null, status: 'ACTIVE' }).select('name').lean();
       if (!s) throw AppError.conflict('The suggested vendor is not an active vendor');
       Object.assign(decision, { suggestedVendor: s._id, suggestedVendorName: s.name });
+    }
+    if (b.suggestedUserId) {
+      if (item.kind !== 'IN_HOUSE') throw AppError.badRequest('Suggest a person only for an in-house share');
+      const su = await User.findOne({ _id: b.suggestedUserId, role: 'RECCE_EXECUTIVE', isActive: true, deletedAt: null }).select('name').lean();
+      if (!su) throw AppError.conflict('The suggested person is not an active in-house person');
+      Object.assign(decision, { suggestedUser: su._id, suggestedUserName: su.name });
+    }
+    if (b.giveToUserId) {
+      if (item.kind !== 'IN_HOUSE') throw AppError.badRequest('Only an in-house share can be given to another in-house person');
+      if (String(item.employee) === b.giveToUserId) throw AppError.badRequest('Choose another in-house person');
+      const target = (v.items as PlanItem[]).find((i) => i.kind === 'IN_HOUSE' && i.legKey === item.legKey && i.key !== item.key && !i.addOnTo && String(i.employee) === b.giveToUserId);
+      if (target) {
+        if (!['PENDING_HEAD', 'PENDING_CMD', 'APPROVED'].includes(target.status)) throw AppError.conflict(`${target.employeeName ?? 'That person'} is rejected in this area. Choose someone else`);
+        Object.assign(set, { givenTo: target.employee, givenToName: target.employeeName });
+      } else {
+        // 2026-12-16: a person not in this area takes the shops with the rejected person's amount (in-house amounts are the same).
+        const u = await User.findOne({ _id: b.giveToUserId, role: 'RECCE_EXECUTIVE', isActive: true, deletedAt: null }).select('name').lean();
+        if (!u) throw AppError.conflict('Choose an active in-house person');
+        Object.assign(set, { givenTo: u._id, givenToName: u.name });
+      }
+      // The Head types the release of the given shops, unless they join a line still waiting for the Head (set on that approval).
+      const joinsWaiting = target?.status === 'PENDING_HEAD';
+      if (headRelease && !joinsWaiting && b.release == null) throw AppError.badRequest('Enter the first release amount for these shops');
+      if (b.release != null && !joinsWaiting) giveFrom = { ...item, releaseAmount: relCheck(b.release, item.amount)! } as PlanItem;
     }
   } else {
     // Head picks another vendor for a vendor area: final for that line; the plan's area takes the new vendor at its card rate.
@@ -313,7 +424,13 @@ async function headOne(projectId: string, b: z.infer<typeof headBody>, actor: Ac
     set = { status: item.needsCmd ? 'PENDING_CMD' : 'APPROVED', vendor: nv._id, vendorName: nv.name, amount, fingerprint: fingerprintOf({ ...item, vendor: nv._id, amount }) };
     Object.assign(decision, { decision: 'VENDOR_CHANGED', fromVendorName: item.vendorName, toVendorName: nv.name });
   }
-  const after = await writeLine(v._id, item, set, decision);
+  let after = await writeLine(v._id, item, set, decision);
+  let addOnApproved = false;
+  if (set.givenTo) {
+    const r = await giveShare(v._id, after.items as PlanItem[], giveFrom, String(set.givenTo), String(set.givenToName ?? ''), { by: actor.id, byName, at });
+    after = r.after;
+    addOnApproved = r.approved;
+  }
   await recordAudit({ actor, action: 'PLAN_HEAD_DECISION', entity: 'CostPlan', entityId: plan._id, project: projectId, changes: [{ field: `${item.legName}: ${who}`, oldValue: 'PENDING_HEAD', newValue: String(set.status) }], reason: decision.decision === 'VENDOR_CHANGED' ? `Vendor ${item.vendorName} → ${String(set.vendorName)}` : b.comment });
   if (set.status === 'PENDING_CMD' && !quiet) {
     const project = await requireProject(projectId);
@@ -324,8 +441,72 @@ async function headOne(projectId: string, b: z.infer<typeof headBody>, actor: Ac
     });
   }
   const word = set.status === 'PENDING_CMD' ? (decision.decision === 'VENDOR_CHANGED' ? `changed to vendor ${String(set.vendorName)} by the Operation Head, now with CMD` : 'approved by the Operation Head, now with CMD') : set.status === 'APPROVED' ? (decision.decision === 'VENDOR_CHANGED' ? `approved with vendor ${String(set.vendorName)}` : 'approved') : 'rejected';
-  await afterDecision(projectId, after, { title: `Recce plan V${v.versionNo}: ${who} ${set.status === 'REJECTED' ? 'rejected' : 'approved'}`, body: `${item.legName}: ${who} ${word}${b.comment ? `. ${b.comment}` : ''}` }, actor, [], quiet);
-  return { status: String(set.status), who, legName: item.legName ?? item.legKey, heads: [] as unknown[] };
+  await afterDecision(projectId, after, { title: `Recce plan V${v.versionNo}: ${who} ${set.status === 'REJECTED' ? 'rejected' : 'approved'}`, body: `${item.legName}: ${who} ${word}${b.comment ? `. ${b.comment}` : ''}${decision.suggestedUserName || decision.suggestedVendorName ? `. Head suggested ${String(decision.suggestedUserName ?? decision.suggestedVendorName)}` : ''}` }, actor, [], quiet);
+  return { status: String(set.status), who, legName: item.legName ?? item.legKey, heads: [] as unknown[], addOnApproved };
+}
+
+/**
+ * 2026-12-15: the Head rejected an in-house share and gave its shops to another person of the area whom the Head approved
+ * already, so the Head's approval stands for the added shops:
+ * - that person waits for CMD: one merged line (their own shops + the share, amounts added up), still with CMD;
+ * - that person is finally approved (allowance mailed): an add-on line for the share, with CMD (or approved when the Head
+ *   approves alone). Only the add-on is mailed later, never the approved line again.
+ */
+async function giveShare(vId: unknown, items: PlanItem[], from: PlanItem, toUserId: string, toName: string, d: { by: string; byName: string | null; at: Date }) {
+  const target = items.find((i) => i.kind === 'IN_HOUSE' && i.legKey === from.legKey && i.key !== from.key && !i.addOnTo && String(i.employee) === toUserId);
+  if (!target) {
+    // 2026-12-16: a person not in this area: a new line of theirs with the rejected share's shops and amount; the Head chose
+    // them, so it goes to CMD (approved when the Head approves alone).
+    const key = `IN_HOUSE:${from.legKey}:${toUserId}`;
+    if (items.some((i) => i.key === key)) throw AppError.conflict(`${toName || 'That person'} already has a line in this area`);
+    const status: ItemStatus = from.needsCmd ? 'PENDING_CMD' : 'APPROVED';
+    const line = {
+      key, kind: 'IN_HOUSE', legKey: from.legKey, legName: from.legName, employee: new Types.ObjectId(toUserId), employeeName: toName || null, siteIds: from.siteIds, shops: from.shops,
+      ...numsOfLine(from as unknown as Nums), needsCmd: from.needsCmd, status, change: 'NEW', addOnFrom: from.key, addOnFromName: from.employeeName,
+      decisions: [{ stage: 'HEAD', decision: 'APPROVED', by: d.by, byName: d.byName, at: d.at, comment: `Given ${from.shops} shop(s) of ${from.employeeName ?? 'the rejected person'}` }],
+      ...(from.releaseAmount != null ? { releaseAmount: from.releaseAmount } : {}),
+    };
+    const after = await PlanVersion.findOneAndUpdate(
+      { _id: vId, status: 'OPEN', 'items.key': { $ne: key } },
+      { $push: { items: { ...line, fingerprint: fingerprintOf({ ...line, releaseAmount: from.releaseAmount ?? null } as never) } } },
+      { returnDocument: 'after' },
+    ).lean();
+    if (!after) throw AppError.conflict(`${toName || 'That person'} already has a line in this area`);
+    return { after, approved: status === 'APPROVED' };
+  }
+  const extra = { kind: 'EXTRA' as const, siteIds: from.siteIds, shops: from.shops, ...numsOfLine(from as unknown as Nums), releaseAmount: from.releaseAmount ?? from.amount, fromKey: from.key, fromName: from.employeeName ?? undefined };
+  const decision = { stage: 'HEAD', decision: 'APPROVED', by: d.by, byName: d.byName, at: d.at, comment: `Added ${from.shops} shop(s) of ${from.employeeName ?? 'the rejected person'}` };
+  // 2026-12-16: a person waiting for the Head takes the share into the same line and stays with the Head, who approves it later.
+  if (target.status === 'PENDING_CMD' || target.status === 'PENDING_HEAD') {
+    const own = target.parts?.length ? target.parts : [{ kind: 'ORIGINAL' as const, siteIds: target.siteIds, shops: target.shops, ...numsOfLine(target as unknown as Nums), releaseAmount: target.releaseAmount ?? target.amount }];
+    const nums = sumNums(numsOfLine(target as unknown as Nums), numsOfLine(from as unknown as Nums));
+    const siteIds = [...target.siteIds, ...from.siteIds];
+    const releaseAmount = releaseOf((target.releaseAmount ?? target.amount) + (from.releaseAmount ?? from.amount), nums.amount);
+    const fingerprint = fingerprintOf({ ...target, siteIds, amount: nums.amount, releaseAmount });
+    const after = await PlanVersion.findOneAndUpdate(
+      { _id: vId, status: 'OPEN', items: { $elemMatch: { key: target.key, status: target.status, fingerprint: target.fingerprint } } },
+      { $set: { 'items.$.siteIds': siteIds, 'items.$.shops': siteIds.length, ...Object.fromEntries(Object.entries(nums).map(([k, val]) => [`items.$.${k}`, val])), 'items.$.parts': [...own, extra], 'items.$.releaseAmount': releaseAmount ?? null, 'items.$.fingerprint': fingerprint, 'items.$.change': 'CHANGED' }, ...(target.status === 'PENDING_CMD' ? { $push: { 'items.$.decisions': decision } } : {}) },
+      { returnDocument: 'after' },
+    ).lean();
+    if (!after) throw AppError.conflict(`${target.employeeName ?? 'That person'}'s line changed. Refresh and try again.`);
+    return { after, approved: false };
+  }
+  // Finally approved: a new add-on line.
+  const key = addOnKey(target.key, from.key);
+  if (items.some((i) => i.key === key)) throw AppError.conflict('These shops were already added to that person');
+  const status: ItemStatus = from.needsCmd ? 'PENDING_CMD' : 'APPROVED';
+  const line = {
+    key, kind: 'IN_HOUSE', legKey: from.legKey, legName: from.legName, employee: target.employee, employeeName: target.employeeName, siteIds: from.siteIds, shops: from.shops,
+    ...numsOfLine(from as unknown as Nums), needsCmd: from.needsCmd, status, change: 'NEW', decisions: [decision],
+    addOnTo: target.key, addOnFrom: from.key, addOnFromName: from.employeeName, ...(from.releaseAmount != null ? { releaseAmount: from.releaseAmount } : {}),
+  };
+  const after = await PlanVersion.findOneAndUpdate(
+    { _id: vId, status: 'OPEN', 'items.key': { $ne: key } },
+    { $push: { items: { ...line, fingerprint: fingerprintOf({ ...line, amount: line.amount, releaseAmount: from.releaseAmount ?? null }) } } },
+    { returnDocument: 'after' },
+  ).lean();
+  if (!after) throw AppError.conflict('These shops were already added to that person');
+  return { after, approved: status === 'APPROVED' };
 }
 
 export async function cmdDecision(projectId: string, b: z.infer<typeof cmdBody>, actor: Actor) {
@@ -352,7 +533,7 @@ async function cmdOne(projectId: string, b: z.infer<typeof cmdBody>, actor: Acto
 
 export const bulkBody = z.object({
   versionNo: z.number().int().min(1),
-  items: z.array(z.object({ itemKey: z.string().trim().min(1).max(200), fingerprint: z.string().trim().min(6).max(64) })).min(1, 'Choose at least one allocation').max(300),
+  items: z.array(z.object({ itemKey: z.string().trim().min(1).max(200), fingerprint: z.string().trim().min(6).max(64), /** 2026-12-16: first release typed by the Head. */ release: z.number().positive().max(10_000_000).optional() })).min(1, 'Choose at least one allocation').max(300),
   comment: z.string().trim().max(1000).optional(),
 });
 
@@ -365,7 +546,7 @@ async function bulkApprove(projectId: string, b: z.infer<typeof bulkBody>, actor
   const skipped: { itemKey: string; reason: string }[] = [];
   const cmdApproved: string[] = [];
   for (const it of b.items) {
-    const line = { itemKey: it.itemKey, versionNo: b.versionNo, fingerprint: it.fingerprint, decision: 'APPROVE' as const, ...(b.comment ? { comment: b.comment } : {}) };
+    const line = { itemKey: it.itemKey, versionNo: b.versionNo, fingerprint: it.fingerprint, decision: 'APPROVE' as const, ...(b.comment ? { comment: b.comment } : {}), ...(it.release != null ? { release: it.release } : {}) };
     try {
       const r = stage === 'HEAD' ? await headOne(projectId, line, actor, true) : await cmdOne(projectId, line, actor, true);
       done.push(r);
@@ -422,14 +603,14 @@ export async function vendorWorkload(projectId: string) {
       { $group: { _id: { vendor: '$vendor', project: '$project' }, submitted: { $sum: { $cond: [{ $ne: ['$status', 'IN_PROGRESS'] }, 1, 0] } }, approved: { $sum: { $cond: [{ $eq: ['$status', 'APPROVED'] }, 1, 0] } } } },
     ]),
   ]);
-  const projects = new Map((await Project.find({ _id: { $in: [...new Set(shops.map((x) => String(x._id.project)))] }, deletedAt: null }).select('code campaign status').lean()).map((p) => [String(p._id), p]));
+  const projects = await withClients(await Project.find({ _id: { $in: [...new Set(shops.map((x) => String(x._id.project)))] }, deletedAt: null }).select('code campaign status client clientDetails').lean());
   const done = new Map(recce.map((r) => [`${r._id.vendor}:${r._id.project}`, r]));
   const out = vendors.map((v) => {
     const mine = shops.filter((x) => String(x._id.vendor) === String(v._id) && projects.has(String(x._id.project)));
     const list = mine.map((x) => {
       const p = projects.get(String(x._id.project))!;
       const d = done.get(`${v._id}:${x._id.project}`);
-      return { projectId: String(p._id), code: p.code, campaign: (p as { campaign?: string }).campaign ?? null, status: p.status, shops: x.shops, submitted: d?.submitted ?? 0, approved: d?.approved ?? 0, pending: Math.max(0, x.shops - (d?.submitted ?? 0)), districts: x.districts.filter(Boolean), thisProject: String(p._id) === projectId };
+      return { projectId: String(p._id), code: p.code, client: p.clientName, campaign: (p as { campaign?: string }).campaign ?? null, status: p.status, shops: x.shops, submitted: d?.submitted ?? 0, approved: d?.approved ?? 0, pending: Math.max(0, x.shops - (d?.submitted ?? 0)), districts: x.districts.filter(Boolean), thisProject: String(p._id) === projectId };
     });
     const nearDistricts = [...new Set(list.flatMap((p) => (OPEN_PROJECT.includes(p.status) ? p.districts : [])).filter((d) => here.has(low(d))))];
     return {
@@ -453,6 +634,11 @@ const DONE = ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED'];
  * In-house recce staff and their work (2026-12-10): projects in hand, open shops, shops completed on the phone, rework,
  * last submit, and whether they already worked in this project's districts. Helps Operations split and the Head approve.
  */
+/** 2026-12-17: projects by id with their client (company) name, for the workload lists. */
+async function withClients<T extends { _id: unknown }>(list: T[]) {
+  return new Map(await Promise.all(list.map(async (p) => [String(p._id), { ...p, clientName: (await clientNameOf(p as never)) ?? null }] as const)));
+}
+
 export async function inhouseWorkload(projectId: string) {
   await requireProject(projectId);
   const plan = await CostPlan.findOne({ project: projectId }).select('legs.district legs.name').lean();
@@ -481,7 +667,7 @@ export async function inhouseWorkload(projectId: string) {
     ]),
   ]);
   const pids = [...new Set([...shops, ...recce, ...cash].map((x) => String(x._id.project)))];
-  const projects = new Map((await Project.find({ _id: { $in: pids }, deletedAt: null }).select('code campaign status').lean()).map((p) => [String(p._id), p]));
+  const projects = await withClients(await Project.find({ _id: { $in: pids }, deletedAt: null }).select('code campaign status client clientDetails').lean());
   const k = (u: unknown, p: unknown) => `${String(u)}:${String(p)}`;
   const given = new Map(shops.map((x) => [k(x._id.user, x._id.project), x]));
   const sub = new Map(recce.map((x) => [k(x._id.user, x._id.project), x]));
@@ -501,7 +687,7 @@ export async function inhouseWorkload(projectId: string) {
       const done = s?.done ?? 0;
       const rework = s?.rework ?? 0;
       return {
-        projectId: pid, code: p.code, campaign: (p as { campaign?: string }).campaign ?? null, status: p.status,
+        projectId: pid, code: p.code, client: p.clientName, campaign: (p as { campaign?: string }).campaign ?? null, status: p.status,
         shops: shopsHere, completed: done, approved: s?.approved ?? 0, rework, open: Math.max(0, shopsHere - done - rework),
         suspense: susp(money.get(k(u._id, pid))),
         districts: (g?.districts ?? []).filter(Boolean), thisProject: pid === projectId, last: s?.last ?? null,

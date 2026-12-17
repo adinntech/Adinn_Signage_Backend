@@ -32,8 +32,9 @@ const rowSchema = new Schema(
     toDate: { type: String, required: true },
     description: { type: String, required: true, trim: true },
     days: { type: Number, required: true, min: 1 },
-    perDay: { type: Number, required: true, min: 0 },
-    amount: { type: Number, required: true, min: 0 },
+    // 2026-12-15: may be negative for the "Less: balance" row of a first release (the total stays >= 0).
+    perDay: { type: Number, required: true },
+    amount: { type: Number, required: true },
   },
   { _id: false },
 );

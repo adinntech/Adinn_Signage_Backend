@@ -26,6 +26,9 @@ const suspenseSchema = new Schema(
     estimatedPaise: { type: Number, required: true, min: 0 },
     amountPaise: { type: Number, required: true, min: 0 },
     issuedPaise: { type: Number, default: 0, min: 0 },
+    /** 2026-12-15: first release (issued < amount); the balance was released after the first part's bills (when and by whom). */
+    balanceReleasedAt: Date,
+    balanceReleasedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     settledPaise: { type: Number, default: 0, min: 0 },
     returnedPaise: { type: Number, default: 0, min: 0 },
     currency: { type: String, default: 'INR' },
