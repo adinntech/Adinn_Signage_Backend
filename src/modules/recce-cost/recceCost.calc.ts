@@ -20,6 +20,8 @@ export const DEFAULT_RATES = {
   /** Bike is allowed up to this distance (see bikeKmBasis); beyond it the claim is flagged and Bus / Train is expected. */
   bikeMaxKm: 150,
   bikeKmBasis: 'ONE_WAY' as 'ONE_WAY' | 'DAY_TOTAL',
+  /** One-way basis: the bike limit is judged on the Nth nearest shop of a route (1 = the nearest shop, 2 = the second nearest, up to 5). */
+  bikeCheckShops: 1,
   /** MEAL_WINDOWS = meals counted from the time windows (the behaviour claims always had). DAILY_FLAT = one fixed amount for every recce day. */
   foodMode: 'MEAL_WINDOWS' as 'MEAL_WINDOWS' | 'DAILY_FLAT',
   foodFlatPerDay: 300,
@@ -30,9 +32,23 @@ export const DEFAULT_RATES = {
   minutesPerShop: 90,
   /** Average road speed used to turn km into travel time. */
   avgSpeedKmph: 40,
-  /** By bus: local travel (auto / bike taxi / local bus) at the shop area per field day, and once per trip between the office (start location) and the bus stand. Approximate. */
+  /** By bus: "Local travel in the shop city" (auto / bike taxi / city bus) per field day, and "Bus stand ↔ office travel" once per trip. Approximate. */
   localBusPerDay: 250,
   busHomeLocalPerTrip: 150,
+  /** By bus: "Public transport charges" per km of the route, charged instead of the own-vehicle km rate. */
+  busLocalPerKm: 1,
+  /**
+   * Bus day trip from the start point (leave early, come back late the same day, no stay). The shops are still done inside the
+   * work window above; only the journey may start earlier and end later. Never used for a bike trip.
+   */
+  travelStart: '05:00',
+  travelEnd: '22:00',
+  /** Longest day on duty (leaving to returning) a bus day trip may take; beyond it the trip becomes an overnight stay. */
+  maxDutyHours: 16,
+  /** The cash advance (suspense) given to an in-house person is the plan's travel cost plus this %, so a dearer bus fare never leaves them short. The bill settles it later. */
+  suspenseBufferPercent: 7,
+  /** Areas on the same road are done in ONE run (base, area, area, base) when that costs less than separate trips; a run may last at most this many field days. */
+  maxTripDays: 2,
 };
 export type Rates = typeof DEFAULT_RATES;
 
@@ -55,8 +71,13 @@ export type RatePolicy = typeof DEFAULT_POLICY;
  * - Same day return: the window must also hold the drive there and back, so it fits only a few shops.
  * - With a stay: the first day loses the drive out, the last day loses the drive back, the days between are full.
  * `stay: true` forces an overnight trip even when one day would do. Returns the shops per day so the plan can be explained.
+ * `bus: true` (a bus trip, never a bike) also allows a DAY TRIP that leaves at `travelStart` and is back by `travelEnd` (at most
+ * `maxDutyHours` on duty): the shops are still done inside the work window, only the journey may start earlier and end later.
+ * A far area that fits such a day is a one-day trip with no night; otherwise it is the overnight trip below. A rate set without
+ * the travel fields (older callers) behaves exactly as before.
  */
-export function fieldDays(shops: number, oneWayKm: number, rates: Pick<Rates, 'workStart' | 'workEnd' | 'minutesPerShop' | 'avgSpeedKmph'>, opts: { stay?: boolean } = {}) {
+export type FieldRates = Pick<Rates, 'workStart' | 'workEnd' | 'minutesPerShop' | 'avgSpeedKmph'> & Partial<Pick<Rates, 'travelStart' | 'travelEnd' | 'maxDutyHours'>>;
+export function fieldDays(shops: number, oneWayKm: number, rates: FieldRates, opts: { stay?: boolean; bus?: boolean } = {}) {
   const toMinutes = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
   const window = Math.max(60, toMinutes(rates.workEnd) - toMinutes(rates.workStart));
   const per = Math.max(15, rates.minutesPerShop);
@@ -64,8 +85,21 @@ export function fieldDays(shops: number, oneWayKm: number, rates: Pick<Rates, 'w
   const fit = (minutes: number) => Math.max(0, Math.floor(minutes / per));
   const total = Math.max(1, Math.floor(shops));
   const shopsPerFullDay = fit(window);
-  const sameDayCapacity = fit(window - 2 * drive);
-  if (!opts.stay && sameDayCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+  const normalCapacity = fit(window - 2 * drive);
+  // A bus day trip: leave at travelStart, reach the area (never before the work window opens), finish the shops by the work
+  // window's end and still be back by travelEnd, all within maxDutyHours.
+  let dayTripCapacity = 0;
+  if (opts.bus && rates.travelStart && rates.travelEnd) {
+    const leave = toMinutes(rates.travelStart);
+    const duty = Math.min(toMinutes(rates.travelEnd) - leave, Math.round((rates.maxDutyHours ?? 24) * 60));
+    const arrive = Math.max(leave + drive, toMinutes(rates.workStart));
+    const lastShopEnds = Math.min(toMinutes(rates.workEnd), leave + duty - drive);
+    if (duty > 0) dayTripCapacity = fit(lastShopEnds - arrive);
+  }
+  const sameDayCapacity = Math.max(normalCapacity, dayTripCapacity);
+  const common = { shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+  if (!opts.stay && normalCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
+  if (!opts.stay && dayTripCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: true, startTime: rates.travelStart!, endTime: rates.travelEnd!, ...common };
   const perDay: number[] = [];
   let left = total;
   for (let d = 1; left > 0 && d <= 25; d++) {
@@ -79,7 +113,7 @@ export function fieldDays(shops: number, oneWayKm: number, rates: Pick<Rates, 'w
   const lastCap = fit(window - drive);
   while (perDay.length > 1 && perDay[perDay.length - 1]! > lastCap) { const over = perDay[perDay.length - 1]! - lastCap; perDay[perDay.length - 1] = lastCap; perDay.push(over); }
   if (perDay.length < 2) perDay.push(0); // a forced stay still spends the night away and comes back the next day
-  return { days: perDay.length, nights: perDay.length - 1, stay: true, perDay, shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
+  return { days: perDay.length, nights: perDay.length - 1, stay: true, perDay, dayTrip: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
 }
 
 const IST_MIN = 330;
@@ -120,6 +154,32 @@ export function foodSuggestion(start: Date, end: Date | undefined, rates: Rates)
     days.push({ date: new Date((dayStart - IST_MIN) * 60000 + IST_MIN * 60000).toISOString().slice(0, 10), meals, suggested });
   }
   return { days, suggested: r2(days.reduce((a, d) => a + d.suggested, 0)), durationHours: r2((e - s) / 60) };
+}
+
+const inrText = (n: number) => `₹${r2(n).toLocaleString('en-IN')}`;
+/**
+ * The food of a trip in one short line. Days that cost the same are counted together ("5 full days × ₹300 = ₹1,500") and only the
+ * days that differ are named ("Day 6: breakfast + lunch = ₹200"). The amounts after "=" add up to the food amount.
+ */
+export function foodNoteOf(days: MealDay[]): string {
+  const groups: { from: number; n: number; day: MealDay }[] = [];
+  const same = (a: MealDay, b: MealDay) => a.suggested === b.suggested && a.meals.map((m) => m.meal).join('+') === b.meals.map((m) => m.meal).join('+');
+  days.forEach((day, i) => {
+    const last = groups[groups.length - 1];
+    if (last && same(last.day, day)) last.n += 1;
+    else groups.push({ from: i + 1, n: 1, day });
+  });
+  return groups
+    .map(({ from, n, day }) => {
+      const a = inrText(day.suggested);
+      const total = inrText(day.suggested * n);
+      const names = day.meals.map((m) => m.meal).join(' + ');
+      const limit = day.meals.reduce((s, m) => s + m.amount, 0) > day.suggested + 0.005 ? ' (daily limit)' : '';
+      if (!day.meals.length) return day.suggested > 0 ? (n === 1 ? `Day ${from}: ${a} flat` : `${n} days × ${a} flat = ${total}`) : n === 1 ? `Day ${from}: no meal` : `${n} days: no meal`;
+      if (day.meals.length === 3) return n === 1 ? `Day ${from}: full day = ${a}${limit}` : `${n} full days × ${a}${limit} = ${total}`;
+      return n === 1 ? `Day ${from}: ${names} = ${a}${limit}` : `${n} days (${names}) × ${a}${limit} = ${total}`;
+    })
+    .join(' · ');
 }
 
 /** Calendar nights spent away (start date to end date in IST). */

@@ -2,6 +2,7 @@
 // Shared by Excel import, manual add and inline edit so every path applies the same rules.
 
 import { isValidGstin } from '../../common/gst';
+import { districtIn, looksLikeAddress, pincodeIn, readDistrict, townOf } from './site.place';
 
 export const UNITS = ['ft', 'in', 'm', 'cm', 'mm'] as const;
 export type Unit = (typeof UNITS)[number];
@@ -68,11 +69,10 @@ export function autoMap(headers: string[]): Record<string, MapTarget> {
   return out;
 }
 
-const TN_DISTRICTS = new Set(['ariyalur', 'chengalpattu', 'chennai', 'coimbatore', 'cuddalore', 'dharmapuri', 'dindigul', 'erode', 'kallakurichi', 'kancheepuram', 'kanchipuram', 'kanyakumari', 'karur', 'krishnagiri', 'madurai', 'mayiladuthurai', 'nagapattinam', 'namakkal', 'nilgiris', 'perambalur', 'pudukkottai', 'ramanathapuram', 'ranipet', 'salem', 'sivagangai', 'tenkasi', 'thanjavur', 'theni', 'thirupathur', 'tirupathur', 'tirupattur', 'thiruvallur', 'tiruvallur', 'thiruvarur', 'tiruvarur', 'thoothukudi', 'tuticorin', 'tiruchirappalli', 'trichy', 'tirunelveli', 'tiruppur', 'tirupur', 'tiruvannamalai', 'vellore', 'viluppuram', 'villupuram', 'virudhunagar', 'pondicherry', 'puducherry', 'karaikal']);
-
 /**
- * Looks at the VALUES of the columns the header names did not explain. A column whose cells are mostly district names becomes
- * District; a column of 10-digit phone numbers becomes Mobile (even if its header is "Contact", which is otherwise Contact Person).
+ * Looks at the VALUES of the columns the header names did not explain. A column whose cells are mostly district names (current,
+ * old or misspelt) becomes District; a column of 10-digit phone numbers becomes Mobile (even if its header is "Contact", which is
+ * otherwise Contact Person); a "Location" column whose cells are whole written addresses becomes Address Line 1.
  */
 export function refineByContent(mapping: Record<string, MapTarget>, headers: string[], rows: Record<string, string>[]): Record<string, MapTarget> {
   const out = { ...mapping };
@@ -85,8 +85,13 @@ export function refineByContent(mapping: Record<string, MapTarget>, headers: str
   };
   const free = (h: string) => out[h] === 'extra' || out[h] === 'ignore';
   if (!has('district')) {
-    const h = headers.find((c) => free(c) && share(c, (v) => TN_DISTRICTS.has(norm(v))) >= 0.6);
+    const h = headers.find((c) => free(c) && share(c, (v) => !!readDistrict(v)) >= 0.6);
     if (h) out[h] = 'district';
+  }
+  // Many sheets have no Address column: the "Location" column holds the full address (door number, street, town, pincode).
+  if (!has('address1') && !has('address2') && !has('address3')) {
+    const h = headers.find((c) => out[c] === 'location' && share(c, looksLikeAddress) >= 0.6);
+    if (h) out[h] = 'address1';
   }
   if (!has('mobile')) {
     const isPhone = (v: string) => normalisePhone(v.replace(/\.0+$/, '')).primary !== undefined;
@@ -183,10 +188,19 @@ export function normalise(raw: Raw, opts: { scenario: Scenario; defaultUnit?: Un
     const t = s(raw[f]);
     if (t) v[f] = t.slice(0, f === 'remarks' ? 1000 : 250);
   }
+  // Many client sheets keep the whole written address in the "Location" column and have no address column: that is the address.
+  if (!v.address1 && !v.address2 && !v.address3 && v.location && looksLikeAddress(v.location)) {
+    v.address1 = v.location;
+    delete v.location;
+  }
+  const written = [v.address1, v.address2, v.address3].filter(Boolean).join(', ');
   const pin = s(raw.pincode).replace(/\.0+$/, '');
-  if (pin) {
-    if (/^\d{6}$/.test(pin)) v.pincode = pin;
-    else warn('pincode', 'BAD_PINCODE', 'Pincode should be 6 digits');
+  if (/^\d{6}$/.test(pin)) v.pincode = pin;
+  else {
+    // No usable pincode column: the pincode written in the address is used.
+    const fromAddress = pincodeIn(written);
+    if (fromAddress) v.pincode = fromAddress;
+    else if (pin) warn('pincode', 'BAD_PINCODE', 'Pincode should be 6 digits');
   }
 
   if (!v.shopName && !v.dealerName) err('shopName', 'NAME_REQUIRED', 'Shop name or dealer name is required');
@@ -195,6 +209,20 @@ export function normalise(raw: Raw, opts: { scenario: Scenario; defaultUnit?: Un
     const m = /\(([^()]{2,40})\)\s*$/.exec(v.shopName ?? v.dealerName ?? '');
     const area = m?.[1]?.trim() ?? v.address3;
     if (area) v.location = area.toLowerCase().replace(/\b[a-z]/g, (c) => c.toUpperCase());
+  }
+  // Else the town the written address ends in.
+  if (!v.location) {
+    const town = townOf(written);
+    if (town) v.location = town;
+  }
+  // District: a spelling mistake ("Trichjy", "Madhurai") is put right; a name already written the usual way ("Trichy") stays as typed. Blank is read from the address or the area.
+  if (v.district) {
+    const d = readDistrict(v.district);
+    if (d && !d.exact) v.district = d.spelling;
+  }
+  else {
+    const d = districtIn(written) ?? (v.location ? districtIn(v.location) : undefined);
+    if (d) v.district = d;
   }
   if (!v.address1 && !v.address2 && !v.address3) warn('address1', 'MISSING_ADDRESS', 'Address is missing: the shop is saved, but recce starts only after the address is filled');
   if (!v.district) warn('district', 'MISSING_DISTRICT', 'District is missing');
@@ -258,10 +286,11 @@ type DupFields = { shopName?: string | undefined; dealerName?: string | undefine
  * Nothing else counts: a wrong GST number is reported on the row (to be corrected) but never makes a duplicate, and the same
  * shop name with another dealer or in another area, or one dealer with several shops, are different shops.
  */
-export function dupKeysOf(v: DupFields): string[] {
+export function dupKeysOf(v: DupFields, opts: { mobile?: boolean } = {}): string[] {
   const keys: string[] = [];
   const m = (v.mobile ?? '').replace(/\D/g, '').slice(-10);
-  if (m.length === 10) keys.push(`mob:${m}`);
+  // A sheet import does not treat a shared mobile as a duplicate: one dealer / owner often has many shops on one number.
+  if (m.length === 10 && opts.mobile !== false) keys.push(`mob:${m}`);
   const who = normKey(v.shopName) || normKey(v.dealerName);
   if (who) keys.push(`name:${who}|${normKey(v.dealerName)}|${normKey(v.location)}`);
   return keys;

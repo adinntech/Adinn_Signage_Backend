@@ -35,6 +35,7 @@ costRouter.get(`${P}/history`, ...read, asyncHandler(async (req, res) => ok(res,
 costRouter.post(`${P}/edit-shops`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editPlanShops(pid(req), svc.editShopsBody.parse(req.body), actorOf(req)))));
 costRouter.post(`${P}/choose`, ...write, asyncHandler(async (req, res) => ok(res, await svc.chooseArea(pid(req), svc.chooseBody.parse(req.body), actorOf(req)))));
 costRouter.put(P, ...write, asyncHandler(async (req, res) => ok(res, await svc.saveLegs(pid(req), svc.legsBody.parse(req.body), actorOf(req)))));
+costRouter.put(`${P}/legs/:key/far-price`, ...write, asyncHandler(async (req, res) => ok(res, await svc.setFarPrice(pid(req), String(req.params.key), svc.farPriceBody.parse(req.body), actorOf(req)))));
 costRouter.put(`${P}/legs/:key/trip`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editLegTrip(pid(req), String(req.params.key), svc.tripBody.parse(req.body), actorOf(req)))));
 costRouter.post(`${P}/legs/:key/split-preview`, ...write, asyncHandler(async (req, res) => ok(res, await svc.splitPreview(pid(req), String(req.params.key), svc.splitPreviewBody.parse(req.body)))));
 costRouter.get(`${P}/legs/:key/options`, ...read, asyncHandler(async (req, res) => ok(res, await svc.legOptions(pid(req), String(req.params.key), svc.legOptionsQuery.parse(req.query)))));

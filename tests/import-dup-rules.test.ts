@@ -64,7 +64,7 @@ describe('what counts as a duplicate shop', () => {
 
 describe('review step: duplicates and bulk skip', () => {
   let batch = '';
-  it('flags only real duplicates (same mobile, or same shop + dealer + location)', async () => {
+  it('flags only real duplicates (same shop + dealer + location)', async () => {
     const first = await api().post(`/api/v1/projects/${pid}/sites/imports`).set(auth()).attach('file', await xlsx([HEAD, [1, 'Existing Shop', 'Owner One', '10 Main Road Palani', 9000000001, '33AAACA0001M1ZF', 'Palani', 'Dindigul']]), 'a.xlsx');
     const b1 = first.body.data.batch._id;
     await api().post(`/api/v1/projects/${pid}/sites/imports/${b1}/preview`).set(auth()).send({ mapping: first.body.data.suggestedMapping, duplicatePolicy: 'skip' });
@@ -72,7 +72,7 @@ describe('review step: duplicates and bulk skip', () => {
 
     const rows = [
       HEAD,
-      [1, 'Renamed Shop', 'Owner Z', '99 Other Street', 9000000001, '33AAACA0009M1Z7', 'Ammapatti', 'Dindigul'], // same mobile as the existing shop
+      [1, 'Renamed Shop', 'Owner Z', '99 Other Street', 9000000001, '33AAACA0009M1Z7', 'Ammapatti', 'Dindigul'], // same mobile as the existing shop: still a different shop
       [2, 'Existing Shop', 'Owner One', '10 Main Road Palani', 9000000003, '', 'Palani', 'Dindigul'], // same shop + dealer + location
       [8, 'Existing Shop', 'Owner Two', '10 Main Road Palani', 9000000008, '33AAACA0001M1ZF', 'Palani', 'Dindigul'], // same shop name, other dealer, same GST: not a duplicate
       [3, 'Ram Electricals', 'Ram', '10 Cinema Road', 9000000004, '33AAACA0003M1ZD', 'Oddanchatram', 'Dindigul'],
@@ -85,25 +85,25 @@ describe('review step: duplicates and bulk skip', () => {
     batch = up.body.data.batch._id;
     const pv = await api().post(`/api/v1/projects/${pid}/sites/imports/${batch}/preview`).set(auth()).send({ mapping: up.body.data.suggestedMapping, duplicatePolicy: 'skip' });
     expect(pv.status).toBe(200);
-    expect(pv.body.data.summary.duplicates).toBe(2);
+    expect(pv.body.data.summary.duplicates).toBe(1);
     const list = await api().get(`/api/v1/projects/${pid}/sites/imports/${batch}/rows?limit=50`).set(auth());
     const dupRows = list.body.data.filter((r: { dup?: { type: string } }) => r.dup?.type).map((r: { rowNumber: number }) => r.rowNumber);
-    expect(dupRows).toEqual([2, 3]);
+    expect(dupRows).toEqual([3]);
     expect(list.body.data.some((r: { dup?: { type: string } }) => r.dup?.type === 'DEALER')).toBe(false);
   });
 
   it('skips all duplicates in one go, and restores them', async () => {
     const s = await api().post(`/api/v1/projects/${pid}/sites/imports/${batch}/rows/skip`).set(auth()).send({ scope: 'DUPLICATE', skipped: true });
     expect(s.status).toBe(200);
-    expect(s.body.data.changed).toBe(2);
-    expect(s.body.data.summary.skipped).toBe(2);
+    expect(s.body.data.changed).toBe(1);
+    expect(s.body.data.summary.skipped).toBe(1);
     const all = await api().post(`/api/v1/projects/${pid}/sites/imports/${batch}/rows/skip`).set(auth()).send({ scope: 'ALL', skipped: false });
     expect(all.body.data.summary.skipped).toBe(0);
     expect((await api().post(`/api/v1/projects/${pid}/sites/imports/${batch}/rows/skip`).set(auth()).send({ scope: 'NOPE', skipped: true })).status).toBe(422);
     const commit = await api().post(`/api/v1/projects/${pid}/sites/imports/${batch}/commit`).set(auth()).send({});
     expect(commit.status).toBe(200);
-    expect(commit.body.data.result.created).toBe(6);
-    expect(commit.body.data.result.skippedRows).toBe(2);
+    expect(commit.body.data.result.created).toBe(7);
+    expect(commit.body.data.result.skippedRows).toBe(1);
   });
 });
 

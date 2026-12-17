@@ -138,14 +138,15 @@ async function existingKeys(projectId: string) {
     // The row this shop came from in its sheet: the same row of the same file is the same shop, even after its name or mobile was corrected.
     const file = r.importBatch ? files.get(String(r.importBatch)) : '';
     const src = file && r.sourceRow ? [sourceKey(file, r.sourceRow)] : [];
-    for (const k of [...src, ...dupKeysOf(r as never)]) if (!byKey.has(k)) byKey.set(k, String(r._id));
+    for (const k of [...src, ...dupKeysOf(r as never, IMPORT_DUP)]) if (!byKey.has(k)) byKey.set(k, String(r._id));
   }
   return { byKey, label };
 }
 
 /** Identity of a sheet row: file name + row number. Put first in a row's keys so it wins over a mobile / name match. */
+const IMPORT_DUP = { mobile: false };
 const sourceKey = (fileName: string, rowNumber: number) => `src:${fileName}#${rowNumber}`;
-const rowKeys = (fileName: string | undefined, rowNumber: number, v: unknown) => [...(fileName ? [sourceKey(fileName, rowNumber)] : []), ...dupKeysOf(v as never)];
+const rowKeys = (fileName: string | undefined, rowNumber: number, v: unknown) => [...(fileName ? [sourceKey(fileName, rowNumber)] : []), ...dupKeysOf(v as never, IMPORT_DUP)];
 
 /** Says exactly which shop already holds the number / name, and which of the two matched. */
 function existingMessage(keys: string[], id: string, byKey: Map<string, string>, label: Map<string, string>) {
@@ -175,11 +176,11 @@ export async function previewImport(projectId: string, batchId: string, body: z.
     let dup: { type: 'FILE' | 'EXISTING'; ref: string } | null = null;
     const warnings = [...e.warnings];
     const keys = rowKeys(batch.fileName ?? undefined, row.rowNumber, e.mapped);
-    const dupKey = dupKeysOf(e.mapped as never).join(' ');
+    const dupKey = dupKeysOf(e.mapped as never, IMPORT_DUP).join(' ');
     const inFileRow = keys.map((k) => seenKey.get(k)).find((n) => n !== undefined);
     if (inFileRow !== undefined) {
       dup = { type: 'FILE', ref: String(inFileRow) };
-      warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same mobile number, or same shop + dealer + location, as row ${inFileRow} in this file` });
+      warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same shop + dealer + location as row ${inFileRow} in this file` });
     } else {
       for (const k of keys) seenKey.set(k, row.rowNumber);
       const existing = keys.map((k) => byKey.get(k)).find(Boolean);
@@ -238,10 +239,10 @@ async function reflagDuplicates(projectId: string, batchId: string, fileName?: s
       if (existing) dup = { type: 'EXISTING', ref: existing };
     }
     const warnings = ((row.warnings ?? []) as RowIssue[]).filter((w) => !String(w.code).startsWith('DUPLICATE_'));
-    if (dup?.type === 'FILE') warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same mobile number, or same shop + dealer + location, as row ${dup.ref} in this file` });
+    if (dup?.type === 'FILE') warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same shop + dealer + location as row ${dup.ref} in this file` });
     if (dup?.type === 'EXISTING') warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: existingMessage(keys, dup.ref, byKey, label) });
     const state = (row.errors ?? []).length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID';
-    const dupKey = dupKeysOf((row.mapped ?? {}) as never).join(' ');
+    const dupKey = dupKeysOf((row.mapped ?? {}) as never, IMPORT_DUP).join(' ');
     if (state === row.state && dupKey === row.dupKey && (dup?.type ?? null) === (row.dup?.type ?? null) && (dup?.ref ?? null) === (row.dup?.ref ?? null)) continue;
     ops.push({ updateOne: { filter: { _id: row._id }, update: { $set: { warnings, state, dupKey, dup } } } });
     if (ops.length >= CHUNK) await ImportRow.bulkWrite(ops.splice(0));
@@ -260,7 +261,7 @@ export async function patchRow(projectId: string, batchId: string, rowId: string
     const merged = { ...before, ...body.mapped } as Record<string, unknown>;
     const n = normalise(merged as never, { scenario: batch.scenario as Scenario, defaultUnit: batch.defaultUnit as Unit });
     const warnings = [...n.warnings];
-    const dupKey = dupKeysOf(n.value as never).join(' ');
+    const dupKey = dupKeysOf(n.value as never, IMPORT_DUP).join(' ');
     let dup = row.dup?.type && row.dup.type !== 'DEALER' ? { type: row.dup.type, ref: row.dup.ref ?? '' } : null;
     if (dup && dupKey !== row.dupKey) dup = null; // identity changed: the flags are worked out again for the whole file below
     row.set({ mapped: n.value, errors: n.errors, warnings, state: n.errors.length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID', dupKey, dup });
@@ -318,7 +319,7 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
       const n = normalise(row.mapped as never, { scenario, defaultUnit: locked.defaultUnit as Unit });
       if (n.errors.length) { errorRows++; continue; }
       const keys = rowKeys(locked.fileName ?? undefined, row.rowNumber, n.value);
-      const dupKey = dupKeysOf(n.value as never)[0] ?? '';
+      const dupKey = dupKeysOf(n.value as never, IMPORT_DUP)[0] ?? '';
       const inFile = keys.some((k) => seen.has(k));
       const existingId = keys.map((k) => byKey.get(k)).find(Boolean);
       keys.forEach((k) => seen.add(k));

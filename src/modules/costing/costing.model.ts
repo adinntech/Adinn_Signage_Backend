@@ -39,6 +39,8 @@ const legSchema = new Schema(
     cardRate: Number,
     cardFarRate: Number,
     vendorOther: { type: Number, default: 0 },
+    /** Operations switched the vendor's travelling (far) price on for this area. Never on by distance alone. */
+    farPrice: { type: Boolean, default: false },
     tripStart: String, // yyyy-mm-ddThh:mm, wall-clock time
     tripEnd: String,
     /** True when the area is a group of nearby shops made by the smart plan (shops carry it as Site.planArea), not a whole district. */
@@ -49,10 +51,7 @@ const legSchema = new Schema(
     otherAmount: { type: Number, default: 0 },
     /** Blank = the suggestion (bike up to the bike limit, bus beyond it). A different choice carries its reason. */
     transport: { type: String, enum: ['BIKE', 'BUS'] },
-    busClass: { type: String, enum: ['NORMAL', 'DELUXE', 'SUPERFAST'] },
     transportReason: String,
-    /** One-way bus fare per seat fixed by a person (with transportReason). Wins over the fare master and the distance table. */
-    busFareOverride: Number,
     /** true = stay allowed although the shop count is below the rule, false = stay refused although allowed; blank = follow the rule. */
     stayOverride: Boolean,
     stayReason: String,
@@ -62,6 +61,23 @@ const legSchema = new Schema(
     scheduled: { type: Boolean, default: false },
     /** Split off (2026-12-12): the rejected in-house line (`IN_HOUSE:<area>:<user>`) whose shops became this vendor area. */
     splitFrom: String,
+    /**
+     * Trip chaining (2026-12-16): this in-house area is one stop of a run that covers several areas (start point, area, area, back). The legs of
+     * one run share `trip.key`; `routeKm`, trip dates and costs of this leg are its share of the run (by shops). `solo` keeps the numbers the
+     * area had on its own, so the run can be undone (any change to one of its areas undoes it).
+     */
+    trip: {
+      type: new Schema({
+        key: { type: String, required: true },
+        /** Shops of the whole run, and its km (all areas together). */
+        shops: { type: Number, required: true, min: 1 },
+        km: { type: Number, required: true, min: 0 },
+        /** Where this area comes in the run (0 = first visited), so the screen can show the route start point, area, area, start point. */
+        pos: { type: Number, default: 0, min: 0 },
+        solo: new Schema({ routeKm: Number, firstShopKm: Number, tripStart: String, tripEnd: String }, { _id: false }),
+      }, { _id: false }),
+      default: undefined,
+    },
   },
   { _id: false },
 );
