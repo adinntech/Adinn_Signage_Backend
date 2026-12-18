@@ -210,7 +210,7 @@ describe('/tracking socket: authentication', () => {
 });
 
 describe('/tracking socket: Current Location delivery and state machine', () => {
-  it('request reaches only the session phone; emit is not receipt; acks move RECEIVED -> CAPTURING; upload -> SYNCED; office sees status + stored GPS only after the write', async () => {
+  it('request reaches the phones of the person only; emit is not receipt; acks move RECEIVED -> CAPTURING; upload -> SYNCED; office sees status + stored GPS only after the write', async () => {
     const { projectId } = await makeProject(1, 'IN_HOUSE');
     await startOn('EXEC', projectId, 'phone-A');
     const s = await sid('EXEC', projectId);
@@ -230,7 +230,7 @@ describe('/tracking socket: Current Location delivery and state machine', () => 
     await until(() => gotA.length === 1);
     await wait(150);
     expect(gotA[0]).toMatchObject({ v: 1, id, sessionId: s });
-    expect(gotB).toHaveLength(0); // not the phone the session was started on
+    expect(gotB).toHaveLength(1); // every phone of the person is offered it (a reinstall changes the device id); the first ack claims it
     expect(gotX).toHaveLength(0); // another person
     expect((await latest(projectId, s)).status).toBe('PENDING'); // the emit alone proves nothing
 
@@ -331,5 +331,24 @@ describe('/tracking socket: Current Location delivery and state machine', () => 
     await grantOf('EXEC', 'phone-F'); // re-issued for this phone: the old permission is withdrawn
     expect(await closed).toBe('io server disconnect');
     expect(await refused(t)).toBe('GRANT_REVOKED');
+  });
+});
+
+describe('device id changed after the session started (reinstall / cleared app data)', () => {
+  it('the new phone still receives the request by REST poll and by socket, and its ack claims it', async () => {
+    const { projectId } = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', projectId, 'old-install-id'); // the session keeps this device id
+    const s = await sid('EXEC', projectId);
+    const t = await grantOf('EXEC', 'new-install-id'); // the same person, a new device id
+    const id = (await ask('OPS', projectId, s)).body.data.id as string;
+    const polled = await api().get('/api/v1/recce/tracking/capture-requests').set({ Authorization: `Bearer ${t}` });
+    expect((polled.body.data.requests as { id: string }[]).map((r) => r.id)).toContain(id);
+    expect((await latest(projectId, s)).status).toBe('DELIVERED');
+    const p = await sock(t);
+    const got = collect(p, 'capture:request');
+    await until(() => got.some((x) => x.id === id));
+    expect(await ackOf(p, id, 'CAPTURING')).toMatchObject({ ok: true, status: 'CAPTURING', execute: true });
+    expect((await dev(t, { fixes: [manual(id, s)] })).body.data.accepted).toEqual([`ondemand:${id}`]);
+    expect((await latest(projectId, s)).status).toBe('SYNCED');
   });
 });

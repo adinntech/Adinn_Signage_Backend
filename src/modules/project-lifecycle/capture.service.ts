@@ -69,10 +69,13 @@ async function expireStale(filter: Record<string, unknown> = {}) {
   for (const d of due) await move(d._id, 'EXPIRED', 'SERVER', {}, { expiresAt: { $lte: new Date() } });
 }
 
-/** Sends a request to the phone the session was started on (or every phone of the person when that is unknown). Not proof of receipt. */
+/**
+ * Sends a request to EVERY phone of the session's person that holds a tracking permission. The phone the session was started on is not
+ * trusted as the target: a reinstall / cleared app data gives the same person a new device id while the session keeps the old one, and
+ * that must not strand the request. The first phone that acknowledges claims it (the others get DEVICE_MISMATCH). Not proof of receipt.
+ */
 async function deliver(r: Doc) {
-  const s = await ProjectWorkSession.findById(r.session).select('deviceId').lean();
-  emitToDevice(String(r.user), s?.deviceId ?? null, EVENTS.captureRequest, { v: 1, id: String(r._id), sessionId: String(r.session), requestedAt: r.requestedAt, expiresAt: r.expiresAt });
+  emitToDevice(String(r.user), null, EVENTS.captureRequest, { v: 1, id: String(r._id), sessionId: String(r.session), requestedAt: r.requestedAt, expiresAt: r.expiresAt });
 }
 
 /** Operations asks the phone of one ACTIVE session for an extra reading. Never touches the periodic schedule. */
@@ -129,13 +132,13 @@ export async function latestCapture(actor: Actor, projectId: string, sessionId: 
   return { request: view(r, s, fix) };
 }
 
-/** Open, unexpired requests of this person on still-active sessions (optionally only those for this phone). */
+/** Open, unexpired requests of this person on still-active sessions. A request already claimed by another phone is not offered again. */
 async function openFor(userId: string, deviceId: string | undefined) {
   await expireStale({ user: oid(userId) });
   const rows = (await CaptureRequest.find({ user: oid(userId), status: { $in: ['PENDING', 'DELIVERED', 'RECEIVED'] }, expiresAt: { $gt: new Date() } }).sort({ requestedAt: 1 }).limit(MAX_DELIVER).lean()) as Doc[];
   if (!rows.length) return [];
-  const live = new Map((await ProjectWorkSession.find({ _id: { $in: rows.map((r) => r.session) }, assignee: oid(userId), endedAt: null }).select('_id deviceId').lean()).map((x) => [String(x._id), x.deviceId ?? null]));
-  return rows.filter((r) => live.has(String(r.session)) && (!deviceId || !live.get(String(r.session)) || live.get(String(r.session)) === deviceId) && (!r.deviceId || !deviceId || r.deviceId === deviceId));
+  const live = new Set((await ProjectWorkSession.find({ _id: { $in: rows.map((r) => r.session) }, assignee: oid(userId), endedAt: null }).select('_id').lean()).map((x) => String(x._id)));
+  return rows.filter((r) => live.has(String(r.session)) && (!r.deviceId || !deviceId || r.deviceId === deviceId));
 }
 
 /** Phone poll (tracking grant; fallback while the socket is down). The answer IS the delivery, so the first poll stamps the device. */
