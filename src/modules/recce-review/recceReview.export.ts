@@ -480,7 +480,7 @@ export async function exportExcel(actor: Actor, projectId: string, scope: Export
 
 type Box = [number, number, number, number];
 /** `empty`: no photo → a grey dashed box with this title and note in the frame (else the frame is removed). */
-interface SlideSpec { from: number; texts?: Record<string, string>; photos?: Record<string, { img: Buffer | null; box: Box; empty?: [string, string] }> }
+interface SlideSpec { from: number; texts?: Record<string, string>; values?: Record<string, string>; photos?: Record<string, { img: Buffer | null; box: Box; empty?: [string, string] }> }
 
 /** A grey dashed box with a bold title and a note, where a photo will go later ("AFTER PHOTO PENDING"). */
 function pendingBox([x, y, w, h]: Box, [title, note]: [string, string], id: number) {
@@ -508,6 +508,15 @@ function setText(xml: string, name: string, text: string) {
   });
 }
 
+/** New text in a shape's last run only (the bold value after a "Label:  " run), keeping the label and formatting. */
+function setValue(xml: string, name: string, text: string) {
+  return xml.replace(shapeRe('sp', name), (sp) => {
+    const i = sp.lastIndexOf('<a:t>');
+    const j = sp.indexOf('</a:t>', i);
+    return i < 0 || j < 0 ? sp : `${sp.slice(0, i)}<a:t>${esc(text)}${sp.slice(j)}`;
+  });
+}
+
 export async function exportPpt(actor: Actor, projectId: string, template: 'adinn' | 'lisha', scope: ExportScope = 'team') {
   const file = path.resolve(process.cwd(), 'refer_template', `${template}_template.pptx`);
   if (!fs.existsSync(file)) throw AppError.notFound(`The ${template === 'adinn' ? 'Adinn' : 'Lisha'} template file is missing on the server.`);
@@ -524,7 +533,11 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
     // Cover, client, then per district a section slide and one slide per approved board (after photo stays "pending"), closing.
     const pad = () => String(specs.length + 1).padStart(2, '0');
     const BEFORE: Box = [594360, 2441448, 5394960, 3346704];
-    specs.push({ from: 1 }, { from: 2, texts: { 'Text 0': up(project.client || project.name) } });
+    // Cover (template slide 1): Project Code / Order No / Client values; labels, icons and lines stay from the template.
+    const p = await Project.findById(projectId).select('salesOrder name').lean<Row>();
+    const so = p?.salesOrder ? await SalesOrder.findById(p.salesOrder).select('orderNo').lean<Row>() : null;
+    const orderNo = String(so?.orderNo ?? String(p?.name ?? '').match(/\d{8}ORD#\d+/)?.[0] ?? '');
+    specs.push({ from: 1, values: { 'TextBox 3': project.code, 'TextBox 6': orderNo, 'TextBox 9': up(project.client || project.name) } }, { from: 2, texts: { 'Text 0': up(project.client || project.name) } });
     const districts = new Map<string, ExShop[]>();
     for (const s of approved) districts.set(s.district || 'Others', [...(districts.get(s.district || 'Others') ?? []), s]);
     for (const [d, list] of districts) {
@@ -599,6 +612,7 @@ async function fillTemplate(src: Buffer, specs: SlideSpec[]) {
     let xml = t.xml;
     let rels = t.rels.replace(/<Relationship [^>]*notesSlide[^>]*\/>/g, '');
     for (const [name, text] of Object.entries(spec.texts ?? {})) xml = setText(xml, name, text);
+    for (const [name, text] of Object.entries(spec.values ?? {})) xml = setValue(xml, name, text);
     let k = 0;
     for (const [name, { img, box, empty }] of Object.entries(spec.photos ?? {})) {
       const info = img ? imageInfo(img) : null;
