@@ -18,6 +18,7 @@ import { compareQuery } from './recceReview.versions';
 import * as pa from './recceReview.approval';
 import * as pt from './recceReview.tracking';
 import * as ex from './recceReview.export';
+import * as cl from './recceReview.client';
 import * as un from './recceReview.units';
 import * as rp from './recceReview.report';
 import * as sm from './recceReview.salesManager';
@@ -152,8 +153,13 @@ const sendFile = (res: import('express').Response, file: { buffer: Buffer; name:
 };
 recceReviewRouter.get('/tracking/projects/:projectId/export/pdf', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportPdf(A(req), pa.projectParam.parse(req.params).projectId))));
 recceReviewRouter.get('/tracking/projects/:projectId/export/unit-pdf', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportPdf(A(req), pa.projectParam.parse(req.params).projectId, ex.unitPdfQuery.parse(req.query)))));
-recceReviewRouter.get('/tracking/projects/:projectId/export/excel', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportExcel(A(req), pa.projectParam.parse(req.params).projectId))));
-recceReviewRouter.get('/tracking/projects/:projectId/export/ppt', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportPpt(A(req), pa.projectParam.parse(req.params).projectId, ex.pptQuery.parse(req.query).template))));
+recceReviewRouter.get('/tracking/projects/:projectId/export/excel', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportExcel(A(req), pa.projectParam.parse(req.params).projectId, ex.scopeQuery.parse(req.query).scope))));
+recceReviewRouter.get('/tracking/projects/:projectId/export/ppt', trackers, asyncHandler(async (req, res) => sendFile(res, await ex.exportPpt(A(req), pa.projectParam.parse(req.params).projectId, ex.pptQuery.parse(req.query).template, ex.scopeQuery.parse(req.query).scope))));
+// Client approval (Operations / Client Servicing): board-wise client answer on team-approved boards, size change and revert.
+const clientDeciders = requireRole('OPERATIONS', 'CLIENT_SERVICING', 'SUPER_ADMIN');
+recceReviewRouter.get('/tracking/projects/:projectId/client', trackers, asyncHandler(async (req, res) => ok(res, await cl.clientBoards(A(req), pa.projectParam.parse(req.params).projectId))));
+recceReviewRouter.post('/tracking/projects/:projectId/client/decide', clientDeciders, asyncHandler(async (req, res) => ok(res, await cl.clientDecide(A(req), pa.projectParam.parse(req.params).projectId, cl.clientDecideBody.parse(req.body)))));
+recceReviewRouter.post('/tracking/projects/:projectId/client/revert', clientDeciders, asyncHandler(async (req, res) => ok(res, await cl.clientRevert(A(req), pa.projectParam.parse(req.params).projectId, cl.clientRevertBody.parse(req.body)))));
 // Unit-wise review: approve / reject units for the reviewer's own stage, and the voice note on their unit rejection (multipart: file, boardKey, unitKey, versionNo).
 recceReviewRouter.post('/submissions/:id/units/decision', asyncHandler(async (req, res) => ok(res, await un.decideUnits(A(req), un.submissionParam.parse(req.params).id, un.unitDecisionBody.parse(req.body)))));
 recceReviewRouter.post('/submissions/:id/units/voice-note', upload.single('file'), asyncHandler(async (req, res) => ok(res, await un.addUnitVoiceNote(A(req), un.submissionParam.parse(req.params).id, un.voiceBody.parse(req.body), one(req)), undefined, 201)));

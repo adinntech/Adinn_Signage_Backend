@@ -627,3 +627,44 @@ const threadReadSchema = new Schema(
 );
 threadReadSchema.index({ site: 1, user: 1 }, { unique: true });
 export const RecceThreadRead = model('RecceThreadRead', threadReadSchema);
+
+/**
+ * Client approval of one approved board unit (after OPS or CS approved it). Kept apart from the unit review so the recce flow is untouched.
+ * One row per (shop, unit key "boardKey|unitKey"). `status` / `measurement` are the client's current answer; `history` is every client
+ * change in order (Client V1, V2 …). A REVERTED entry undoes the latest live entry (that entry gets `reverted: true`).
+ * A client rejection is a final drop: the board leaves the client Excel / PPT, no rework.
+ */
+export const CLIENT_STATUSES = ['PENDING', 'APPROVED', 'REJECTED'] as const;
+export const CLIENT_ACTIONS = ['APPROVED', 'REJECTED', 'RESIZED', 'REVERTED'] as const;
+const clientEntrySchema = new Schema(
+  {
+    no: { type: Number, required: true },
+    action: { type: String, enum: CLIENT_ACTIONS, required: true },
+    /** The client state after this entry. */
+    status: { type: String, enum: CLIENT_STATUSES, required: true },
+    measurement: { type: measurementSchema },
+    sqft: Number,
+    /** The team-approved size at that moment (to show old → new). */
+    teamMeasurement: { type: measurementSchema },
+    reason: { type: String, maxlength: 500 },
+    reverted: { type: Boolean, default: false },
+    by: { type: Schema.Types.ObjectId, ref: 'User' },
+    byName: String,
+    byRole: String,
+    at: { type: Date, required: true },
+  },
+  { _id: false },
+);
+const clientDecisionSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true, index: true },
+    site: { type: Schema.Types.ObjectId, ref: 'Site', required: true },
+    key: { type: String, required: true, maxlength: 90 },
+    status: { type: String, enum: CLIENT_STATUSES, default: 'PENDING' },
+    measurement: { type: measurementSchema },
+    history: { type: [clientEntrySchema], default: [] },
+  },
+  { timestamps: true },
+);
+clientDecisionSchema.index({ site: 1, key: 1 }, { unique: true });
+export const ClientBoardDecision = model('ClientBoardDecision', clientDecisionSchema);

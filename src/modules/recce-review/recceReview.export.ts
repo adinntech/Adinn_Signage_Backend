@@ -15,7 +15,7 @@ import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
 import { visibleProject } from './recceReview.approval';
 import { clientNameFor, flatItems, nameMap, type MediaItem } from './recceReview.common';
-import { isRenderCategory, RecceSubmission, STAGE_LABEL, type ReviewStage } from './recceReview.model';
+import { ClientBoardDecision, isRenderCategory, RecceSubmission, STAGE_LABEL, type ReviewStage } from './recceReview.model';
 import { trackStatus } from './recceReview.tracking';
 import { boardLabel } from './recceReview.versions';
 
@@ -28,6 +28,9 @@ import { boardLabel } from './recceReview.versions';
 type Row = any;
 
 export const pptQuery = z.object({ template: z.enum(['adinn', 'lisha']) });
+/** team = boards approved by OPS / CS (as before); client = boards the client approved, at the client's size. */
+export const scopeQuery = z.object({ scope: z.enum(['team', 'client']).default('team') });
+export type ExportScope = z.infer<typeof scopeQuery>['scope'];
 
 const UNIT_LABEL: Record<string, string> = { DRAFT: 'Not submitted', SUBMITTED: 'Yet to Review', UNDER_REVIEW: 'Under review', APPROVED: 'Approved', REWORK: 'Rework', REJECTED: 'Rejected' };
 const SHOP_LABEL: Record<string, string> = { NOT_ALLOCATED: 'Not allocated', NOT_STARTED: 'Not started', IN_PROGRESS: 'In progress', SUBMITTED: 'Yet to Review', REWORK: 'Rework', REJECTED: 'Rejected', COMPLETED: 'Approved' };
@@ -42,10 +45,13 @@ const INCH: Record<string, number> = { FT: 12, IN: 1, CM: 1 / 2.54, MM: 1 / 25.4
 const inches = (m: Row) => (m?.width != null && m?.height != null ? `${num(m.width * (INCH[m.unit ?? 'FT'] ?? 1))}” × ${num(m.height * (INCH[m.unit ?? 'FT'] ?? 1))}”` : '');
 /** Download name: the project name as the team knows it ("AGNI STEELS PRIVATE LIMITED - 20261117ORD#3"), else client - code. Only characters a file name and the download header accept. */
 const safeName = (s: string) => s.replace(/[^\w.-]+/g, '_');
+/** Excel / PPT download name: ClientName-ProjectCode (only characters a file name and the download header accept). */
+const clientCode = (p: { code: string; name: string; client: string }) =>
+  [p.client || p.name, p.code].filter(Boolean).join("-").replace(/[\\/:*?"<>|]+/g, "-").replace(/[^\x20-\x7E]+/g, "_").replace(/\s+/g, " ").trim().slice(0, 150) || "Recce";
 const fileBase = (p: { code: string; name: string; client: string }) =>
   (p.name.trim() || [p.client, p.code].filter(Boolean).join(' - ') || 'Recce').replace(/[\\/:*?"<>|]+/g, '-').replace(/[^\x20-\x7E]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 150);
 
-interface ExUnit {
+export interface ExUnit {
   mediaType: string; unitId: string; boardKey: string; unitKey: string; side: string; quantity: number; status: string; version: number; installationType: string;
   measurement: Row; answers: { question: string; answer: string }[];
   decision: { verb: string; by: string; role: string; at: Date | null; remarks: string } | null;
@@ -56,14 +62,14 @@ interface ExUnit {
   /** Lisha PPT: the unit's own Front view only (no other angle). */
   frontStrict: Row | null;
 }
-interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean; dealer: string; shopName: string; mobile: string; gst: string; smName: string; smCard: Row | null }
+export interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean; dealer: string; shopName: string; mobile: string; gst: string; smName: string; smCard: Row | null }
 
 /**
  * The selected project's shops with their boards, the shop's review decision and each board's front photo record (no file bytes yet).
  * Read from the shop-level review (2026-12-04): the current version's boards and photos, the stage decisions (one approval is enough)
  * and the reviewers' marks / rework items on each board. 2D drawings and 3D previews are not exported (photos only).
  */
-async function collect(actor: Actor, projectId: string) {
+export async function collect(actor: Actor, projectId: string) {
   const project = await visibleProject(actor, projectId);
   const [sites, subs, client] = await Promise.all([
     Site.find({ project: project._id, deletedAt: null }).select('shopName dealerName siteCode district location address1 pincode channel vendor assignedTo mobile').sort({ seq: 1, _id: 1 }).lean<Row[]>().exec(),
@@ -144,6 +150,26 @@ async function collect(actor: Actor, projectId: string) {
   });
   return { project: { code: String(project.code ?? ''), name: String(project.name ?? ''), client: client ?? '' }, shops };
 }
+
+/** Unit key used by the client approval: "boardKey|unitKey". */
+export const clientKey = (u: Pick<ExUnit, 'boardKey' | 'unitKey'>) => `${u.boardKey}|${u.unitKey}`;
+/** A unit approved by the team (OPS or CS): the unit's own status, else the shop's approval (older data). */
+export const teamApproved = (s: Pick<ExShop, 'approved'>, u: Pick<ExUnit, 'unitStatus'>) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved);
+
+/** Client scope: only the team-approved units the client approved, with the client's size (resized boards). Team scope: unchanged. */
+async function scoped(projectId: string, shops: ExShop[], scope: ExportScope): Promise<ExShop[]> {
+  if (scope !== 'client') return shops;
+  const rows = await ClientBoardDecision.find({ project: projectId, status: 'APPROVED' }).select('site key measurement').lean<Row[]>();
+  const by = new Map(rows.map((d) => [`${String(d.site)}#${d.key}`, d]));
+  return shops.map((s) => ({
+    ...s,
+    units: s.units.flatMap((u) => {
+      const d = teamApproved(s, u) ? by.get(`${s.siteId}#${clientKey(u)}`) : null;
+      return d ? [{ ...u, measurement: d.measurement?.width ? d.measurement : u.measurement }] : [];
+    }),
+  }));
+}
+const noneMsg = (scope: ExportScope) => (scope === 'client' ? 'No client-approved boards in this project yet.' : 'No approved boards in this project yet.');
 
 /** Photo bytes (marked-up copy first); null when the file cannot be read. */
 async function bytes(p: Row | null): Promise<Buffer | null> {
@@ -346,14 +372,15 @@ async function projectRates(projectId: string): Promise<RateLine[]> {
 
 /**
  * Estimate Excel (same layout as the team's store estimates): one row per approved board with dealer, sub dealer, address, contact, GST,
- * board type, width x height (ft), Sq.ft, the rate card's quoted rate and the amount; then transportation, Sub Total, GST 18% and Grand Total,
+ * board type, width x height (inches), Sq.ft (W x H / 144), the rate card's quoted rate and the amount; then transportation, Sub Total, GST 18% and Grand Total,
  * and a summary by board type below. Sq.ft, amounts and totals are Excel formulas. A board with no matching rate line shows "Rate not set".
  */
-export async function exportExcel(actor: Actor, projectId: string) {
-  const { project, shops } = await collect(actor, projectId);
+export async function exportExcel(actor: Actor, projectId: string, scope: ExportScope = 'team') {
+  const { project, shops: all } = await collect(actor, projectId);
+  const shops = await scoped(projectId, all, scope);
   // Approved boards: the unit's own approval when it has a unit record, else the shop's approval (older data).
   const rows = shops.flatMap((s) => s.units.filter((u) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved)).map((u) => ({ s, u })));
-  if (!rows.length) throw AppError.badRequest('No approved boards in this project yet.');
+  if (!rows.length) throw AppError.badRequest(noneMsg(scope));
   const rates = await projectRates(projectId);
   const rateOf = (u: ExUnit) => rates.find((r) => r.mediaCode && r.mediaCode === u.mediaCode && r.side === u.sideCode) ?? rates.find((r) => r.mediaCode && r.mediaCode === u.mediaCode && !r.side) ?? null;
 
@@ -363,13 +390,14 @@ export async function exportExcel(actor: Actor, projectId: string) {
   const MONEY = '#,##0.00';
   const thin = { style: 'thin' as const, color: { argb: 'FFCBD5E1' } };
   const box = (c: ExcelJS.Cell) => { c.border = { top: thin, left: thin, bottom: thin, right: thin }; };
-  const headers = ['Sr No', 'Store No', 'Dealer name', 'Sub Dealer name', 'Sub Dealer Address', 'Contact Number', 'GST', 'Sample Board Type', 'Width (ft)', 'Height (ft)', 'Sq.ft', 'Rate', 'Amount'];
+  const headers = ['Sr No', 'Store No', 'Dealer name', 'Sub Dealer name', 'Sub Dealer Address', 'Contact Number', 'GST', 'Sample Board Type', 'Width (in)', 'Height (in)', 'Sq.ft', 'Rate', 'Amount'];
   [7, 9, 26, 30, 44, 18, 18, 34, 11, 11, 11, 11, 14].forEach((w, i) => { ws.getColumn(i + 1).width = w; });
   const head = ws.getRow(1);
   headers.forEach((h, i) => { const c = head.getCell(i + 1); c.value = h; c.font = { bold: true, color: { argb: 'FFFFFFFF' } }; c.fill = { type: 'pattern', pattern: 'solid', fgColor: { argb: NAVY } }; c.alignment = { vertical: 'middle', wrapText: true }; box(c); });
   ws.views = [{ state: 'frozen', ySplit: 1 }];
 
-  const ft = (v: number | null | undefined, unit: string) => (v == null ? null : +(v * ((INCH[unit] ?? 12) / 12)).toFixed(2));
+  // Width / height in inches (FT x 12, IN as is); Sq.ft = W x H / 144, so no rounding error from feet.
+  const inch = (v: number | null | undefined, unit: string) => (v == null ? null : +(v * (INCH[unit] ?? 12)).toFixed(2));
   const groups = new Map<string, { label: string; qty: number; sqft: number; rate: number | null; perUnit: boolean }>();
   let store = 0;
   let lastShop = '';
@@ -379,14 +407,14 @@ export async function exportExcel(actor: Actor, projectId: string) {
     const first = i === 0 || rows[i - 1]!.s.siteId !== s.siteId;
     const line = rateOf(u);
     const unit = u.measurement?.unit ?? 'FT';
-    const w = ft(u.measurement?.width, unit);
-    const h = ft(u.measurement?.height, unit);
-    const sqft = w != null && h != null ? +(w * h).toFixed(4) : 0;
+    const w = inch(u.measurement?.width, unit);
+    const h = inch(u.measurement?.height, unit);
+    const sqft = w != null && h != null ? Math.round((w * h / 144) * 100) / 100 : 0;
     const perUnit = line?.unit === 'UNIT';
     const label = line?.particulars || [u.boardName, u.side].filter(Boolean).join(' - ');
     const row = ws.getRow(r);
     row.values = [i + 1, first ? store : null, project.client || null, s.dealer || s.shopName || s.name, [s.address, s.district].filter(Boolean).join(', '), s.mobile || null, s.gst || null, label, w, h,
-      { formula: `I${r}*J${r}`, result: sqft }, line ? line.rate : null, line ? { formula: perUnit ? `L${r}` : `K${r}*L${r}`, result: perUnit ? line.rate : sqft * line.rate } : null];
+      { formula: `ROUND(I${r}*J${r}/144,2)`, result: sqft }, line ? line.rate : null, line ? { formula: perUnit ? `L${r}` : `K${r}*L${r}`, result: perUnit ? line.rate : sqft * line.rate } : null];
     for (let c = 1; c <= 13; c++) box(row.getCell(c));
     row.getCell(5).alignment = { wrapText: true, vertical: 'top' };
     [11, 12, 13].forEach((c) => { row.getCell(c).numFmt = MONEY; });
@@ -445,7 +473,7 @@ export async function exportExcel(actor: Actor, projectId: string) {
   totals(r, s0 + 2, 'L', 'K', 'J', 'K');
 
   const buffer = Buffer.from((await wb.xlsx.writeBuffer()) as ArrayBuffer);
-  return { buffer, name: `${fileBase(project)}_Estimate.xlsx`, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
+  return { buffer, name: `${clientCode(project)}.xlsx`, contentType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet' };
 }
 
 /* ------------------------------------------------ PPT: approved shops, existing template ------------------------------------------------ */
@@ -480,17 +508,18 @@ function setText(xml: string, name: string, text: string) {
   });
 }
 
-export async function exportPpt(actor: Actor, projectId: string, template: 'adinn' | 'lisha') {
+export async function exportPpt(actor: Actor, projectId: string, template: 'adinn' | 'lisha', scope: ExportScope = 'team') {
   const file = path.resolve(process.cwd(), 'refer_template', `${template}_template.pptx`);
   if (!fs.existsSync(file)) throw AppError.notFound(`The ${template === 'adinn' ? 'Adinn' : 'Lisha'} template file is missing on the server.`);
-  const { project, shops } = await collect(actor, projectId);
+  const { project, shops: all } = await collect(actor, projectId);
+  const shops = await scoped(projectId, all, scope);
   const up = (s: string) => s.toUpperCase();
   const specs: SlideSpec[] = [];
 
   if (template === 'adinn') {
     // Shops with at least one approved unit, each with its approved units only (same rule as Lisha and the Excel).
     const approved = shops.map((s) => ({ ...s, units: s.units.filter((u) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved)) })).filter((s) => s.units.length);
-    if (!approved.length) throw AppError.badRequest('No approved boards in this project yet.');
+    if (!approved.length) throw AppError.badRequest(noneMsg(scope));
     const fronts = await loadFronts(approved.flatMap((s) => s.units));
     // Cover, client, then per district a section slide and one slide per approved board (after photo stays "pending"), closing.
     const pad = () => String(specs.length + 1).padStart(2, '0');
@@ -516,7 +545,7 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
     const BEFORE: Box = [1750000, 1825625, 2800000, 4351655];
     const AFTER: Box = [7000000, 1825625, 3600000, 4351655];
     const list = shops.map((s) => ({ s, units: s.units.filter((u) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved)) })).filter((x) => x.units.length);
-    if (!list.length) throw AppError.badRequest('No approved boards in this project yet.');
+    if (!list.length) throw AppError.badRequest(noneMsg(scope));
     const strict = await loadFronts(list.flatMap((x) => x.units), true);
     const cards = new Map(await Promise.all(list.map(async (x) => [x.s, await fileBytes(x.s.smCard)] as const)));
     list.forEach(({ s, units }, i) => {
@@ -543,7 +572,7 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
   }
 
   const buffer = await fillTemplate(fs.readFileSync(file), specs);
-  return { buffer, name: `${fileBase(project)}${template === 'adinn' ? '' : ' - Lisha'}.pptx`, contentType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' };
+  return { buffer, name: `${clientCode(project)}.pptx`, contentType: 'application/vnd.openxmlformats-officedocument.presentationml.presentation' };
 }
 
 /** Copies template slides in the given order with new text and photos; the original slides and their notes are dropped. */
