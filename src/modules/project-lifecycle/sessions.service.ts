@@ -428,9 +428,11 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
     };
   });
   const shops = await Site.find({ project: oid(projectId), deletedAt: null, lat: { $ne: null }, lng: { $ne: null } }).select('siteCode shopName dealerName address1 address2 district lat lng assignedTo').limit(500).lean();
-  const subs = await RecceSubmission.find({ site: { $in: shops.map((x) => x._id) } }).select('site status').lean();
+  const subs = await RecceSubmission.find({ site: { $in: shops.map((x) => x._id) } }).select('site status mediaItems.units.status').lean();
   const stBy = new Map(subs.map((x) => [String(x.site), x.status]));
   const subBy = new Map(subs.map((x) => [String(x.site), String(x._id)]));
+  // Units sent back by a reviewer (REWORK / REJECTED) while the shop as a whole may still be under review.
+  const reworkBy = new Map(subs.map((x) => [String(x.site), ((x as { mediaItems?: { units?: { status?: string }[] }[] }).mediaItems ?? []).reduce((n, m) => n + (m.units ?? []).filter((u) => u.status === 'REWORK' || u.status === 'REJECTED').length, 0)]));
   const inter = await ShopInteraction.aggregate([{ $match: { project: oid(projectId) } }, { $sort: { at: 1 } }, { $group: { _id: { s: '$session', site: '$site' }, ev: { $push: { k: '$kind', at: '$at' } } } }]);
   const ms = new Map<string, number>();
   for (const g of inter) {
@@ -469,7 +471,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
   const nameBy = new Map(names.map((u) => [String(u._id), u.name]));
   return {
     generatedAt: now, staleAfterMinutes: env.TRACKING_ALERT_MINUTES, persons,
-    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), recceStatus: stBy.get(String(x._id)) ?? null, interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null, visits: visitsOf(String(x._id)) })),
+    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), recceStatus: stBy.get(String(x._id)) ?? null, reworkUnits: reworkBy.get(String(x._id)) ?? 0, interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null, visits: visitsOf(String(x._id)) })),
   };
 }
 

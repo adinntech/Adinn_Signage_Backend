@@ -436,6 +436,7 @@ describe('project tracking', () => {
     expect(v0[1]!.interactionMs).toBe(25 * 60_000);
     expect(v0[1]!.exitKnown).toBe(true);
     expect(v0.every((x) => !x.active)).toBe(true);
+    expect(shops.every((x) => typeof (x as { reworkUnits?: number }).reworkUnits === 'number' && 'recceStatus' in x)).toBe(true); // additive fields, 0 / null without a recce
     expect(v0[0]!.person.name).toBe('EXEC');
     expect(v0[0]!.sessionId).toBe(String(s));
     const v1 = shops.find((x) => x.id === ids[1])!.visits;
