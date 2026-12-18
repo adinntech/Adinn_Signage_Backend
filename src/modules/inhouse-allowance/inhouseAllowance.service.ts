@@ -349,7 +349,7 @@ export async function releaseBalance(id: string, actor: Actor) {
 }
 
 /** The 2nd allowance mail: only the balance, with the approved total and the first release shown. */
-async function mailBalance(s: { _id: unknown; project: unknown; user: unknown; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor) {
+async function mailBalance(s: { _id: unknown; project: unknown; user: import('mongoose').Types.ObjectId; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor) {
   const key = `bal:${String(s._id)}`;
   if (await InhouseAllowanceRequest.exists({ idempotencyKey: key })) return { sent: 0 };
   const [project, user, profile, by, routing] = await Promise.all([

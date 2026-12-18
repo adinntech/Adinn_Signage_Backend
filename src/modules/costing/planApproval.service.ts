@@ -543,7 +543,7 @@ export const bulkBody = z.object({
  * cannot be approved (someone decided it meanwhile) is skipped with the reason; the others still go through.
  */
 async function bulkApprove(projectId: string, b: z.infer<typeof bulkBody>, actor: Actor, stage: 'HEAD' | 'CMD') {
-  const done: Awaited<ReturnType<typeof headOne>>[] = [];
+  const done: (Awaited<ReturnType<typeof headOne>> | Awaited<ReturnType<typeof cmdOne>>)[] = [];
   const skipped: { itemKey: string; reason: string }[] = [];
   const cmdApproved: string[] = [];
   for (const it of b.items) {
