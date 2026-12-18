@@ -245,8 +245,13 @@ grantSchema.index({ user: 1, deviceId: 1, revokedAt: 1 });
 grantSchema.index({ expiresAt: 1 });
 export const TrackingGrant = model('TrackingGrant', grantSchema);
 
-export const CAPTURE_STATUSES = ['PENDING', 'DELIVERED', 'CAPTURING', 'CAPTURED', 'SYNCED', 'FAILED', 'EXPIRED'] as const;
-export const CAPTURE_FAILURES = ['LOCATION_DISABLED', 'PERMISSION_DENIED', 'CAPTURE_TIMEOUT', 'UNKNOWN'] as const;
+/**
+ * Request state machine (stored names kept from the first release; PENDING = CREATED, SYNCED = PERSISTED):
+ * PENDING -> DELIVERED (phone poll) | RECEIVED (socket ack) -> CAPTURING -> CAPTURED -> UPLOADING -> SYNCED; FAILED / EXPIRED terminal.
+ * Allowed moves: `CAPTURE_MOVES` in capture.service.ts (the only writer).
+ */
+export const CAPTURE_STATUSES = ['PENDING', 'DELIVERED', 'RECEIVED', 'CAPTURING', 'CAPTURED', 'UPLOADING', 'SYNCED', 'FAILED', 'EXPIRED'] as const;
+export const CAPTURE_FAILURES = ['LOCATION_DISABLED', 'GPS_DISABLED', 'PERMISSION_DENIED', 'CAPTURE_TIMEOUT', 'LOCATION_UNAVAILABLE', 'CAPTURE_FAILED', 'UPLOAD_FAILED', 'SESSION_ENDED', 'DEVICE_MISMATCH', 'UNKNOWN'] as const;
 /**
  * Operations asks one active session's phone for an extra GPS reading. Delivered by the phone polling (the existing tracking grant);
  * it never touches the periodic schedule. The answering fix has eventId `ondemand:<_id>` (retry-safe, one fix per request).
@@ -266,6 +271,9 @@ const captureSchema = new Schema(
     failedAt: { type: Date, default: null },
     capturedAt: { type: Date, default: null },
     syncedAt: { type: Date, default: null },
+    receivedAt: { type: Date, default: null },
+    /** Append-only audit of every accepted move (server time). */
+    transitions: { type: [{ _id: false, at: Date, from: String, to: String, by: { type: String, enum: ['SERVER', 'POLL', 'SOCKET', 'UPLOAD'] }, reason: { type: String, default: null } }], default: [] },
   },
   { timestamps: false },
 );

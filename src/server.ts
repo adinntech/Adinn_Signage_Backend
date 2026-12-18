@@ -2,6 +2,7 @@ import { createApp } from './app';
 import { connectDb } from './config/db';
 import { env } from './config/env';
 import { initConnectSocket } from './modules/connect/connect.hub';
+import { initTrackingSocket } from './modules/project-lifecycle/tracking.socket';
 import { startZohoAutoSync } from './modules/zoho/zoho.sync';
 import { startReplyPoller } from './modules/mailReplies/replyMailbox';
 import { startOrphanCleanup, watchProjectDeletes } from './modules/files/orphans';
@@ -12,7 +13,8 @@ import { startNotificationCleanup, startNotificationRetry } from './modules/noti
 async function main() {
   await connectDb();
   const server = createApp().listen(env.PORT, () => console.log(`API listening on :${env.PORT}`));
-  initConnectSocket(server); // Adinn Connect live messages
+  const io = initConnectSocket(server); // Adinn Connect live messages
+  initTrackingSocket(io); // `/tracking`: Current Location requests to the phone + stored GPS to authorised office viewers
   if (env.STORAGE_ORPHAN_WATCH === 'true') watchProjectDeletes(); // clears leftovers seconds after a project is deleted anywhere
   startOrphanCleanup(); // off unless STORAGE_ORPHAN_CLEANUP_HOURS is set
   startTrackingSweep();

@@ -39,7 +39,7 @@ projectLifecycleRouter.post('/recce/tracking/device-fixes', grant.authenticateGr
 
 // Operations asks the phone of an active session for an extra reading; the phone polls with its tracking grant and answers through the normal fix queue.
 projectLifecycleRouter.get('/recce/tracking/capture-requests', grant.authenticateGrant, asyncHandler(async (req, res) => ok(res, await cap.pendingForDevice(A(req), (req as typeof req & { trackingDeviceId?: string }).trackingDeviceId))));
-projectLifecycleRouter.post('/recce/tracking/capture-requests/:requestId/ack', grant.authenticateGrant, asyncHandler(async (req, res) => ok(res, await cap.ackCapture(A(req), z.object({ requestId: objectId }).parse(req.params).requestId, cap.ackBody.parse(req.body)))));
+projectLifecycleRouter.post('/recce/tracking/capture-requests/:requestId/ack', grant.authenticateGrant, asyncHandler(async (req, res) => ok(res, await cap.ackCapture(A(req), z.object({ requestId: objectId }).parse(req.params).requestId, cap.ackBody.parse(req.body), (req as typeof req & { trackingDeviceId?: string }).trackingDeviceId, 'POLL'))));
 
 // Recce Sessions + live tracking (read) and Force End (Operations only).
 const P = (req: { params: unknown }) => svc.projectParam.parse(req.params).projectId;
