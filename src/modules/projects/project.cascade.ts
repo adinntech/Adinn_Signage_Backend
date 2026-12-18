@@ -15,7 +15,7 @@ import { RecceReturn } from '../recce-returns/recceReturn.model';
 import { ShopRefusal } from '../shop-refusal/shopRefusal.model';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
-import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert } from '../project-lifecycle/lifecycle.model';
+import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert, CaptureRequest } from '../project-lifecycle/lifecycle.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
 import { ConnectChannel, ConnectMessage } from '../connect/connect.model';
@@ -51,6 +51,7 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'Project work sessions', model: ProjectWorkSession, field: 'project' },
   { name: 'Upload intents', model: UploadIntent, field: 'project' },
   { name: 'Tracking alerts', model: TrackingAlert, field: 'project' },
+  { name: 'Capture requests', model: CaptureRequest, field: 'project' },
   { name: 'Shop interaction events', model: ShopInteraction, field: 'project' },
   { name: 'Recce trip claims', model: RecceTrip, field: 'project' },
   { name: 'Vendor recce costs', model: VendorRecceCost, field: 'project' },

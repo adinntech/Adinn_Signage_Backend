@@ -7,6 +7,7 @@ import * as svc from './lifecycle.service';
 import * as sess from './sessions.service';
 import * as trk from './tracking.service';
 import * as grant from './tracking.grant';
+import * as cap from './capture.service';
 import * as auto from './automation.service';
 import * as travel from '../travel/travel.service';
 
@@ -36,6 +37,10 @@ projectLifecycleRouter.post('/recce/tracking/device-fixes', grant.authenticateGr
   ok(res, await trk.ingestFixes(A(req), { ...body, deviceId: (req as typeof req & { trackingDeviceId?: string }).trackingDeviceId }, { via: 'NATIVE' }));
 }));
 
+// Operations asks the phone of an active session for an extra reading; the phone polls with its tracking grant and answers through the normal fix queue.
+projectLifecycleRouter.get('/recce/tracking/capture-requests', grant.authenticateGrant, asyncHandler(async (req, res) => ok(res, await cap.pendingForDevice(A(req), (req as typeof req & { trackingDeviceId?: string }).trackingDeviceId))));
+projectLifecycleRouter.post('/recce/tracking/capture-requests/:requestId/ack', grant.authenticateGrant, asyncHandler(async (req, res) => ok(res, await cap.ackCapture(A(req), z.object({ requestId: objectId }).parse(req.params).requestId, cap.ackBody.parse(req.body)))));
+
 // Recce Sessions + live tracking (read) and Force End (Operations only).
 const P = (req: { params: unknown }) => svc.projectParam.parse(req.params).projectId;
 const base = '/recce-review/tracking/projects/:projectId';
@@ -57,3 +62,5 @@ projectLifecycleRouter.get(`${base}/start-monitor`, ...review, asyncHandler(asyn
 projectLifecycleRouter.get(`${base}/alerts`, ...review, asyncHandler(async (req, res) => ok(res, await sess.sessionAlerts(A(req), P(req)))));
 projectLifecycleRouter.get(`${base}/live`, ...review, asyncHandler(async (req, res) => ok(res, await sess.liveView(A(req), P(req), z.object({ shopId: objectId.optional() }).parse(req.query).shopId))));
 projectLifecycleRouter.post(`${base}/sessions/:sessionId/force-end`, authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.forceEnd(A(req), p.projectId, p.sessionId, sess.forceEndBody.parse(req.body))); }));
+projectLifecycleRouter.post(`${base}/sessions/:sessionId/capture-requests`, authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => { const p = cap.captureParam.parse(req.params); ok(res, await cap.requestCapture(A(req), p.projectId, p.sessionId)); }));
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/capture-requests/latest`, ...review, asyncHandler(async (req, res) => { const p = cap.captureParam.parse(req.params); ok(res, await cap.latestCapture(A(req), p.projectId, p.sessionId)); }));

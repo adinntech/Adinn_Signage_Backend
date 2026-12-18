@@ -174,6 +174,8 @@ const schema = z
     PROJECT_LIFECYCLE: z.enum(['true', 'false']).default('true'),
     /** GPS tracking: minutes without a valid fix before a session is "interrupted" (alert), hours before a session is called long-running, days periodic fixes are kept. */
     TRACKING_ALERT_MINUTES: z.coerce.number().int().min(5).max(240).default(15),
+    CAPTURE_REQUEST_EXPIRY_SECONDS: z.coerce.number().int().min(30).max(600).default(120),
+    CAPTURE_REQUEST_MIN_GAP_SECONDS: z.coerce.number().int().min(5).max(600).default(30),
     SESSION_LONG_RUNNING_HOURS: z.coerce.number().int().min(1).max(720).default(12),
     GPS_RETENTION_DAYS: z.coerce.number().int().min(7).max(3650).default(90),
     /** The periodic-fix purge only runs when this is "true" (off by default; session metadata and START / END fixes are never purged). */

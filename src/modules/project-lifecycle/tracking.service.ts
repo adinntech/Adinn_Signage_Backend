@@ -8,6 +8,7 @@ import { Project } from '../projects/project.model';
 import { stageRecipients } from '../recce-review/recceReview.common';
 import { User } from '../users/user.model';
 import { Site } from '../sites/site.model';
+import { acceptOnDemand } from './capture.service';
 import { FAULT_REASONS, LocationFix, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert } from './lifecycle.model';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -37,7 +38,8 @@ export const fixesBody = z.object({
     lng: z.number().min(-180).max(180),
     accuracy: z.number().min(0).max(100000),
     provider: z.string().trim().max(30).optional(),
-    source: z.literal('PERIODIC'), // START / END fixes are made by the server from the Start / End requests
+    source: z.enum(['PERIODIC', 'ON_DEMAND']), // START / END fixes are made by the server from the Start / End requests
+    captureRequestId: objectId.optional(), // ON_DEMAND only: the Operations request this reading answers
     sessionIds: z.array(objectId).min(1).max(20),
     elapsedMs: z.number().int().min(0).optional(),
     speed: z.number().min(0).max(300).optional(),
@@ -177,6 +179,14 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   let prev: (typeof sorted)[number] | null = null;
   for (const f of sorted) {
     const at = f.capturedAt;
+    if (f.source === 'ON_DEMAND') {
+      // A manual reading: tied to its own request (never to client session ids), kept out of the periodic chain and of session health.
+      const r = await acceptOnDemand(actor, f, input.deviceId, now, qualityOf, opts.via ?? 'APP');
+      if (!r.ok) rejected.push({ eventId: f.eventId, reason: r.reason });
+      else if (r.duplicate) duplicate.push(f.eventId);
+      else accepted.push(f.eventId);
+      continue;
+    }
     if (f.lat === 0 && f.lng === 0) { rejected.push({ eventId: f.eventId, reason: 'INVALID_COORDINATES' }); continue; }
     if (+at > +now + FUTURE_TOLERANCE_MS) { rejected.push({ eventId: f.eventId, reason: 'FUTURE_TIMESTAMP' }); continue; }
     if (+now - +at > MAX_AGE_MS) { rejected.push({ eventId: f.eventId, reason: 'TOO_OLD' }); continue; }
