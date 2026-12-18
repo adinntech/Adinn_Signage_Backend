@@ -158,6 +158,7 @@ recceReviewRouter.get('/tracking/projects/:projectId/export/ppt', trackers, asyn
 // Client approval (Operations / Client Servicing): board-wise client answer on team-approved boards, size change and revert.
 const clientDeciders = requireRole('OPERATIONS', 'CLIENT_SERVICING', 'SUPER_ADMIN');
 recceReviewRouter.get('/tracking/projects/:projectId/client', trackers, asyncHandler(async (req, res) => ok(res, await cl.clientBoards(A(req), pa.projectParam.parse(req.params).projectId))));
+recceReviewRouter.get('/tracking/projects/:projectId/client/approved', trackers, asyncHandler(async (req, res) => ok(res, await cl.clientApprovedBoards(A(req), pa.projectParam.parse(req.params).projectId))));
 recceReviewRouter.post('/tracking/projects/:projectId/client/decide', clientDeciders, asyncHandler(async (req, res) => ok(res, await cl.clientDecide(A(req), pa.projectParam.parse(req.params).projectId, cl.clientDecideBody.parse(req.body)))));
 recceReviewRouter.post('/tracking/projects/:projectId/client/revert', clientDeciders, asyncHandler(async (req, res) => ok(res, await cl.clientRevert(A(req), pa.projectParam.parse(req.params).projectId, cl.clientRevertBody.parse(req.body)))));
 // Unit-wise review: approve / reject units for the reviewer's own stage, and the voice note on their unit rejection (multipart: file, boardKey, unitKey, versionNo).

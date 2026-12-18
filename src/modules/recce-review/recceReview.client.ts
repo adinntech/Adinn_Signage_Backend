@@ -32,7 +32,12 @@ const unitsOf = (shops: ExShop[]) => shops.flatMap((s) => s.units.filter((u) => 
 /* ------------------------------------------------ list ------------------------------------------------ */
 
 export async function clientBoards(actor: Actor, projectId: string) {
-  const { shops } = await collect(actor, projectId);
+  const { counts, shops } = await buildClient(actor, projectId);
+  return { counts, shops };
+}
+
+async function buildClient(actor: Actor, projectId: string) {
+  const { project, shops } = await collect(actor, projectId);
   const docs = await ClientBoardDecision.find({ project: projectId }).lean<Row[]>();
   const by = new Map(docs.map((d) => [`${String(d.site)}#${d.key}`, d]));
   const counts = { boards: 0, pending: 0, approved: 0, rejected: 0, resized: 0 };
@@ -58,7 +63,34 @@ export async function clientBoards(actor: Actor, projectId: string) {
       return { siteId: s.siteId, code: s.code, name: s.name, district: s.district, team: s.team, channel: s.channel, clientStatus, units };
     })
     .filter((s) => s.units.length);
-  return { counts, shops: out };
+  return { project, counts, shops: out };
+}
+
+/**
+ * Client-approved boards of one project, shop-wise (2026-12-18): only boards the client APPROVED (rejected / pending left out),
+ * shops with no approved board left out. Size = the client's final size (the team size when not changed).
+ */
+export async function clientApprovedBoards(actor: Actor, projectId: string) {
+  const { project, shops } = await buildClient(actor, projectId);
+  const counts = { shops: 0, boards: 0, sqft: 0 };
+  const out = shops
+    .map((s) => {
+      const boards = s.units.filter((u) => u.status === 'APPROVED').map((u) => {
+        // The live decision that made it approved (approve or a new size), newest first.
+        const last = [...u.history].reverse().find((h: Row) => !h.reverted && h.action !== 'REVERTED' && h.status === 'APPROVED');
+        return {
+          key: u.key, label: u.label, mediaType: u.mediaType, boardName: u.boardName, side: u.side,
+          measurement: u.measurement, sqft: u.sqft, teamMeasurement: u.team, teamSqft: u.teamSqft, resized: u.resized,
+          version: u.history.length, approvedBy: last?.byName || null, approvedByRole: last?.byRole || null, approvedAt: last?.at ?? null,
+        };
+      });
+      const totalSqft = r2(boards.reduce((t, b) => t + (b.sqft ?? 0), 0));
+      return { siteId: s.siteId, code: s.code, name: s.name, district: s.district, team: s.team, channel: s.channel, boardsCount: boards.length, totalSqft, boards };
+    })
+    .filter((s) => s.boards.length);
+  for (const s of out) { counts.shops += 1; counts.boards += s.boardsCount; counts.sqft += s.totalSqft; }
+  counts.sqft = r2(counts.sqft);
+  return { project: { id: projectId, code: project.code, client: project.client || project.name }, counts, shops: out };
 }
 
 /* ------------------------------------------------ decide ------------------------------------------------ */
