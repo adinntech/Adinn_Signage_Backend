@@ -57,20 +57,20 @@ export async function googlePin(address: string): Promise<{ lat: number; lng: nu
  * Limited, Factory"), which the address Geocoding API cannot do. Needs Places API (New) on the key. Null when there is no key,
  * no match, or Google refuses (the caller then falls back to address geocoding).
  */
-export async function googlePlace(text: string, near?: { at: LatLng; radiusKm: number }): Promise<{ lat: number; lng: number; name: string; address: string } | null> {
+export async function googlePlace(text: string, near?: { at: LatLng; radiusKm: number }): Promise<{ lat: number; lng: number; name: string; address: string; types: string[] } | null> {
   if (!googleOn() || !text.trim()) return null;
   try {
     const res = await fetch('https://places.googleapis.com/v1/places:searchText', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': env.GOOGLE_MAPS_API_KEY, 'X-Goog-FieldMask': 'places.displayName,places.formattedAddress,places.location' },
+      headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': env.GOOGLE_MAPS_API_KEY, 'X-Goog-FieldMask': 'places.displayName,places.formattedAddress,places.location,places.types' },
       body: JSON.stringify({ textQuery: text.trim(), regionCode: 'IN', languageCode: 'en', maxResultCount: 1, ...(near ? { locationBias: { circle: { center: { latitude: near.at.lat, longitude: near.at.lng }, radius: Math.min(50000, near.radiusKm * 1000) } } } : {}) }),
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!res.ok) return null;
-    const body = (await res.json()) as { places?: { displayName?: { text?: string }; formattedAddress?: string; location?: { latitude: number; longitude: number } }[] };
+    const body = (await res.json()) as { places?: { displayName?: { text?: string }; formattedAddress?: string; types?: string[]; location?: { latitude: number; longitude: number } }[] };
     const p = body.places?.[0];
     const at = p?.location ? { lat: p.location.latitude, lng: p.location.longitude } : null;
-    return at && hasCoords(at) && inIndia(at) ? { ...at, name: p?.displayName?.text ?? '', address: p?.formattedAddress ?? '' } : null;
+    return at && hasCoords(at) && inIndia(at) ? { ...at, name: p?.displayName?.text ?? '', address: p?.formattedAddress ?? '', types: p?.types ?? [] } : null;
   } catch {
     return null;
   }
@@ -89,20 +89,72 @@ export async function googleAddressAt(p: LatLng): Promise<string | null> {
 /** A Places hit this far (km) from the address lookup is taken for a same-named business in another place and ignored. */
 const PLACE_SAME_AREA_KM = 30;
 
+/** Words that say nothing about which business a shop is. */
+const GENERIC = new Set(['shop', 'store', 'stores', 'and', 'the', 'new', 'sri', 'shree', 'traders', 'trading', 'enterprises', 'private', 'limited', 'ltd', 'pvt']);
+const tokens = (s: string) => (s.toLowerCase().match(/[a-z0-9]{3,}/g) ?? []).filter((t) => !GENERIC.has(t));
+/** True when the Google listing carries the shop's own name (a person's name typed as the shop name must not pull a random business). */
+const sameBusiness = (shop: string, listing: string) => { const a = new Set(tokens(shop)); return tokens(listing).some((t) => a.has(t)); };
+const LOCAL_GENERIC = new Set(['nagar', 'colony', 'street', 'road', 'main', 'cross', 'madurai', 'tamil', 'nadu', 'india', 'complex', 'garden', 'near', 'opposite']);
+/** A building / shop / numbered address (a real spot) rather than only a street, locality or pincode. */
+const pointLevel = (types: string[]) => types.some((t) => ['establishment', 'point_of_interest', 'premise', 'subpremise', 'street_address'].includes(t));
+const streetLevel = (types: string[]) => pointLevel(types) || types.includes('route');
 /**
- * Finds a shop's position, the way a person finds it in Google Maps: by the shop's name plus address (Google Places), else by
- * the written address, then the area, then the pincode. Says how exact the match is.
+ * The address without door numbers and the pincode ("A2,G1 denniys garden, ganeshan nagar, sambakulam, madurai-625007" ->
+ * "denniys garden, ganeshan nagar, sambakulam, madurai"), so the street and locality alone can still place the pin nearby.
+ */
+export function withoutDoorNo(address: string): string {
+  return clean(address)
+    .split(',')
+    .map((seg) => seg.replace(/-?\s*\b\d{5,6}\b/g, '').replace(/^\s*(?:(?:no|door\s*no)\.?\s*)?[A-Za-z]?\d+[\w/-]*\s*/i, '').replace(/[-\s]+$/, '').trim())
+    .filter((seg) => seg && !/^[A-Za-z]?\d[\w/-]*$/.test(seg))
+    .join(', ');
+}
+
+/**
+ * Finds a shop's position, the way a person finds it in Google Maps: the written address in the search box first (Google Places,
+ * the same lookup as "Find on map"), then the shop's own listing by name, then the geocoder, then the street without its door
+ * number, then area / pincode. Says how exact the match is. A hit outside the shop's own pincode / district area is never taken.
  */
 export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = async () => undefined): Promise<GeocodeHit | null> {
   const anchor = await anchorOf(q);
   const byAddress = await geocodeByAddress(q, pause, anchor);
-  if (!googleOn() || !clean(q.name)) return byAddress;
-  // The address lookup can land on a wrong building that has a similar street number; the shop's own Google listing is the true pin.
-  // The search is biased to the shop's pincode / district, and a listing outside that area is a same-named business elsewhere.
-  const place = await googlePlace([clean(q.name), clean(q.address), clean(q.area), clean(q.district), clean(q.pincode), 'India'].filter(Boolean).join(', '), anchor ? { at: anchor.at, radiusKm: anchor.km } : undefined);
-  if (!place || (anchor && !withinAnchor(place, anchor))) return byAddress;
-  if (byAddress && byAddress.quality === 'ADDRESS' && haversineKm(place, byAddress) > PLACE_SAME_AREA_KM) return byAddress;
-  return { lat: place.lat, lng: place.lng, quality: 'ADDRESS' };
+  if (!googleOn()) return byAddress;
+  const bias = anchor ? { at: anchor.at, radiusKm: anchor.km } : undefined;
+  const fits = (p: LatLng) => !anchor || withinAnchor(p, anchor);
+  const tail = [clean(q.area), clean(q.district), clean(q.pincode)].filter(Boolean);
+  const at = (p: LatLng, quality: GeocodeHit['quality'] = 'ADDRESS'): GeocodeHit => ({ lat: p.lat, lng: p.lng, quality });
+
+  // 1. The full written address, searched like the Google Maps search box (a 5-digit pincode typo is dropped from the text).
+  const written = clean(q.address).replace(/-?\s*\b\d{5}\b(?!\d)/g, '');
+  const full = written ? await googlePlace([written, ...tail, 'India'].join(', '), bias) : null;
+  const fullOk = full && fits(full) ? full : null;
+
+  const lines = withoutDoorNo(written).split(',').map(clean).filter((l) => l && key(l) !== key(clean(q.district)));
+  // A door number alone can make Google pick a same-numbered house in another colony, so a point hit counts only when its address names a
+  // place from the written address (colony, village ...).
+  const localWords = new Set(lines.flatMap((l) => tokens(l)).filter((t) => t.length >= 4 && !LOCAL_GENERIC.has(t)));
+  const namesLocality = (h: { name: string; address: string }) => !localWords.size || tokens(`${h.name} ${h.address}`).some((t) => localWords.has(t));
+  // 2. The shop's own listing by name; only when it carries the shop's name and sits in the same area (a person's name typed as the
+  //    shop name, e.g. "Sathish Kumar", would otherwise find some other business).
+  const name = clean(q.name);
+  const named = name ? await googlePlace([name, written, ...tail, 'India'].filter(Boolean).join(', '), bias) : null;
+  if (named && fits(named) && sameBusiness(name, named.name) && namesLocality(named) && (!fullOk || haversineKm(named, fullOk) <= PLACE_SAME_AREA_KM)) return at(named);
+
+  if (fullOk && pointLevel(fullOk.types) && namesLocality(fullOk)) return at(fullOk);
+  // 3. Door number dropped, then the first line dropped each time (landmark, street, village): the nearest named place on the map.
+  let near: { hit: LatLng; types: string[] } | null = null;
+  for (let i = 0; i < lines.length && !near; i++) {
+    const text = lines.slice(i).join(', ');
+    const rest = tail.filter((t) => !key(text).includes(key(t)));
+    const hit = await googlePlace([text, ...rest, 'India'].join(', '), bias);
+    if (hit && fits(hit)) near = { hit, types: hit.types };
+  }
+  // The geocoder's exact-looking answer for a door number it does not really know can sit in another colony; it is kept only when it
+  // agrees with the named place found from the street / locality.
+  if (byAddress?.quality === 'ADDRESS' && (!near || haversineKm(byAddress, near.hit) <= 2)) return byAddress;
+  if (near) return at(near.hit, pointLevel(near.types) ? 'ADDRESS' : 'AREA');
+  if (fullOk && streetLevel(fullOk.types)) return at(fullOk);
+  return byAddress ?? (fullOk ? at(fullOk, 'AREA') : null);
 }
 
 /** The area a shop must lie in: around its pincode when it has one, else around its district. Used to reject a wrong match far away. */

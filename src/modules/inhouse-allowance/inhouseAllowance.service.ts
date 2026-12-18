@@ -173,7 +173,7 @@ export async function sendRequest(input: z.infer<typeof requestBody>, files: Upl
   try {
     let attachments: Record<string, unknown>[] = files.map((f) => ({ filename: safeFileName(f.originalname), size: f.size, base64: f.buffer.toString('base64') }));
     // Small mails (and every mail outside production, which only logs) go in one request; bigger ones are staged piece by piece.
-    if (env.isProd && files.reduce((n, f) => n + f.size, 0) > INLINE_BYTES) attachments = await stageAttachments(files.map((f) => ({ filename: f.originalname, content: f.buffer })));
+    if (env.mailLive && files.reduce((n, f) => n + f.size, 0) > INLINE_BYTES) attachments = await stageAttachments(files.map((f) => ({ filename: f.originalname, content: f.buffer })));
     await postSignageMail({
       mailtype: 'allowance',
       toEmail: input.to,

@@ -115,7 +115,7 @@ export async function sendSignageVendorMail(m: SignageVendorMail) {
   try {
     const payload = buildSignageVendorPayload(m);
     // Small mails (and every mail outside production, which only logs) go in one request; bigger ones are staged piece by piece.
-    if (env.isProd && m.attachments.reduce((n, a) => n + a.content.length, 0) > INLINE_BYTES) payload.attachments = await stageAttachments(m.attachments);
+    if (env.mailLive && m.attachments.reduce((n, a) => n + a.content.length, 0) > INLINE_BYTES) payload.attachments = await stageAttachments(m.attachments);
     return await postSignageMail(payload);
   } catch (e) {
     throw new Error(explainSignageError(e instanceof Error ? e.message : 'Sending failed', m));
