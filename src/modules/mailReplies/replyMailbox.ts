@@ -127,7 +127,7 @@ async function readBoxes(q: { subject?: string; ids?: string[]; where?: 'subject
       try {
         // Not only unread: a person may open the reply in Gmail first. Repeats are safe, processReply skips a mail it already read.
         const since = new Date(Date.now() - LOOKBACK_DAYS * 86_400_000);
-        const searches = q.ids?.length ? q.ids.flatMap((id) => (q.where === 'body' ? [{ since, body: id }] : q.where === 'both' ? [{ since, subject: id }, { since, body: id }] : [{ since, subject: id }])) : [{ since, subject: q.subject ?? '-Signage-' }];
+        const searches = q.ids?.length ? q.ids.flatMap((id) => (q.where === 'body' ? [{ since, body: id }] : q.where === 'both' ? [{ since, subject: id }, { since, body: id }] : [{ since, subject: id }])) : [{ since, subject: q.subject ?? '-Signage-' }, { since, body: 'Adn-Signage' }]; // (a leading "-" is not matched in the body by Gmail, so the body term is the ID prefix) the request ID is in the body of the request mail and of every reply, no longer in the subject
         const uids = new Set<number>();
         for (const s of searches) for (const u of (await client.search(s, { uid: true })) || []) uids.add(u);
         result.found = (result.found ?? 0) + uids.size;

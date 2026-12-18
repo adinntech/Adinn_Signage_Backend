@@ -118,6 +118,8 @@ const schema = z
     SIGNAGE_MAIL_URL: z.string().trim().url().optional().or(z.literal('').transform(() => undefined)),
     /** Must equal SIGNAGE_API_KEY in the PHP API's config.local.php; sent in the X-API-Key header. */
     SIGNAGE_MAIL_KEY: optional,
+    /** true = really send mails through the PHP API; false = print them to the console. Blank = true only in production. Lets a local run send real mail without NODE_ENV=production. */
+    MAIL_SEND_LIVE: z.enum(['true', 'false']).optional(),
     /** Most MB of attached files the CRM sends to the PHP mail service in one mail. The web server in front of the PHP API may allow less than the PHP script (nginx's default is 1 MB for the whole request): set this to what that server accepts. */
     SIGNAGE_MAIL_MAX_TOTAL_MB: z.coerce.number().positive().max(12).default(12),
     /** GST lookup service (gst.getbusiness.co.in): legal name, trade name, status, address and PAN of a GST number. Sent in the X-API-Key header. Empty key = the lookup is off and only the number-based checks run. */
@@ -251,6 +253,7 @@ export const env = {
   cookieSecure: parsed.data.COOKIE_SECURE === 'true',
   dnsServers: parsed.data.DNS_SERVERS.split(',').map((x) => x.trim()).filter(Boolean),
   isProd: parsed.data.NODE_ENV === 'production',
+  mailLive: parsed.data.MAIL_SEND_LIVE ? parsed.data.MAIL_SEND_LIVE === 'true' : parsed.data.NODE_ENV === 'production',
   /** `production` is accepted as an alias for `space`. */
   storage: parsed.data.STORAGE_TYPE === 'local' ? ('local' as const) : ('space' as const),
   routingUrl: parsed.data.ROUTING_URL.replace(/\/+$/, ''),
