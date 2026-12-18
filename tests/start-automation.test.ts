@@ -224,6 +224,66 @@ describe('21:30 automatic End', () => {
   });
 });
 
+describe('21:30 automatic End: several people, Force End race, GPS around the End', () => {
+  it('two people, one with two projects: nothing before the cutoff, all ended at it; Force End racing the scheduler gives exactly one End', async () => {
+    const date = '2027-03-25';
+    const v = await makeProject(1, 'IN_HOUSE', 'EXEC'); // EXEC's second active project
+    const h1 = await makeProject(1, 'IN_HOUSE', 'EXEC');
+    const h2 = await makeProject(1, 'IN_HOUSE', 'EXEC2');
+    for (const [u, p] of [['EXEC', v], ['EXEC', h1], ['EXEC2', h2]] as const) {
+      expect((await start(u, p.projectId)).status).toBe(200);
+      await moveStart(p.projectId, u, at('10:00', date));
+    }
+    const t = (await svc()).automationTick;
+    const { ProjectWorkSession, ProjectLifecycle } = await models();
+    // Before the cutoff: nothing ends.
+    expect(await t(at('21:29', date))).not.toContain('AUTO_END');
+    expect(await ProjectWorkSession.countDocuments({ project: { $in: [v.projectId, h1.projectId, h2.projectId] }, endedAt: null })).toBe(3);
+    // Operations Force Ends h2 at the same moment the scheduler runs: one transition, one End kind, one End time.
+    const sid = String((await ProjectWorkSession.findOne({ project: h2.projectId }).lean())!._id);
+    const [forced] = await Promise.all([
+      api().post(`/api/v1/recce-review/tracking/projects/${h2.projectId}/sessions/${sid}/force-end`).set(as('OPS')).send({ reason: 'Stuck session at day end', confirm: true }),
+      t(at('21:31', date)),
+    ]);
+    expect([200, 409]).toContain(forced.status);
+    const s2 = (await ProjectWorkSession.findById(sid).lean())!;
+    expect(['AUTO_END', 'FORCE_END']).toContain(s2.endKind);
+    const rec = (await ProjectLifecycle.findOne({ project: h2.projectId, assignee: uid.EXEC2 }).lean())!;
+    expect(rec.transitions.filter((x) => x.kind === 'AUTO_ENDED' || x.kind === 'FORCE_ENDED')).toHaveLength(1);
+    if (forced.status === 200) expect(s2.endKind).toBe('FORCE_END');
+    else expect(s2.endKind).toBe('AUTO_END');
+    // Both of EXEC's sessions: auto ended at 21:30 independently, never a second time.
+    for (const p of [v, h1]) {
+      const s = (await ProjectWorkSession.findOne({ project: p.projectId }).lean())!;
+      expect(s.endKind).toBe('AUTO_END');
+      expect(+s.endedAt!).toBe(+at('21:30', date));
+    }
+    await t(at('21:40', date));
+    expect(await count('SESSION_AUTO_ENDED', 'EXEC', v.projectId)).toBe(1);
+    expect(await count('SESSION_AUTO_ENDED', 'EXEC', h1.projectId)).toBe(1);
+  });
+
+  it('a late offline point captured before the End joins the session; one captured after the End is refused', async () => {
+    const p = await makeProject(1, 'IN_HOUSE', 'EXEC');
+    expect((await start('EXEC', p.projectId)).status).toBe(200);
+    const { ProjectWorkSession } = await models();
+    const s = (await ProjectWorkSession.findOne({ project: p.projectId }).lean())!;
+    // Session window in real time (the ingest checks against the real clock): started 3 h ago, auto ended 1 h ago (no End GPS).
+    const ended = new Date(Date.now() - 60 * 60_000);
+    await ProjectWorkSession.updateOne({ _id: s._id }, { $set: { startedAt: new Date(Date.now() - 3 * 3600_000), endedAt: ended, endKind: 'AUTO_END' } });
+    const fx = (id: string, capturedAt: Date) => ({ eventId: id, capturedAt: capturedAt.toISOString(), lat: 9.91, lng: 78.11, accuracy: 12, source: 'PERIODIC', sessionIds: [String(s._id)] });
+    const r = await api().post('/api/v1/recce/tracking/fixes').set(as('EXEC')).send({ fixes: [fx(`late-before-end-${seq++}`, new Date(+ended - 20 * 60_000)), fx(`late-after-end-${seq++}`, new Date(+ended + 20 * 60_000))] });
+    expect(r.status).toBe(200);
+    expect(r.body.data.accepted).toHaveLength(1);
+    expect(r.body.data.rejected).toEqual([expect.objectContaining({ reason: 'NO_VALID_SESSION' })]);
+    const { LocationFix } = await models();
+    // Phone points only (the START fix was written by the server at the real Start, before the window was moved back for this test).
+    const kept = await LocationFix.find({ sessions: s._id, source: 'PERIODIC' }).lean();
+    expect(kept).toHaveLength(1);
+    expect(+kept[0]!.capturedAt).toBeLessThanOrEqual(+ended);
+  });
+});
+
 describe('Recce Tracking monitor + access', () => {
   it('monitor rows come from the database and need a Recce Tracking role', async () => {
     const date = '2027-03-18';
