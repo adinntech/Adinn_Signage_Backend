@@ -469,7 +469,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
   const nameBy = new Map(names.map((u) => [String(u._id), u.name]));
   return {
     generatedAt: now, staleAfterMinutes: env.TRACKING_ALERT_MINUTES, persons,
-    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null, visits: visitsOf(String(x._id)) })),
+    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), recceStatus: stBy.get(String(x._id)) ?? null, interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null, visits: visitsOf(String(x._id)) })),
   };
 }
 
