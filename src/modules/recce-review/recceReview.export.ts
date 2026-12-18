@@ -45,9 +45,9 @@ const INCH: Record<string, number> = { FT: 12, IN: 1, CM: 1 / 2.54, MM: 1 / 25.4
 const inches = (m: Row) => (m?.width != null && m?.height != null ? `${num(m.width * (INCH[m.unit ?? 'FT'] ?? 1))}” × ${num(m.height * (INCH[m.unit ?? 'FT'] ?? 1))}”` : '');
 /** Download name: the project name as the team knows it ("AGNI STEELS PRIVATE LIMITED - 20261117ORD#3"), else client - code. Only characters a file name and the download header accept. */
 const safeName = (s: string) => s.replace(/[^\w.-]+/g, '_');
-/** Excel / PPT download name: ClientName_ProjectCode (only characters a file name and the download header accept). */
+/** Excel / PPT download name: ClientName-ProjectCode (only characters a file name and the download header accept). */
 const clientCode = (p: { code: string; name: string; client: string }) =>
-  [p.client || p.name, p.code].filter(Boolean).join("_").replace(/[\\/:*?"<>|]+/g, "-").replace(/[^\x20-\x7E]+/g, "_").replace(/\s+/g, " ").trim().slice(0, 150) || "Recce";
+  [p.client || p.name, p.code].filter(Boolean).join("-").replace(/[\\/:*?"<>|]+/g, "-").replace(/[^\x20-\x7E]+/g, "_").replace(/\s+/g, " ").trim().slice(0, 150) || "Recce";
 const fileBase = (p: { code: string; name: string; client: string }) =>
   (p.name.trim() || [p.client, p.code].filter(Boolean).join(' - ') || 'Recce').replace(/[\\/:*?"<>|]+/g, '-').replace(/[^\x20-\x7E]+/g, '_').replace(/\s+/g, ' ').trim().slice(0, 150);
 
