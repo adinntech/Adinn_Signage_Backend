@@ -442,11 +442,34 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
     }
     ms.set(String(g._id.site), (ms.get(String(g._id.site)) ?? 0) + total);
   }
+  // Visit times per shop from the recorded app events (capture time `at`, never sync time). One event stream per SESSION, so an open shop
+  // that another shop replaced without a close keeps an unknown end. These are in-app interaction times, not confirmed physical arrival / departure.
+  const evAll = await ShopInteraction.find({ project: oid(projectId) }).select('session site kind reason at').sort({ at: 1 }).lean();
+  const evBySession = new Map<string, typeof evAll>();
+  for (const e of evAll) { const k = String(e.session); const l = evBySession.get(k); if (l) l.push(e); else evBySession.set(k, [e]); }
+  const sessById = new Map(sessions.map((x) => [String(x._id), x]));
+  const visitsBy = new Map<string, unknown[]>();
+  for (const [sid, evs] of evBySession) {
+    const sess = sessById.get(sid);
+    if (!sess) continue;
+    const vs = visitsFromEvents(evs.map((e) => ({ site: e.site, kind: e.kind, reason: e.reason ?? '', at: e.at })));
+    vs.forEach((v, i) => {
+      const l = visitsBy.get(v.siteId) ?? [];
+      l.push({
+        sessionId: sid, person: { id: String(sess.assignee), name: who.get(String(sess.assignee))?.name ?? 'Unknown', type: sess.channel },
+        openedAt: v.openedAt, closedAt: v.closedAt, exitKnown: v.exitKnown, interactionMs: v.interactionMs, unknownSegments: v.unknownSegments,
+        // Only the newest visit of a still running session can be "in progress"; any other open end is simply not recorded.
+        active: !v.exitKnown && !sess.endedAt && i === vs.length - 1,
+      });
+      visitsBy.set(v.siteId, l);
+    });
+  }
+  const visitsOf = (siteId: string) => ((visitsBy.get(siteId) ?? []) as { openedAt: Date }[]).sort((a, b) => +b.openedAt - +a.openedAt).slice(0, 20);
   const names = await User.find({ _id: { $in: shops.map((x) => x.assignedTo).filter(Boolean) } }).select('name').lean();
   const nameBy = new Map(names.map((u) => [String(u._id), u.name]));
   return {
     generatedAt: now, staleAfterMinutes: env.TRACKING_ALERT_MINUTES, persons,
-    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null })),
+    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null, visits: visitsOf(String(x._id)) })),
   };
 }
 

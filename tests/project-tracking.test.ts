@@ -416,6 +416,47 @@ describe('project tracking', () => {
     expect(v.visits[2].interactionMs).toBe(10 * 60_000);
   });
 
+  it('live view shops carry per-visit in-app times: completed / unknown / in progress, newest first, capture time not sync time', async () => {
+    const { projectId, ids } = await makeProject(3, 'IN_HOUSE');
+    await start('EXEC', projectId);
+    const s = await sid('EXEC', projectId);
+    const { ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
+    const t0 = Date.now() - 3 * H;
+    await ProjectWorkSession.updateOne({ _id: s }, { $set: { startedAt: new Date(t0) } });
+    const ev = (n: number, min: number, kind: 'OPEN' | 'CLOSE', reason: string, site: string) => ({ eventId: `lv-${n}-${Math.random().toString(36).slice(2, 8)}`, at: new Date(t0 + min * 60_000).toISOString(), kind, reason, siteId: site, sessionIds: [s] });
+    // Sent out of order on purpose (offline batch): shop 0 visited 10-35 min and again 100-110; shop 1 opened 50 and replaced by shop 2 (end unknown); shop 2 opened 60 (replaced by shop 0 without a close) and again at 120, still open.
+    const events = [ev(5, 100, 'OPEN', 'OPENED', ids[0]!), ev(1, 10, 'OPEN', 'OPENED', ids[0]!), ev(3, 50, 'OPEN', 'OPENED', ids[1]!), ev(2, 35, 'CLOSE', 'CLOSED', ids[0]!), ev(4, 60, 'OPEN', 'OPENED', ids[2]!), ev(6, 110, 'CLOSE', 'CLOSED', ids[0]!), ev(7, 120, 'OPEN', 'OPENED', ids[2]!)];
+    expect((await api().post('/api/v1/recce/tracking/fixes').set(as('EXEC')).send({ shopEvents: events })).status).toBe(200);
+    const url = `/api/v1/recce-review/tracking/projects/${projectId}/live`;
+    const shops = (await api().get(url).set(as('OPS'))).body.data.shops as { id: string; visits: { openedAt: string; closedAt: string | null; exitKnown: boolean; interactionMs: number; active: boolean; person: { name: string }; sessionId: string }[] }[];
+    const v0 = shops.find((x) => x.id === ids[0])!.visits;
+    expect(v0.length).toBe(2);
+    expect(new Date(v0[0]!.openedAt).getTime()).toBe(new Date(t0 + 100 * 60_000).getTime()); // newest first
+    expect(v0[0]!.interactionMs).toBe(10 * 60_000);
+    expect(v0[1]!.interactionMs).toBe(25 * 60_000);
+    expect(v0[1]!.exitKnown).toBe(true);
+    expect(v0.every((x) => !x.active)).toBe(true);
+    expect(v0[0]!.person.name).toBe('EXEC');
+    expect(v0[0]!.sessionId).toBe(String(s));
+    const v1 = shops.find((x) => x.id === ids[1])!.visits;
+    expect(v1.length).toBe(1);
+    expect(v1[0]!.exitKnown).toBe(false); // another shop opened without a close: end stays unknown, nothing invented
+    expect(v1[0]!.closedAt).toBeNull();
+    expect(v1[0]!.active).toBe(false);
+    const v2 = shops.find((x) => x.id === ids[2])!.visits;
+    expect(v2.length).toBe(2);
+    expect(v2[0]!.active).toBe(true); // newest open visit of a running session
+    expect(v2[1]!.active).toBe(false); // the older open one was replaced: unknown end
+    // Session ended with the shop still open: unknown, not in progress.
+    await end('EXEC', projectId);
+    const after = (await api().get(url).set(as('OPS'))).body.data.shops.find((x: { id: string }) => x.id === ids[2]).visits[0];
+    expect(after.active).toBe(false);
+    expect(after.exitKnown).toBe(false);
+    // Access: roles without tracking rights and anonymous callers get nothing.
+    expect((await api().get(url)).status).toBe(401);
+    expect((await api().get(url).set(as('EXEC'))).status).toBe(403);
+  });
+
   it('the person gets ONE Location Not Updated alert for two projects, with both codes', async () => {
     const a = await makeProject(1, 'IN_HOUSE', 'EXEC2');
     const b = await makeProject(1, 'IN_HOUSE', 'EXEC2');
