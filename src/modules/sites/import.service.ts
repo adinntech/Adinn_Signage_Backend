@@ -10,6 +10,7 @@ import { assertNotCancelled } from '../../common/project-access';
 import { recordAudit } from '../audit/audit.service';
 import { notifyProjectParty } from '../notifications/notification.service';
 import { Project, Requirement } from '../projects/project.model';
+import { addressChanged, PIN_TEXT_FIELDS, pinMissingInBackground } from '../allocation/allocation.pins';
 import { parseWorkbook } from './excel.service';
 import {
   autoMap, dupKeysOf, normalise, refineByContent, sqftOf, validateMapping,
@@ -329,6 +330,7 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
     }
 
     let created = 0;
+    const repin: unknown[] = []; // shops whose map pin must be found (new shops and shops whose address changed)
     if (toCreate.length) {
       const start = await nextSeqBlock(`site:${projectId}`, toCreate.length);
       for (let i = 0; i < toCreate.length; i += CHUNK) {
@@ -344,26 +346,34 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
         });
         const res = await Site.insertMany(docs, { ordered: false });
         created += res.length;
+        repin.push(...res.map((d) => d._id));
       }
     }
     let updated = 0;
     if (toUpdate.length) {
       for (let i = 0; i < toUpdate.length; i += CHUNK) {
-        const ops = toUpdate.slice(i, i + CHUNK).map(({ id, row }) => {
+        const chunk = toUpdate.slice(i, i + CHUNK);
+        const olds = new Map((await Site.find({ _id: { $in: chunk.map((c) => c.id) } }).select(PIN_TEXT_FIELDS.join(' ')).lean()).map((o) => [String(o._id), o]));
+        const ops = [];
+        for (const { id, row } of chunk) {
           const v = row.n.value; // only non-blank values overwrite existing data
           const extra = row.extra ?? {};
-          return {
-            updateOne: {
-              filter: { _id: id },
-              update: { $set: { ...v, ...Object.fromEntries(Object.entries(extra).map(([k, val]) => [`extra.${k}`, val])), sqft: sqftOf(v.width, v.height, v.unit ?? 'ft', v.quantity ?? 1), updatedBy: actor.id } },
-            },
-          };
-        });
+          const set: Record<string, unknown> = { ...v, ...Object.fromEntries(Object.entries(extra).map(([k, val]) => [`extra.${k}`, val])), sqft: sqftOf(v.width, v.height, v.unit ?? 'ft', v.quantity ?? 1), updatedBy: actor.id };
+          const old = olds.get(String(id));
+          const unset: Record<string, 1> = {};
+          // A shop whose name or address changed gets its map pin found again from the new text (never keeps the old place).
+          if (old && addressChanged(old as never, { ...old, ...v } as never)) {
+            Object.assign(unset, { lat: 1, lng: 1, geoQuality: 1 }); // the new pin is found in the background after the import
+            repin.push(id);
+          }
+          ops.push({ updateOne: { filter: { _id: id }, update: { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) } } });
+        }
         const r = await Site.bulkWrite(ops);
         updated += r.modifiedCount;
       }
     }
     await syncSiteCount(projectId);
+    pinMissingInBackground(repin);
     const result = { created, updated, skippedRows, errorRows };
     locked.set({ status: 'COMMITTED', result, committedAt: new Date() });
     await locked.save();

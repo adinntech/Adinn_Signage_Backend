@@ -66,6 +66,7 @@ const rateConfigSchema = new Schema(
     maxDutyHours: { type: Number, min: 1, max: 24 },
     suspenseBufferPercent: { type: Number, min: 0, max: 50 },
     maxTripDays: { type: Number, min: 1, max: 7 },
+    localReturnKm: { type: Number, min: 0, max: 500 },
     // Policy fields (all optional so versions saved before this change stay valid).
     longDistanceWarnKm: { type: Number, min: 0 },
     transportModes: [String],

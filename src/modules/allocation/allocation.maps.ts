@@ -116,6 +116,49 @@ export function withoutDoorNo(address: string): string {
  * number, then area / pincode. Says how exact the match is. A hit outside the shop's own pincode / district area is never taken.
  */
 export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = async () => undefined): Promise<GeocodeHit | null> {
+  const hit = await geocodeCore(q, pause);
+  return hit && googleOn() ? await keepInOwnLocality(q, hit) : hit;
+}
+
+/** A found pin farther than this from the centre of the shop's own locality (its "Location" / area name) is checked again near that locality. */
+const LOCALITY_CHECK_KM = 2.5;
+/** Farther than this and nothing named near the locality was found: the pin is a different part of the city, so the locality centre is used. */
+const LOCALITY_WRONG_KM = 6;
+/**
+ * A door number plus a street name can make the lookup pick a same-named street in another part of the city (e.g. "Saraiya Kadai street,
+ * Thavittusandhai" found 3-6 km away from the real Thavittu Sandhai). When the shop names its locality and Google knows that locality,
+ * a pin far from it is looked up again with the search limited to the locality; the street or the nearest named spot there wins.
+ */
+async function keepInOwnLocality(q: GeocodeQuery, hit: GeocodeHit): Promise<GeocodeHit> {
+  const district = clean(q.district);
+  // The pincode typed in the address wins over the pincode field (an edited address may not have updated the field).
+  const shopPin = clean(q.address).match(/\b[1-9]\d{5}\b/)?.[0] ?? (/^[1-9]\d{5}$/.test(clean(q.pincode)) ? clean(q.pincode) : '');
+  const pinOf = async (p: LatLng) => (await googleAddressAt(p).catch(() => null))?.match(/\b[1-9]\d{5}\b/)?.[0] ?? '';
+  // A pin that already lies in the shop's own pincode is right, even when another place has the same locality name (Meenakshi Nagar
+  // exists in several parts of Madurai).
+  const hitPin = shopPin ? await pinOf(hit) : '';
+  if (shopPin && hitPin === shopPin) return hit;
+  const written = clean(q.address).replace(/-?\s*\b\d{5,6}\b/g, '');
+  const parts = withoutDoorNo(written).split(',').map(clean).filter((l) => l && key(l) !== key(district) && !LOCAL_GENERIC.has(key(l)));
+  // No "Location" typed: the last line of the address before the district is usually the locality.
+  const area = clean(q.area) || parts[parts.length - 1] || '';
+  if (area.length < 4 || key(area) === key(district) || /^\d+$/.test(key(area))) return hit;
+  const centre = await googlePlace([area, district, 'India'].filter(Boolean).join(', '));
+  if (!centre) return hit;
+  const named = key(centre.name);
+  if (named.length < 4 || !(key(area).includes(named) || named.includes(key(area)))) return hit; // Google did not find a place of that name
+  const away = haversineKm(hit, centre);
+  if (away <= LOCALITY_CHECK_KM) return hit;
+  const lines = withoutDoorNo(written).split(',').map(clean).filter((l) => l && key(l) !== key(district));
+  for (let i = 0; i < lines.length; i++) {
+    const text = [...lines.slice(i), ...(lines.slice(i).some((l) => key(l).includes(key(area))) ? [] : [area]), district, 'India'].filter(Boolean).join(', ');
+    const near = await googlePlace(text, { at: centre, radiusKm: LOCALITY_CHECK_KM });
+    if (near && haversineKm(near, centre) <= LOCALITY_CHECK_KM) return { lat: near.lat, lng: near.lng, quality: pointLevel(near.types) ? 'ADDRESS' : 'AREA' };
+  }
+  return away > LOCALITY_WRONG_KM ? { lat: centre.lat, lng: centre.lng, quality: 'AREA' } : hit;
+}
+
+async function geocodeCore(q: GeocodeQuery, pause: () => Promise<void>): Promise<GeocodeHit | null> {
   const anchor = await anchorOf(q);
   const byAddress = await geocodeByAddress(q, pause, anchor);
   if (!googleOn()) return byAddress;
@@ -126,7 +169,9 @@ export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = asyn
 
   // 1. The full written address, searched like the Google Maps search box (a 5-digit pincode typo is dropped from the text).
   const written = clean(q.address).replace(/-?\s*\b\d{5}\b(?!\d)/g, '');
-  const full = written ? await googlePlace([written, ...tail, 'India'].join(', '), bias) : null;
+  // Words the address already says (location, district, pincode) are not added again: "Colony" repeated made Google pick a cinema called Colony.
+  const extra = tail.filter((t) => !key(written).includes(key(t)));
+  const full = written ? await googlePlace([written, ...extra, 'India'].join(', '), bias) : null;
   const fullOk = full && fits(full) ? full : null;
 
   const lines = withoutDoorNo(written).split(',').map(clean).filter((l) => l && key(l) !== key(clean(q.district)));
@@ -137,10 +182,14 @@ export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = asyn
   // 2. The shop's own listing by name; only when it carries the shop's name and sits in the same area (a person's name typed as the
   //    shop name, e.g. "Sathish Kumar", would otherwise find some other business).
   const name = clean(q.name);
-  const named = name ? await googlePlace([name, written, ...tail, 'India'].filter(Boolean).join(', '), bias) : null;
+  const named = name ? await googlePlace([name, written, ...extra, 'India'].filter(Boolean).join(', '), bias) : null;
   if (named && fits(named) && sameBusiness(name, named.name) && namesLocality(named) && (!fullOk || haversineKm(named, fullOk) <= PLACE_SAME_AREA_KM)) return at(named);
 
-  if (fullOk && pointLevel(fullOk.types) && namesLocality(fullOk)) return at(fullOk);
+  // The same door number in the shop's own pincode is the shop, even when Google names the colony differently ("Villapuram Colony" is
+  // "TNHB Colony" on the map).
+  const shopPin = clean(q.address).match(/\b[1-9]\d{5}\b/)?.[0] ?? (/^[1-9]\d{5}$/.test(clean(q.pincode)) ? clean(q.pincode) : '');
+  const samePincode = !!(fullOk && shopPin && fullOk.address.includes(shopPin));
+  if (fullOk && pointLevel(fullOk.types) && (namesLocality(fullOk) || (samePincode && /\d/.test(written)))) return at(fullOk);
   // 3. Door number dropped, then the first line dropped each time (landmark, street, village): the nearest named place on the map.
   let near: { hit: LatLng; types: string[] } | null = null;
   for (let i = 0; i < lines.length && !near; i++) {

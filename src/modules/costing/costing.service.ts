@@ -93,7 +93,7 @@ export const ratesOf = (d: Record<string, unknown> | null | undefined): CostRate
 export async function withLiveTravel(r: CostRates): Promise<CostRates> {
   const live = await ratesAt();
   // Once Recce cost rates were saved, the bike limit, the local travel by bus, the night rate and the food per day also follow them (one place for Admin to set).
-  return live.version ? { ...r, fuelRatePerKm: live.rates.kmRate, bikeMaxKm: live.rates.bikeMaxKm, bikeLimitWholeTrip: live.rates.bikeKmBasis === 'DAY_TOTAL' ? 1 : 0, bikeCheckShops: live.rates.bikeCheckShops ?? 1, localBusPerDay: live.rates.localBusPerDay, busHomeLocalPerTrip: live.rates.busHomeLocalPerTrip, busLocalPerKm: live.rates.busLocalPerKm, suspenseBufferPercent: live.rates.suspenseBufferPercent, stayPerNight: live.rates.stayPerNight, foodPerDay: live.rates.foodMode === 'DAILY_FLAT' ? live.rates.foodFlatPerDay : live.rates.dailyFoodMax } : r;
+  return live.version ? { ...r, fuelRatePerKm: live.rates.kmRate, bikeMaxKm: live.rates.bikeMaxKm, bikeLimitWholeTrip: live.rates.bikeKmBasis === 'DAY_TOTAL' ? 1 : 0, bikeCheckShops: live.rates.bikeCheckShops ?? 1, localBusPerDay: live.rates.localBusPerDay, busHomeLocalPerTrip: live.rates.busHomeLocalPerTrip, busLocalPerKm: live.rates.busLocalPerKm, suspenseBufferPercent: live.rates.suspenseBufferPercent, localReturnKm: live.rates.localReturnKm ?? DEFAULT_RATES.localReturnKm, stayPerNight: live.rates.stayPerNight, foodPerDay: live.rates.foodMode === 'DAILY_FLAT' ? live.rates.foodFlatPerDay : live.rates.dailyFoodMax } : r;
 }
 
 export async function getPolicy() {

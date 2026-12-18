@@ -49,6 +49,11 @@ export const DEFAULT_RATES = {
   suspenseBufferPercent: 7,
   /** Areas on the same road are done in ONE run (base, area, area, base) when that costs less than separate trips; a run may last at most this many field days. */
   maxTripDays: 2,
+  /**
+   * An area whose shops are this close (km, one way, from the start point) is a LOCAL area: the team goes home every night, so a many-shop area
+   * is done over several days WITHOUT a stay. Stay is for areas too far to go home from (or a person switches it on by hand).
+   */
+  localReturnKm: 50,
 };
 export type Rates = typeof DEFAULT_RATES;
 
@@ -76,7 +81,7 @@ export type RatePolicy = typeof DEFAULT_POLICY;
  * A far area that fits such a day is a one-day trip with no night; otherwise it is the overnight trip below. A rate set without
  * the travel fields (older callers) behaves exactly as before.
  */
-export type FieldRates = Pick<Rates, 'workStart' | 'workEnd' | 'minutesPerShop' | 'avgSpeedKmph'> & Partial<Pick<Rates, 'travelStart' | 'travelEnd' | 'maxDutyHours'>>;
+export type FieldRates = Pick<Rates, 'workStart' | 'workEnd' | 'minutesPerShop' | 'avgSpeedKmph'> & Partial<Pick<Rates, 'travelStart' | 'travelEnd' | 'maxDutyHours' | 'localReturnKm'>>;
 export function fieldDays(shops: number, oneWayKm: number, rates: FieldRates, opts: { stay?: boolean; bus?: boolean } = {}) {
   const toMinutes = (t: string) => Number(t.slice(0, 2)) * 60 + Number(t.slice(3));
   const window = Math.max(60, toMinutes(rates.workEnd) - toMinutes(rates.workStart));
@@ -98,8 +103,16 @@ export function fieldDays(shops: number, oneWayKm: number, rates: FieldRates, op
   }
   const sameDayCapacity = Math.max(normalCapacity, dayTripCapacity);
   const common = { shopsPerFullDay, driveMinutesOneWay: drive, sameDayCapacity };
-  if (!opts.stay && normalCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
-  if (!opts.stay && dayTripCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: true, startTime: rates.travelStart!, endTime: rates.travelEnd!, ...common };
+  if (!opts.stay && normalCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: false, homeEveryDay: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
+  if (!opts.stay && dayTripCapacity >= total) return { days: 1, nights: 0, stay: false, perDay: [total], dayTrip: true, homeEveryDay: false, startTime: rates.travelStart!, endTime: rates.travelEnd!, ...common };
+  // A LOCAL area (shops within localReturnKm of the start point): more shops than one day holds are done over several days, the team
+  // going home every night. No night is spent away, so no stay. A person can still force a stay (opts.stay).
+  const homeKm = rates.localReturnKm ?? 0;
+  if (!opts.stay && homeKm > 0 && oneWayKm > 0 && oneWayKm <= homeKm && normalCapacity >= 1) {
+    const perDay: number[] = [];
+    for (let left = total; left > 0 && perDay.length < 60; left -= normalCapacity) perDay.push(Math.min(left, normalCapacity));
+    return { days: perDay.length, nights: 0, stay: false, perDay, dayTrip: false, homeEveryDay: true, startTime: rates.workStart, endTime: rates.workEnd, ...common };
+  }
   const perDay: number[] = [];
   let left = total;
   for (let d = 1; left > 0 && d <= 25; d++) {
@@ -111,9 +124,11 @@ export function fieldDays(shops: number, oneWayKm: number, rates: FieldRates, op
   }
   // The last day also has to hold the drive back: move shops forward one day when it does not fit.
   const lastCap = fit(window - drive);
-  while (perDay.length > 1 && perDay[perDay.length - 1]! > lastCap) { const over = perDay[perDay.length - 1]! - lastCap; perDay[perDay.length - 1] = lastCap; perDay.push(over); }
+  // A drive back longer than a whole working window (far shops) leaves no room for shops on the last day: it gets a day of its own.
+  if (lastCap <= 0) { if (perDay[perDay.length - 1]! > 0) perDay.push(0); }
+  else while (perDay.length > 1 && perDay[perDay.length - 1]! > lastCap) { const over = perDay[perDay.length - 1]! - lastCap; perDay[perDay.length - 1] = lastCap; perDay.push(over); }
   if (perDay.length < 2) perDay.push(0); // a forced stay still spends the night away and comes back the next day
-  return { days: perDay.length, nights: perDay.length - 1, stay: true, perDay, dayTrip: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
+  return { days: perDay.length, nights: perDay.length - 1, stay: true, perDay, dayTrip: false, homeEveryDay: false, startTime: rates.workStart, endTime: rates.workEnd, ...common };
 }
 
 const IST_MIN = 330;

@@ -39,6 +39,8 @@ export interface CostRates {
   busLocalPerKm: number;
   /** Suspense (cash advance) = the plan's travel cost + this %. The plan cost itself (compared with a vendor) stays without it. */
   suspenseBufferPercent: number;
+  /** A LOCAL area (shops within this many km, one way, of the start point; not part of a long shared run): the team goes home every night, so no night is paid as stay. 0 = no local rule. */
+  localReturnKm: number;
   /**
    * Bus fare table by ONE-WAY distance, per seat: a tier covers up to its km; the last tier covers everything above.
    * Normal / Deluxe / Superfast fares differ, e.g. Madurai to Coimbatore ₹150 to ₹160+.
@@ -69,6 +71,7 @@ export const DEFAULT_RATES: CostRates = {
   busHomeLocalPerTrip: 150,
   busLocalPerKm: 1,
   suspenseBufferPercent: 7,
+  localReturnKm: 50,
   // Sample fares: Admin edits them in Cost rates.
   busTier1Km: 200, busTier1Normal: 150, busTier1Deluxe: 160, busTier1Super: 180,
   busTier2Km: 300, busTier2Normal: 220, busTier2Deluxe: 240, busTier2Super: 270,
@@ -258,17 +261,23 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   // Stay: only for an area with enough shops. Below that the nights are not paid (compare with a vendor) unless overridden.
   // The stay rule counts the shops of the whole trip (one area of a shared trip may have a single shop).
   const stayAllowed = tripShops >= rates.stayMinShops;
+  // A local area (close to the start point, not one stop of a long shared run): every night is spent at home, so there is nothing to pay as stay
+  // however many shops or days it has. A person can still switch stay on by hand (override true).
+  const localKm = nn(input.firstShopKm) || nn(input.distanceKm);
+  const homeEveryDay = nn(rates.localReturnKm) > 0 && localKm > 0 && localKm <= nn(rates.localReturnKm) && nn(input.tripKm) === 0;
+  const nights = homeEveryDay && input.stayOverride !== true ? 0 : trip.nights;
   const stayOn = input.stayOverride === true || (input.stayOverride !== false && stayAllowed);
   if (input.stayOverride === true && !stayAllowed && !input.stayReason?.trim()) missing.push(`Give the reason for allowing stay with only ${tripShops} shop(s) (rule: ${rates.stayMinShops}+ shops)`);
-  if (input.stayOverride === false && stayAllowed && trip.nights > 0 && !input.stayReason?.trim()) missing.push('Give the reason for not allowing stay');
+  if (input.stayOverride === false && stayAllowed && nights > 0 && !input.stayReason?.trim()) missing.push('Give the reason for not allowing stay');
   if (input.stayOverride === true && trip.valid && trip.nights === 0) missing.push('Stay needs at least one night: end the trip on a later date');
-  const stayBlockedNights = !stayOn ? trip.nights : 0;
+  const stayBlockedNights = !stayOn ? nights : 0;
+  if (homeEveryDay && trip.nights > 0 && input.stayOverride !== true) reasons.push(`Local area: the shops are about ${r2(localKm)} km from the start point (local limit ${rates.localReturnKm} km), so the team goes home every night. No stay.`);
   if (stayBlockedNights > 0) reasons.push(`In-house: stay is not allowed for ${tripShops} shop(s) (needs ${rates.stayMinShops}+). Compare with a vendor, or allow stay with a reason.`);
 
   if (input.stayAmountOverride != null && stayOn && !input.stayReason?.trim()) missing.push('Give the reason for changing the stay amount');
   const meals = input.foodMeals ?? trip.meals;
   const food = r2(part * (input.foodAmount != null ? input.foodAmount : trip.meals * (rates.foodPerDay / 3)));
-  const byNights = (stayOn ? trip.nights : 0) * (input.stayRate ?? rates.stayPerNight);
+  const byNights = (stayOn ? nights : 0) * (input.stayRate ?? rates.stayPerNight);
   const stayAuto = r2(part * (!stayOn ? 0 : input.stayCap != null ? Math.min(byNights, input.stayCap) : byNights));
   const stay = r2(part * (!stayOn ? 0 : input.stayAmountOverride != null ? nn(input.stayAmountOverride) : input.stayCap != null ? Math.min(byNights, input.stayCap) : byNights));
   const fuel = transport === 'BIKE' ? r2(routeKm * rates.fuelRatePerKm) : 0;
@@ -276,7 +285,7 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
   const busLocalKm = transport === 'BUS' ? r2(routeKm * nn(rates.busLocalPerKm)) : 0;
   // "Local travel in the shop city" (per day) and "Bus stand ↔ office travel" (per trip) are for a trip that spends a night away. A bus
   // day trip (back home the same day) pays only the public transport charges: the real claims show no such flat amounts on a day trip.
-  const awayTrip = trip.nights > 0;
+  const awayTrip = nights > 0;
   const localDays = transport === 'BUS' && awayTrip ? r2(part * trip.days * nn(rates.localBusPerDay)) : 0;
   const busStand = transport === 'BUS' && awayTrip ? r2(part * nn(rates.busHomeLocalPerTrip)) : 0;
   const local = r2(transport === 'BUS' ? busLocalKm + localDays + busStand : part * trip.days * nn(rates.localPerDay));
@@ -300,7 +309,7 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
         ]
       : local > 0 ? [{ key: "local", label: "Local travel in the shop city", how: `${plural(trip.days, "day")} × ${inr0(nn(rates.localPerDay))}${shareNote}`, amount: local }] : []),
     { key: "food", label: "Food", how: `${input.foodNote ?? `${plural(meals, "meal")} × ${inr0(rates.foodPerDay / 3)}`}${shareNote}`, amount: food },
-    ...(stayOn && trip.nights > 0 ? [{ key: "stay", label: "Stay", how: stayEdited ? `Rule: ${plural(trip.nights, "night")} × ${inr0(nightRate)}${input.stayCap != null && byNights > input.stayCap ? ` (capped at ${inr0(input.stayCap)})` : ""} = ${inr0(stayAuto)}. Changed to ${inr0(stay)}${input.stayReason ? ` — ${input.stayReason}` : ""}` : `${plural(trip.nights, "night")} × ${inr0(nightRate)}${input.stayCap != null && byNights > input.stayCap ? ` (capped at ${inr0(input.stayCap)})` : ""}${shareNote}`, amount: stay, ...(stayEdited ? { edited: "Stay amount changed by a person" } : {}) }] : []),
+    ...(stayOn && nights > 0 ? [{ key: "stay", label: "Stay", how: stayEdited ? `Rule: ${plural(nights, "night")} × ${inr0(nightRate)}${input.stayCap != null && byNights > input.stayCap ? ` (capped at ${inr0(input.stayCap)})` : ""} = ${inr0(stayAuto)}. Changed to ${inr0(stay)}${input.stayReason ? ` — ${input.stayReason}` : ""}` : `${plural(nights, "night")} × ${inr0(nightRate)}${input.stayCap != null && byNights > input.stayCap ? ` (capped at ${inr0(input.stayCap)})` : ""}${shareNote}`, amount: stay, ...(stayEdited ? { edited: "Stay amount changed by a person" } : {}) }] : []),
     ...(fuel > 0 ? [{ key: "fuel", label: "Bike fuel", how: `${r2(routeKm)} km × ${inr0(rates.fuelRatePerKm)} per km${kmNote}`, amount: fuel }] : []),
     ...(other > 0 ? [{ key: "other", label: "Other", how: "Added by a person", amount: other }] : []),
   ];
@@ -331,7 +340,7 @@ export function calculateLeg(input: LegInput, rates: CostRates): LegResult {
 
   return {
     vendor: { perShopRate, normalRate, farRate, far, farAvailable, negotiated, shopCost: vShop, other: vOther, total: vTotal, perShop: vendorPerShop },
-    inHouse: { meals, days: trip.days, nights: trip.nights, datesAssumed: !trip.valid, routeKm: r2(routeKm), food, stay, stayAuto, fuel, local, other, subtotal, total: hTotal, perShop: hPerShop, suspenseBuffer, transport, suggestedTransport, stayBlockedNights, lines, sharedBy: shared },
+    inHouse: { meals, days: trip.days, nights, datesAssumed: !trip.valid, routeKm: r2(routeKm), food, stay, stayAuto, fuel, local, other, subtotal, total: hTotal, perShop: hPerShop, suspenseBuffer, transport, suggestedTransport, stayBlockedNights, lines, sharedBy: shared },
     missing,
     comparison: { difference, inHouseSavingPercent: vTotal > 0 ? r2((difference / vTotal) * 100) : 0, inHouseOverVendorPercent: overVendorPct, cheaper },
     flags,

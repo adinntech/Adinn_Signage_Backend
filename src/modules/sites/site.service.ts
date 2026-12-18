@@ -6,6 +6,7 @@ import { assertNotCancelled } from '../../common/project-access';
 import { escapeRegex, pageMeta, parseSort, type Actor } from '../../common/query';
 import { diff, recordAudit } from '../audit/audit.service';
 import { notifyNewShops } from '../allocation/allocation.notify';
+import { addressChanged, pinForShop, pinMissingInBackground } from '../allocation/allocation.pins';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { permissionsFor, type Role } from '../roles/roles';
@@ -143,6 +144,7 @@ export async function createSite(projectId: string, input: z.infer<typeof siteCr
     createdBy: actor.id, updatedBy: actor.id,
   });
   await syncSiteCount(projectId);
+  pinMissingInBackground([site._id]); // a shop added without a typed / GPS pin is found on the map from its address
   await recordAudit({ actor, action: 'CREATE', entity: 'Site', entityId: site._id, project: projectId });
   await tellRecceAboutNewShops(projectId, 1, actor);
   return { site: site.toObject(), warnings: n.warnings };
@@ -177,6 +179,12 @@ export async function updateSite(id: string, patch: Raw, actor: Actor) {
   }
   const unset: Record<string, 1> = {};
   for (const f of AUDIT_FIELDS) if (f !== 'scenario' && !(f in n.doc) && (before as never)[f] != null) unset[f] = 1;
+  // A changed shop name or address makes the saved map pin stale (it was found from the old address): look it up again.
+  if (addressChanged(before as never, n.doc as never)) {
+    const hit = await pinForShop(n.doc as never); // map service unreachable or nothing found: the old pin is dropped, the planner finds it later
+    if (hit) Object.assign(set, { lat: hit.lat, lng: hit.lng, geoQuality: hit.quality });
+    else Object.assign(unset, { lat: 1, lng: 1, geoQuality: 1 });
+  }
   const after = await Site.findByIdAndUpdate(id, { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) }, { returnDocument: 'after' }).lean();
   await recordAudit({
     actor, action: 'UPDATE', entity: 'Site', entityId: id, project: before.project,
