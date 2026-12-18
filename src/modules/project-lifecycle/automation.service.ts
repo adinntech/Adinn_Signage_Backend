@@ -197,6 +197,8 @@ export async function automationTick(now: Date = new Date()) {
 }
 
 export function startAutomation() {
+  // One line at startup so the running environment can be checked (flags and times only, nothing secret).
+  console.info(`[automation] start reminders ${env.START_REMINDER_ENABLED === 'true' ? 'ON' : 'OFF'}, automatic End ${env.SESSION_AUTO_END_ENABLED === 'true' ? `ON at ${env.SESSION_AUTO_END_TIME} IST` : 'OFF'}`);
   if (env.START_REMINDER_ENABLED !== 'true' && env.SESSION_AUTO_END_ENABLED !== 'true') return;
   const t = setInterval(() => void automationTick().catch((e) => console.error('automation tick failed', e)), env.AUTOMATION_TICK_SECONDS * 1000);
   t.unref();

@@ -701,5 +701,44 @@ describe('project tracking', () => {
     await end('EXEC2', p.projectId);
     await end('EXEC', other.projectId);
   });
+
+  it('Live Track query (personId + status=ACTIVE only): only genuinely active sessions, never ended / force-ended / completed / other project / other person', async () => {
+    const p = await makeProject(1, 'IN_HOUSE', 'EXEC');
+    const { Site } = await import('../src/modules/sites/site.model');
+    await Site.create({ project: p.projectId, seq: 9, scenario: 'MEASUREMENT_REQUIRED', siteCode: `LT-${counter}`, shopName: 'second', channel: 'IN_HOUSE', assignedTo: uid.EXEC2 });
+    // EXEC: one ended session, then an active one. EXEC2: active, then force-ended by Operations.
+    await start('EXEC', p.projectId);
+    const ended = await sid('EXEC', p.projectId);
+    await end('EXEC', p.projectId);
+    await start('EXEC', p.projectId);
+    const active = await sid('EXEC', p.projectId);
+    await start('EXEC2', p.projectId);
+    const forced = await sid('EXEC2', p.projectId);
+    expect((await api().post(`/api/v1/recce-review/tracking/projects/${p.projectId}/sessions/${forced}/force-end`).set(as('OPS')).send({ reason: 'test force end', confirm: true })).status).toBe(200);
+    const other = await makeProject(1, 'IN_HOUSE', 'EXEC');
+    await start('EXEC', other.projectId);
+    const url = `/api/v1/recce-review/tracking/projects/${p.projectId}/overall-route`;
+    const ids = async (u: string, q: Record<string, string> = {}) => ((await api().get(url).set(as(u)).query({ status: 'ACTIVE', ...q })).body.data.sessions as { id: string; status: string }[]);
+    // Everyone: the one active session only (ended + force-ended + other project excluded); status comes from the database.
+    for (const u of ['OPS', 'CS', 'ADMIN']) { const probe = await api().get(url).set(as(u)).query({ status: 'ACTIVE' }); expect([u, probe.status]).toEqual([u, 200]); const r = await ids(u); expect(r.map((x) => x.id)).toEqual([active]); expect(r.every((x) => x.status === 'ACTIVE')).toBe(true); }
+    // A coordinator who is not assigned to this project is refused (project scope), exactly like the other tracking reads.
+    expect((await api().get(url).set(as('COORD')).query({ status: 'ACTIVE' })).status).toBe(404);
+    // Specific person: only that person's active session; a person with none gets an empty list, never history.
+    expect((await ids('OPS', { personId: uid.EXEC })).map((x) => x.id)).toEqual([active]);
+    expect(await ids('OPS', { personId: uid.EXEC2 })).toEqual([]);
+    expect((await ids('OPS')).some((x) => x.id === ended || x.id === forced)).toBe(false);
+    // A person who has no session on this project is simply empty (no leak of another project's session).
+    expect(await ids('OPS', { personId: uid.ADMIN })).toEqual([]);
+    // Roles without tracking access and bad tokens are refused; a project the caller cannot see is not served.
+    for (const u of ['EXEC', 'VEND', 'FIN', 'BD']) expect((await api().get(url).set(as(u)).query({ status: 'ACTIVE' })).status).toBe(403);
+    expect((await api().get(url).query({ status: 'ACTIVE' })).status).toBe(401);
+    expect((await api().get(url).set({ Authorization: 'Bearer not-a-token' }).query({ status: 'ACTIVE' })).status).toBe(401);
+    expect((await api().get(`/api/v1/recce-review/tracking/projects/${new Types.ObjectId()}/overall-route`).set(as('OPS')).query({ status: 'ACTIVE' })).status).toBe(404);
+    expect((await api().get(url).set(as('OPS')).query({ status: 'ACTIVE', personId: 'x' })).status).toBe(422);
+    // Once the active session ends the next poll no longer returns it.
+    await end('EXEC', p.projectId);
+    expect(await ids('OPS')).toEqual([]);
+    await end('EXEC', other.projectId);
+  });
 });
 
