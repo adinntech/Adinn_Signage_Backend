@@ -19,6 +19,8 @@ import { CostPlan } from '../costing/costing.model';
 import { PlanVersion, type PlanItem } from '../costing/planVersion.model';
 import { notify } from '../notifications/notification.service';
 import { Suspense } from '../suspense/suspense.model';
+import { pendingReleases, settleAdjustments } from '../recce-bills/recceBill.overflow';
+import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
 
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const text = (min: number, max: number, what: string) => z.string().trim().min(min, `Enter ${what}`).max(max, `${what} is too long`);
@@ -309,7 +311,8 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
 
 /** In-house suspense released in part: approved total, released, used by approved bills / returns, and whether it is clear. */
 export async function balanceReleases() {
-  const rows = await Suspense.find({ auto: true, status: 'ISSUED', $expr: { $lt: ['$issuedPaise', '$amountPaise'] } }).sort({ createdAt: -1 }).limit(500).lean();
+  // 2026-12-19: a first release fully used by bills may be marked SETTLED by older code; it still has a balance to release.
+  const rows = await Suspense.find({ auto: true, status: { $in: ['ISSUED', 'SETTLED'] }, $expr: { $lt: ['$issuedPaise', '$amountPaise'] } }).sort({ createdAt: -1 }).limit(500).lean();
   const [users, projects] = await Promise.all([
     User.find({ _id: { $in: rows.map((r) => r.user) } }).select('name employeeId').lean(),
     Project.find({ _id: { $in: rows.map((r) => r.project) } }).select('code name').lean(),
@@ -328,28 +331,40 @@ export async function balanceReleases() {
   });
 }
 
-/** Releases the balance of one in-house suspense (only once the first release is cleared) and mails Accounts. */
+/**
+ * Releases the balance of one in-house suspense (only once the first release is cleared and no bill of the person is waiting) and
+ * mails Accounts. 2026-12-19: approved overflow above the first release is taken off: the person gets the balance less it.
+ */
 export async function releaseBalance(id: string, actor: Actor) {
   const r = await Suspense.findById(id);
-  if (!r || !r.auto || r.status !== 'ISSUED') throw AppError.notFound('That suspense is not open');
+  if (!r || !r.auto || !['ISSUED', 'SETTLED'].includes(r.status)) throw AppError.notFound('That suspense is not open');
   if (r.issuedPaise >= r.amountPaise) throw AppError.conflict('The whole amount is already released');
   const used = r.settledPaise + r.returnedPaise;
   if (used < r.issuedPaise) throw AppError.conflict(`The first release is not cleared yet: approved bills and returns ₹${used / 100} of ₹${r.issuedPaise / 100}`);
+  const waiting = await RecceBill.countDocuments({ user: r.user, project: r.project, status: { $in: OPEN_BILL_STATUSES } });
+  if (waiting) throw AppError.conflict(`${waiting} bill(s) of this person are still waiting for Operations / Operation Head / CMD. Release after they are decided`);
   const first = r.issuedPaise;
   const bal = r.amountPaise - r.issuedPaise;
+  const info = (await pendingReleases(String(r.project), String(r.user))).find((x) => x.id === String(r._id));
+  const adjust = Math.round((info?.adjust ?? 0) * 100);
   const done = await Suspense.findOneAndUpdate(
-    { _id: r._id, issuedPaise: first, status: 'ISSUED' },
-    { $set: { issuedPaise: r.amountPaise, balanceReleasedAt: new Date(), balanceReleasedBy: actor.id }, $push: { history: { by: actor.id, action: 'BALANCE_RELEASED', note: `Balance ₹${bal / 100} released (first ₹${first / 100} cleared)` } } },
+    { _id: r._id, issuedPaise: first, status: r.status },
+    { $set: { issuedPaise: r.amountPaise, status: 'ISSUED', balanceReleasedAt: new Date(), balanceReleasedBy: actor.id }, $push: { history: { by: actor.id, action: 'BALANCE_RELEASED', note: `Balance ₹${bal / 100} released (first ₹${first / 100} cleared)${adjust ? `, overflow ₹${adjust / 100} taken off: ₹${(bal - adjust) / 100} to pay` : ''}` } } },
     { returnDocument: 'after' },
   );
   if (!done) throw AppError.conflict('This balance was just released');
-  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}` });
-  const mail = await mailBalance(done, first / 100, bal / 100, actor).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }));
-  return { released: bal / 100, mail };
+  // The overflow already spent is settled against the released balance; the person's free cash is the rest.
+  const adjusted = adjust ? await settleAdjustments(String(r.user), String(r.project), adjust, actor) : 0;
+  const net = bal - adjusted;
+  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}${adjusted ? ` (overflow ₹${adjusted / 100} taken off, ₹${net / 100} to pay)` : ''}` });
+  const mail = net > 0
+    ? await mailBalance(done, first / 100, net / 100, actor, adjusted / 100).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }))
+    : { sent: 0 };
+  return { released: net / 100, balance: bal / 100, adjusted: adjusted / 100, mail };
 }
 
 /** The 2nd allowance mail: only the balance, with the approved total and the first release shown. */
-async function mailBalance(s: { _id: unknown; project: unknown; user: unknown; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor) {
+async function mailBalance(s: { _id: unknown; project: unknown; user: unknown; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor, adjusted = 0) {
   const key = `bal:${String(s._id)}`;
   if (await InhouseAllowanceRequest.exists({ idempotencyKey: key })) return { sent: 0 };
   const [project, user, profile, by, routing] = await Promise.all([
@@ -361,10 +376,10 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: unknown; l
   const total = s.amountPaise / 100;
   const account = (profile?.bank?.accountNumber ? profile.bank : {}) as Record<string, string | undefined>;
   const today = todayIst();
-  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared)`, days: 1, perDay: bal, amount: bal }];
+  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared${adjusted ? `, overflow ${rupees(adjusted)} already spent taken off` : ''})`, days: 1, perDay: bal, amount: bal }];
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
   const subject = `${defaultSubject(project.code)} · balance`.slice(0, 200);
-  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li><li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
+  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li>${adjusted ? `<li>Overflow already spent above the 1st release (approved by CMD), taken off: ${rupees(adjusted)}</li>` : ''}<li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)}${adjusted ? ` + overflow ${rupees(adjusted)}` : ''} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
   const allowance = mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' });
   const base = {
     requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, user: s.user, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}),

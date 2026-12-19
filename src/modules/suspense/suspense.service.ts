@@ -123,9 +123,11 @@ export async function excessByProject(userId: string, projectId?: string): Promi
   const sFilter: Record<string, unknown> = { user, status: { $ne: 'CANCELLED' } };
   const bFilter: Record<string, unknown> = { user, status: { $in: OPEN_BILL_STATUSES } };
   if (projectId) sFilter.project = bFilter.project = new Types.ObjectId(projectId);
-  const [rows, bills] = await Promise.all([
+  const [rows, bills, adjusts] = await Promise.all([
     Suspense.find(sFilter).select('project status issuedPaise settledPaise returnedPaise amountPaise updatedAt').lean() as unknown as Promise<(Row & { updatedAt?: Date })[]>,
     RecceBill.find(bFilter).select('project status amountPaise updatedAt').lean() as unknown as Promise<{ project: Types.ObjectId; status: string; amountPaise: number; updatedAt?: Date }[]>,
+    // 2026-12-19: approved overflow waiting to be taken off the pending release is still spent above the released cash.
+    RecceBill.find({ ...bFilter, status: 'SETTLED', adjustPaise: { $gt: 0 }, adjustedAt: null }).select('project adjustPaise').lean() as unknown as Promise<{ project: Types.ObjectId; adjustPaise: number }[]>,
   ]);
   const out = new Map<string, ProjectExcess>();
   const get = (pid: string) => {
@@ -149,8 +151,10 @@ export async function excessByProject(userId: string, projectId?: string): Promi
     if (b.status === 'SETTLING') e.settlingBills += 1; else e.pendingBills += 1;
     later(e, b.updatedAt);
   }
+  const adj = new Map<string, number>();
+  for (const a of adjusts) { get(String(a.project)); adj.set(String(a.project), (adj.get(String(a.project)) ?? 0) + a.adjustPaise); }
   for (const e of out.values()) {
-    e.recognised = e.settled + e.billPaise;
+    e.recognised = e.settled + e.billPaise + (adj.get(e.projectId) ?? 0);
     e.excess = Math.max(0, e.recognised - (e.issued - e.returned));
   }
   return out;
@@ -485,7 +489,8 @@ async function postAgainstIssued(i: { userId: string; projectId: string; paise: 
       if (left <= 0) break;
       const take = Math.min(left, outstandingOf(r));
       if (take <= 0) continue;
-      const done = take === outstandingOf(r);
+      // 2026-12-19: a suspense released only in part stays open for its balance release.
+      const done = take === outstandingOf(r) && r.issuedPaise >= r.amountPaise;
       const res = await Suspense.updateOne(
         { _id: r._id, status: 'ISSUED', settledPaise: r.settledPaise, returnedPaise: r.returnedPaise },
         { $inc: { [field]: take }, $set: { settledBy: i.actor.id, settledAt: now, ...(done ? { status: 'SETTLED' } : {}) }, $push: { history: { by: i.actor.id, action: done ? 'SETTLED' : 'PART_SETTLED', note: what(take) } } },

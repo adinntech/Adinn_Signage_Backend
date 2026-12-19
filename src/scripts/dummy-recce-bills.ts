@@ -11,6 +11,15 @@
  *   npx tsx src/scripts/dummy-recce-bills.ts --project 97787878 --clean    removes the dummy bills (and takes their
  *                                                                           settled amounts back out of the suspense)
  * A balance already released (2nd release mail) is not undone by --clean.
+ *
+ * 2026-12-19 overflow test: add --flows to give each person (A-Z by name) a different case instead of "exactly the first release":
+ *   1 EXACT     bills = first release                       -> Release pending: full balance
+ *   2 ADJUST    bills = first release + 60% of the balance  -> overflow from the pending release, release = 40% of the balance
+ *   3 ADJUST_ALL bills = the whole allocation               -> overflow = whole balance, release now ₹0
+ *   4 PAY       bills = allocation + ₹200                   -> whole balance taken off + ₹200 "Paid overflow" at CMD
+ *   5 SHORT     bills = 60% of the first release            -> Release button not ready ("₹X more approved bills needed")
+ *   (6th person onwards repeats from 1.) The first-release part and the overflow part are made as separate bills.
+ *   npx tsx src/scripts/dummy-recce-bills.ts --project 94384389 --flows --apply
  */
 import { randomUUID } from 'node:crypto';
 import PDFDocument from 'pdfkit';
@@ -54,18 +63,43 @@ function billPdf(t: { billNo: string; person: string; project: string; amount: s
   });
 }
 
+const FLOWS = ['EXACT', 'ADJUST', 'ADJUST_ALL', 'PAY', 'SHORT'] as const;
+
 async function make(project: { _id: Types.ObjectId; code: string } & Record<string, unknown>, apply: boolean) {
-  const rows = await Suspense.find({ project: project._id, status: { $in: ['ISSUED', 'SETTLED'] } }).select('user issuedPaise settledPaise returnedPaise').lean();
-  const byUser = new Map<string, number>();
-  for (const r of rows) byUser.set(String(r.user), (byUser.get(String(r.user)) ?? 0) + (r.issuedPaise ?? 0) - (r.settledPaise ?? 0) - (r.returnedPaise ?? 0));
+  const flows = process.argv.includes('--flows');
+  const rows = await Suspense.find({ project: project._id, status: { $in: ['ISSUED', 'SETTLED'] } }).select('user amountPaise issuedPaise settledPaise returnedPaise').lean();
+  const byUser = new Map<string, { open: number; issued: number; allocation: number; used: number }>();
+  for (const r of rows) {
+    const x = byUser.get(String(r.user)) ?? { open: 0, issued: 0, allocation: 0, used: 0 };
+    x.open += (r.issuedPaise ?? 0) - (r.settledPaise ?? 0) - (r.returnedPaise ?? 0);
+    x.issued += r.issuedPaise ?? 0; x.allocation += r.amountPaise ?? 0; x.used += (r.settledPaise ?? 0) + (r.returnedPaise ?? 0);
+    byUser.set(String(r.user), x);
+  }
   if (!byUser.size) return console.log('No issued suspense on this project. Approve the plan (CMD) first.');
   const clientName = (await clientNameOf(project as never)) ?? 'Client';
-  for (const [userId, open] of byUser) {
+  const names = new Map((await User.find({ _id: { $in: [...byUser.keys()] } }).select('name').lean()).map((u) => [String(u._id), String(u.name ?? '')]));
+  const order = [...byUser.keys()].sort((a, b) => (names.get(a) ?? '').localeCompare(names.get(b) ?? ''));
+  for (const [i, userId] of order.entries()) {
+    const m = byUser.get(userId)!;
     const user = await User.findById(userId).select('name role').lean();
     const waiting = await RecceBill.find({ project: project._id, user: userId, status: { $in: ['PENDING', 'SETTLING'] } }).select('amountPaise').lean();
-    const target = open - waiting.reduce((n, b) => n + b.amountPaise, 0);
-    const amounts = split(target);
-    console.log(`${user?.name ?? userId}: open ${rupees(open)}, waiting bills ${rupees(open - target)} -> ${amounts.length} dummy bill(s) = ${rupees(target)} [${amounts.map((a) => a / 100).join(', ')}]`);
+    const already = waiting.reduce((n, b) => n + b.amountPaise, 0);
+    let amounts: number[];
+    let label = '';
+    if (!flows) {
+      amounts = split(m.open - already);
+    } else {
+      const flow = FLOWS[i % FLOWS.length]!;
+      const balance = Math.max(0, m.allocation - m.issued);
+      const whole = flow === 'EXACT' ? m.issued : flow === 'ADJUST' ? m.issued + Math.round(balance * 0.6) : flow === 'ADJUST_ALL' ? m.allocation : flow === 'PAY' ? m.allocation + 20000 : Math.round(m.issued * 0.6);
+      // Total spend wanted, less what is already settled / returned / waiting; the first-release part and the overflow as separate bills.
+      const target = Math.max(0, whole - m.used - already);
+      const first = Math.min(target, Math.max(0, m.open - already));
+      amounts = [...split(first), ...split(target - first)];
+      label = ` [${flow}: allocation ${rupees(m.allocation)}, first release ${rupees(m.issued)}, total bills ${rupees(whole)}]`;
+    }
+    const target = amounts.reduce((n, a) => n + a, 0);
+    console.log(`${user?.name ?? userId}${label}: open ${rupees(m.open)}, waiting bills ${rupees(already)} -> ${amounts.length} dummy bill(s) = ${rupees(target)} [${amounts.map((a) => a / 100).join(', ')}]`);
     if (!apply || !amounts.length || !user) continue;
     const actor = { id: userId, role: user.role } as never;
     const batchId = randomUUID();

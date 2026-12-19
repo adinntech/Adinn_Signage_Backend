@@ -83,6 +83,15 @@ const recceBillSchema = new Schema(
     /** One settlement per bill: `<billNo>-v<version>`. */
     settlementRef: String,
     settlement: { type: [{ suspense: { type: Schema.Types.ObjectId, ref: 'Suspense' }, paise: Number, _id: false }], default: [] },
+    /**
+     * 2026-12-19 overflow, fixed at CMD's approval (see recceBill.overflow.ts). adjustPaise: above the released cash but inside the
+     * allocation, taken off the pending release (adjustedAt = when). payPaise: above the whole allocation, paid to the person
+     * (paidAt = CMD's approval, "Paid overflow"). Missing = 0 (older bills).
+     */
+    adjustPaise: Number,
+    adjustedAt: Date,
+    payPaise: Number,
+    paidAt: Date,
     /** Retry protection for one submit: the client's key plus the row's key. */
     submissionKey: String,
     rowKey: String,
