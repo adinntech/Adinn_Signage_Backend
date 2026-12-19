@@ -3,7 +3,9 @@
    The CRM sends only data (allowance.*); the totals, the account details and each person's lines are laid out here.
    One person : allowance = {employee, project, rows, total, totalValue, account, requestedBy}
    Several    : allowance = {project, people:[{employee, rows, total, totalValue, account}], total, totalValue}
-   Optional   : allowance.statusLabel (e.g. "CMD Approved") shows as a green label under the title. */
+   Header     : title "Payment Approved" with the Request ID at the top right (no subtitle, tiles, status label or greeting).
+   Optional   : allowance.release = {releaseNowValue, holdValue?, holdNote?} when CMD approved the full amount but only a part is released now;
+                the rest stays on hold until the bills are verified (then mailtype "allowance_balance" asks for the balance). */
 $a=is_array($data['allowance']??null)?$data['allowance']:[];
 $people=[];
 foreach((is_array($a['people']??null)?$a['people']:[]) as $one){if(is_array($one))$people[]=$one;}
@@ -31,21 +33,17 @@ foreach($people as $i=>$one){
 }
 if(isset($a['totalValue'])&&is_numeric($a['totalValue'])&&count($people)>1)$grand=(float)$a['totalValue'];
 $count=count($people);
+/* Part release: approved in full, only releaseNowValue is paid now, the rest is on hold. */
+$rel=is_array($a['release']??null)?$a['release']:[];
+$relNow=isset($rel['releaseNowValue'])&&is_numeric($rel['releaseNowValue'])?min((float)$rel['releaseNowValue'],$grand):null;
+$relHold=$relNow!==null?(isset($rel['holdValue'])&&is_numeric($rel['holdValue'])?(float)$rel['holdValue']:max(0.0,$grand-$relNow)):0.0;
 $names=array_map(function($one){$e=is_array($one['employee']??null)?$one['employee']:[];return (string)($e['name']??'');},$people);
 
-pageStart('Recce Allowance - Payment Approval','Request for Labour, Food & Accommodation Expenses',$config,'tag');
-chips($data,'Allowance');
-
-$status=trim((string)($a['statusLabel']??'CMD Approved'));
-if($status!=='')echo '<div style="margin:0 0 12px"><span style="display:inline-block;background:#e8f5ec;border:1px solid #bfe3c9;color:#166534;font-size:12px;font-weight:700;border-radius:14px;padding:5px 12px">'.esc($status).'</span></div>';
+/* Simple header: title with the Request ID at the top right; no subtitle, summary tiles or status label. */
+pageStart('Recce Allowance - Payment Approved','',$config,'tag',(string)($data['requestId']??''));
 
 /* The message written on the CRM mail screen (cleaned to simple tags by index_signage.php); the default wording is the fallback. */
 if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
-else{
- para('<strong>Dear Finance Team,</strong>');
- para('CMD has approved the recce travel, food and accommodation allowance for the following project.');
- para('<strong style="color:'.MAIL_ACCENT.'">Approved for payment under Suspense Account.</strong>');
-}
 
 /* 1. Project details */
 echo card('Project Details',rowsHtml([
@@ -60,7 +58,13 @@ echo card('Project Details',rowsHtml([
 /* 2. Total payable */
 $th=function(string $t,string $al='right'):string{return '<td align="'.$al.'" style="padding:9px 8px;font-size:11px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:'.MAIL_MUTED.';background:#f5f5f5;border-bottom:1px solid #d1d5db">'.esc($t).'</td>';};
 $td=function(string $t,string $al='right',string $x=''):string{return '<td align="'.$al.'" valign="top" style="padding:9px 8px;border-bottom:1px solid #f0f1f3;font-size:12.5px;color:'.MAIL_INK.';'.$x.'">'.esc($t).'</td>';};
-echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:16px 18px"><div style="font-size:12px;font-weight:700;color:'.MAIL_NAVY.'">Total Amount Payable</div><div style="font-size:28px;font-weight:700;line-height:1.3;color:'.MAIL_ACCENT.'">'.esc(inr($grand)).'</div><div style="font-size:12px;color:'.MAIL_MUTED.'">'.esc($count.' employee'.($count===1?'':'s')).(($p['shopCount']??'')!==''?' &nbsp;|&nbsp; '.esc($p['shopCount']).' shops':'').'</div></td></tr></table>';
+echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:16px 18px"><div style="font-size:12px;font-weight:700;color:'.MAIL_NAVY.'">'.($relNow!==null?'Total Amount Approved by CMD':'Total Amount Payable').'</div><div style="font-size:28px;font-weight:700;line-height:1.3;color:'.MAIL_ACCENT.'">'.esc(inr($grand)).'</div><div style="font-size:12px;color:'.MAIL_MUTED.'">'.esc($count.' employee'.($count===1?'':'s')).(($p['shopCount']??'')!==''?' &nbsp;|&nbsp; '.esc($p['shopCount']).' shops':'').'</div></td></tr></table>';
+/* 2b. Part release: approved in full, released in parts */
+if($relNow!==null){
+ $t=function(string $l,string $v,string $bg,string $bd,string $col):string{return '<td width="33%" valign="top" style="background:'.$bg.';border:1px solid '.$bd.';border-radius:8px;padding:11px 12px"><div style="font-size:10.5px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:'.MAIL_MUTED.'">'.esc($l).'</div><div style="font-size:18px;font-weight:700;margin-top:3px;color:'.$col.'">'.esc($v).'</div></td>';};
+ $note=trim((string)($rel['holdNote']??''));if($note==='')$note='The remaining amount is on hold for now. It will be released on a separate request after the bills are verified.';
+ echo card('Release Plan','<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:4px -6px 0;width:calc(100% + 12px)"><tr>'.$t('Approved by CMD',inr($grand),'#f7f7f7','#e5e5e5',MAIL_NAVY).$t('Release Now',inr($relNow),'#e8f5ec','#bfe3c9','#166534').$t('On Hold',inr($relHold),'#fff7e6','#f5d9a3','#b45309').'</tr></table><div style="font-size:12px;line-height:1.6;color:'.MAIL_INK.';padding:8px 8px 6px"><strong>Please release only '.esc(inr($relNow)).' now.</strong> '.esc($note).'</div>');
+}
 /* 3. One card per person: who, what is payable, the account details and that person's own from / to lines */
 foreach($people as $i=>$one){
  $emp=is_array($one['employee']??null)?$one['employee']:[];
@@ -91,5 +95,5 @@ foreach($people as $i=>$one){
 echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;background:#f2f2f2;border:1px solid #dddddd;border-radius:9px"><tr><td style="padding:13px 16px"><div style="font-size:15px;font-weight:700;color:'.MAIL_NAVY.'">Grand Total</div><div style="font-size:12px;color:'.MAIL_MUTED.'">Payment for '.esc($count.' employee'.($count===1?'':'s')).'</div></td><td align="right" style="padding:13px 16px;font-size:22px;font-weight:700;color:'.MAIL_ACCENT.'">'.esc(inr($grand)).'</td></tr></table>';
 
 attachmentsCard($data,'Attachments');
-echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Approved for payment under Suspense Account.</div>Please process the payment and retain the Request ID in the payment confirmation reply.</td></tr></table>';
+echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">'.($relNow!==null?'Release '.esc(inr($relNow)).' now under Suspense Account. '.esc(inr($relHold)).' is on hold.':'Approved for payment under Suspense Account.').'</div>Please process the payment and retain the Request ID in the payment confirmation reply.</td></tr></table>';
 pageEnd('Regards,','Recce Operations Team',$config);

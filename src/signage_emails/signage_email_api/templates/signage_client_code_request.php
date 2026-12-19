@@ -1,9 +1,7 @@
 <?php require_once __DIR__.'/_common.php';
 $c=is_array($data['client']??null)?$data['client']:[];
 
-pageStart('Client Code Creation Request','Please create a client code for the client below.',$config,'building');
-chips($data,'Client Code');
-para('Dear Team,');
+pageStart('Client Code Creation Request','',$config,'building',(string)($data['requestId']??''));
 
 echo card('Client Details',rowsHtml([
  ['','Client Name',$c['clientName']??''],

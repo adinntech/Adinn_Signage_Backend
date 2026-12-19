@@ -1,9 +1,7 @@
 <?php require_once __DIR__.'/_common.php';
 $c=is_array($data['client']??null)?$data['client']:[];$p=is_array($data['project']??null)?$data['project']:[];
 
-pageStart('Client and Project Code Request','Please create the client code and the project code for the details below.',$config,'folder');
-chips($data,'Client and Project Code');
-para('Dear Team,');
+pageStart('Client and Project Code Request','',$config,'folder',(string)($data['requestId']??''));
 
 echo card('Client Details',rowsHtml([
  ['','Client Name',$c['clientName']??''],['','GST Number',$c['gstNumber']??''],['','PAN Number',$c['panNumber']??''],

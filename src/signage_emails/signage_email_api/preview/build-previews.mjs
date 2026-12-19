@@ -15,7 +15,7 @@ const esc = (v) => String(v ?? '').replace(/&/g, '&amp;').replace(/</g, '&lt;').
 const ic = (k, w = 16, p = '') => `<img src="${IMG}/icons/${p}${k}.png" width="${w}" height="${w}" alt="" style="display:block;border:0;width:${w}px;height:${w}px">`;
 
 // Document start: banner image, title, optional one-line subtitle.
-const start = (title, sub = '', icon = 'note') =>
+const start = (title, sub = '', requestId = '') =>
   `<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet"><title>${esc(title)} (preview)</title></head>` +
   `<body style="margin:0;padding:0;background:#f2f2f2;font-family:${F};color:${INK}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f2f2f2"><tr><td align="center" style="padding:20px 8px">` +
   `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="max-width:700px;background:#ffffff;border:1px solid #dddddd;border-radius:10px;overflow:hidden">` +
@@ -23,7 +23,8 @@ const start = (title, sub = '', icon = 'note') =>
   `<tr><td height="5" style="height:5px;font-size:0;line-height:0;background-color:#d71920;background-image:linear-gradient(90deg,#111111,#d71920)">&nbsp;</td></tr>` +
   `<tr><td style="padding:22px 24px 6px;font-family:${F}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 16px"><tr>` +
   `<td valign="middle" style="border-left:3px solid ${ACCENT}"><div style="font-size:21px;line-height:1.3;font-weight:700;letter-spacing:-.2px;color:${NAVY};padding-left:14px">${esc(title)}</div>` +
-  (sub ? `<div style="font-size:13px;font-weight:400;line-height:1.6;color:${MUTED};padding:3px 0 0 14px">${esc(sub)}</div>` : '') + '</td></tr></table>';
+  (sub ? `<div style="font-size:13px;font-weight:400;line-height:1.6;color:${MUTED};padding:3px 0 0 14px">${esc(sub)}</div>` : '') + '</td>' +
+  (requestId ? `<td align="right" valign="top" style="padding:2px 0 0 12px;font-family:${F}"><div style="font-size:10.5px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:${NAVY}">Request ID</div><div style="font-size:12px;font-weight:400;color:${INK};margin-top:2px;word-break:break-all">${esc(requestId)}</div></td>` : '') + '</tr></table>';
 const chips = (d, type) =>
   `<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:0 -6px 10px;width:calc(100% + 12px)"><tr>` +
   [['id', 'Request ID', d.requestId], ['date', 'Request Date', d.date], ['type', 'Request Type', type], ['source', 'Requested By', d.source]]
@@ -62,8 +63,7 @@ const meta = (id, source = 'Operations Team') => ({ requestId: id, date: '13 Nov
 
 // 1. Vendor registration
 writeFileSync(join(out, 'vendor-registration.html'),
-  start('Vendor Registration Request', 'Please register the following vendor in Zoho Books / ERP.', 'building') + chips(meta('Adn-Signage-VenReg-13112601'), 'Vendor Registration') +
-  para('Dear Accounts Team,') +
+  start('Vendor Registration Request', '', 'Adn-Signage-VenReg-13112601') +
   card('Vendor Details', rows([['Vendor / Firm', 'Sri Murugan Signs'], ['Vendor Type', 'Organization'], ['CRM Code', 'VND-0042'], ['Contact Person', 'Sathish, Manager'], ['Mobile', '8980898988'], ['Email', 'sathish@gmail.com'], ['Address', 'No.32, Pandiyan Street, Pikulam, Madurai, Tamil Nadu, 625010'], ['Service Area', 'Madurai, Theni']]), 'purple', 'person') +
   card('Tax and Bank Details', rows([['PAN', 'ABCDE1234F'], ['GST', '33ABCDE1234F1Z5'], ['Aadhaar', 'XXXX XXXX 4821'], ['Bank (Name / Account / IFSC)', 'Sri Murugan Signs / 123456789012 / SBIN0001234']]), 'blue', 'pan') +
   files('KYC Documents', [['pan.pdf', '120 KB · PAN card'], ['cancelled-cheque.png', '340 KB · Cancelled cheque']]) +
@@ -75,8 +75,7 @@ const th = (t, a = 'right') => `<td align="${a}" style="padding:8px 10px;font-si
 const cell = 'padding:9px 10px;border-bottom:1px solid #ececec;font-size:12.5px;';
 const arow = (l, lim, cur, req) => `<tr><td style="${cell}color:${MUTED}">${l}</td><td align="right" style="${cell}color:#8a94a6;text-decoration:line-through">${lim}</td><td align="right" style="${cell}color:${NAVY}">${cur}</td><td align="right" style="${cell}font-weight:600;color:#c2410c;background:#fff4e6">${req}</td></tr>`;
 writeFileSync(join(out, 'vendor-rate-approval.html'),
-  start('Vendor Rate Approval Request', 'The rate entered for the vendor below is above the company rate set by Admin. Please review and confirm.', 'tag') + chips(meta('Adn-Signage-VenRate-13112601'), 'Rate Approval') +
-  para('Dear Sir/Madam,') +
+  start('Vendor Rate Approval Request', '', 'Adn-Signage-VenRate-13112601') +
   card('Vendor Details', rows([['Vendor', 'Adn Signage'], ['Vendor ID', '13200'], ['Mobile', '8930898988'], ['Email', 'sathish@gmail.com'], ['Address', 'Madurai'], ['Entered by', 'Sathish']]), 'purple', 'building') +
   card('Rate Details', `<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${th('Item', 'left')}${th('Company rate')}${th('Current')}${th('Requested')}</tr>${arow('Price per shop', '₹250', '₹240', '₹260')}${arow('Travelling cost per shop', '₹300', '-', '₹320')}</table>`, 'orange', 'tag') +
   choices() + `<p style="font-size:11px;line-height:1.6;color:${MUTED};margin:0 0 12px">APPROVED accepts the requested rate. NOT APPROVED keeps the company rate. Please keep the Request ID in the subject.</p>` +
@@ -84,8 +83,7 @@ writeFileSync(join(out, 'vendor-rate-approval.html'),
 
 // 3. Project code
 writeFileSync(join(out, 'project-code.html'),
-  start('Project Code Creation Request', 'Please create the project code and estimation code for the order below.', 'folder') + chips(meta('Adn-Signage-ProCode-13112601', 'Client Servicing Team'), 'Project Code') +
-  para('Dear Team,') +
+  start('Project Code Creation Request', '', 'Adn-Signage-ProCode-13112601') +
   card('Client Details', rows([['Company Name', 'Devraj Reprographic Industries'], ['Client ID', '11018'], ['Email', 'sales@devrajreprographic.com'], ['GST Number', '33AADPJ7094G1ZQ'], ['Contact Person', 'Sathish, Manager'], ['Mobile', '8980898988'], ['Address', 'No.211, Anuj Kumar, Adhinath Nagar, 200 Feet Road, Madhavaram, Chennai, Tamil Nadu, 600060']]), 'blue', 'building') +
   card('Project Details', rows([['Order Number', '20261112ORD#3'], ['Assign Type', 'Only Shop Details'], ['Shops', '9 shops']]), 'green', 'folder') +
   files('Attachments (Project Requirement)', [['ADINN-QTN-20261112-3_v1_0.pdf', '46 KB'], ['20261112ORD_3_shop_list.xlsx', '8 KB']]) +
@@ -95,10 +93,37 @@ writeFileSync(join(out, 'project-code.html'),
 // 4. Forgot password
 const digits = [...'482915'].map((d) => `<td align="center" width="38" style="width:38px;height:46px;background:#ffffff;border:1px solid #d6e0f0;border-radius:8px;font-weight:700;font-family:Consolas,'Courier New',monospace;font-size:26px;color:${NAVY}">${d}</td><td width="6" style="width:6px;font-size:0">&nbsp;</td>`).join('');
 writeFileSync(join(out, 'forgot.html'),
-  start('Reset Your Password', '', 'key') + para('Hi Ravi Kumar,<br>Use the verification code below in the Signage app to set a new password.') +
+  start('Reset Your Password') + para('Hi Ravi Kumar,<br>Use the verification code below in the Signage app to set a new password.') +
   `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px"><tr><td align="center" style="background:#f8faff;border:1.5px dashed #b9c7e3;border-radius:12px;padding:20px 10px"><div style="font-size:11px;font-weight:600;letter-spacing:1px;text-transform:uppercase;color:${MUTED};margin-bottom:10px">Verification code</div><table role="presentation" align="center" cellpadding="0" cellspacing="0" style="margin:0 auto"><tr>${digits}</tr></table><div style="font-size:11.5px;color:${MUTED};margin-top:12px">Click the code to select it, then copy</div><div style="margin-top:10px"><a href="../copy.html#482915" target="_blank" style="display:inline-block;background-color:#7c3aed;background-image:linear-gradient(90deg,#7c3aed,#f97316);color:#ffffff;font-size:13px;font-weight:700;text-decoration:none;padding:10px 24px;border-radius:8px">Copy code</a></div><div style="font-size:12px;color:${MUTED};margin-top:10px">Valid for 10 minutes. Can be used once.</div></td></tr></table>` +
   card('How to reset', `<ol style="margin:8px 0 8px 18px;padding:0;font-size:13px;line-height:1.9;color:${INK}"><li>Open the Signage app and tap Forgot password.</li><li>Enter your email and this code.</li><li>Choose a new password and sign in.</li></ol>`, 'green') +
   action('If you did not ask for this, ignore this email; your current password stays the same. Never share this code with anyone, including the Adinn team.') +
   end('Regards,', 'Adinn Signage Support'));
 
-console.log('Wrote vendor-registration.html, vendor-rate-approval.html, project-code.html, forgot.html in', out);
+// 5. Client code
+const clientRows = [['Client Name', 'Devraj Reprographic Industries'], ['Contact Person', 'Sathish, Manager'], ['Email', 'sales@devrajreprographic.com'], ['Phone', '8980898988'], ['GST Number', '33AADPJ7094G1ZQ'], ['PAN Number', 'AADPJ7094G'], ['Address', 'No.211, Anuj Kumar, Adhinath Nagar, 200 Feet Road, Madhavaram, Chennai, Tamil Nadu, 600060']];
+writeFileSync(join(out, 'client-code.html'),
+  start('Client Code Creation Request', '', 'Adn-Signage-ClientCode-13112601') +
+  card('Client Details', rows(clientRows), 'blue', 'building') +
+  files('Onboarding Documents', [['gst-certificate.pdf', '210 KB'], ['pan.pdf', '120 KB']]) +
+  action('Reply with the code as "Client Code: ABC123". Keep the Request ID in the subject.', '', 'Please reply to this email with the Client Code.') +
+  end('Regards,', 'Client Servicing Team'));
+
+// 6. Client and project code
+writeFileSync(join(out, 'client-project-code.html'),
+  start('Client and Project Code Request', '', 'Adn-Signage-ClientProject-13112601') +
+  card('Client Details', rows([['Client Name', 'Devraj Reprographic Industries'], ['GST Number', '33AADPJ7094G1ZQ'], ['PAN Number', 'AADPJ7094G'], ['Contact Person', 'Sathish, Manager'], ['Email', 'sales@devrajreprographic.com'], ['Phone', '8980898988'], ['Address', 'No.211, Anuj Kumar, Adhinath Nagar, 200 Feet Road, Madhavaram, Chennai, Tamil Nadu, 600060']]), 'blue', 'building') +
+  card('Project Details', rows([['Project Name', 'Madurai Shop Board Recce'], ['Project Type', 'Signage Solution'], ['Location', 'Madurai'], ['Start Date', '15 Nov 2026'], ['End Date', '31 Dec 2026'], ['Business Unit', 'Signage'], ['Description', 'Recce of 120 shop boards across Madurai and Theni, with photos and measurements.']]), 'green', 'folder') +
+  files('Supporting Documents', [['requirement.pdf', '84 KB']]) +
+  action('Reply with "Client Code: ABC123" and "Project Code: 12345678" once created. Keep the Request ID in the subject.', '', 'Please reply to this email with the Client Code and Project Code.') +
+  end('Regards,', 'Client Servicing Team'));
+
+// 7. Project code, client already exists
+writeFileSync(join(out, 'project-code-existing.html'),
+  start('Project Code Creation Request', '', 'Adn-Signage-ProCode-13112602') +
+  card('Client Details', rows([['Company Name', 'Devraj Reprographic Industries'], ['Client ID', '11018'], ['Email', 'sales@devrajreprographic.com'], ['GST Number', '33AADPJ7094G1ZQ']]), 'blue', 'building') +
+  card('Project Details', rows([['Order Number', '20261112ORD#3'], ['Assign Type', 'Only Shop Details'], ['Shops', '9 shops']]), 'green', 'folder') +
+  files('Attachments (Project Requirement)', [['ADINN-QTN-20261112-3_v1_0.pdf', '46 KB']]) +
+  action('Please reply to this email with the generated code.', '', '') +
+  end('Regards,', 'Client Servicing Team – Signage', false));
+
+console.log('Wrote vendor-registration, vendor-rate-approval, project-code, forgot, client-code, client-project-code, project-code-existing .html in', out);

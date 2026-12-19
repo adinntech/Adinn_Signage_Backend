@@ -10,10 +10,7 @@ $bankLine=implode(' / ',array_filter([$bank['accountName']??'',$bank['accountNo'
 $contact=implode(', ',array_filter([$v['contactPerson']??'',$v['designation']??''],static fn($x)=>trim((string)$x)!==''));
 $place=implode(', ',array_filter([$v['address']??'',$v['district']??'',$v['state']??'',$v['pincode']??''],static fn($x)=>trim((string)$x)!==''));
 
-pageStart('Vendor Registration Request','Please register the following vendor in Zoho Books / ERP.',$config,'building');
-chips($data,'Vendor Registration');
-
-para('Dear Accounts Team,');
+pageStart('Vendor Registration Request','',$config,'building',(string)($data['requestId']??''));
 
 echo card('Vendor Information',rowsHtml([
  ['','Vendor / Firm',$v['vendorName']??''],
