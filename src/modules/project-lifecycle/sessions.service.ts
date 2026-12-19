@@ -1,3 +1,4 @@
+import { manualPoints } from './capture.service';
 import ExcelJS from 'exceljs';
 import { onSessionForceEnded } from '../travel/travel.service';
 import { Types } from 'mongoose';
@@ -120,7 +121,7 @@ async function currentShopCounts(projectId: string, userIds: string[]) {
 async function distances(sessionIds: Types.ObjectId[]) {
   const out = new Map<string, number>();
   if (!sessionIds.length) return out;
-  const fixes = await LocationFix.find({ sessions: { $in: sessionIds } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean();
+  const fixes = await LocationFix.find({ sessions: { $in: sessionIds }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean();
   for (const id of sessionIds) out.set(String(id), routeOf(fixes.filter((f) => f.sessions.some((x) => String(x) === String(id)))).distanceM);
   return out;
 }
@@ -183,7 +184,7 @@ export async function exportSessions(actor: Actor, projectId: string, q: z.infer
 
 /* ------------------------------------------------ route, visits, alerts, live ------------------------------------------------ */
 
-async function sessionOf(actor: Actor, projectId: string, sessionId: string) {
+export async function sessionOf(actor: Actor, projectId: string, sessionId: string) {
   await assertLiveProject(actor, projectId);
   const s = await ProjectWorkSession.findOne({ _id: sessionId, project: oid(projectId) }).lean();
   if (!s) throw AppError.notFound('Session not found');
@@ -199,7 +200,7 @@ function sample<T>(list: T[], max: number) {
 export async function sessionRoute(actor: Actor, projectId: string, sessionId: string) {
   const s = await sessionOf(actor, projectId, sessionId);
   // Only fixes the server attached to THIS session (never another session's or project's).
-  const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt receivedAt source verification').sort({ capturedAt: 1 }).lean();
+  const fixes = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt source verification').sort({ capturedAt: 1 }).lean();
   const r = routeOf(fixes);
   const now = new Date();
   return {
@@ -221,7 +222,7 @@ const roadOff = () => env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_
 
 /** Recorded points and routing rule of ONE session (always the whole session: a day scope is applied later, pair by pair). Reads only. */
 async function roadInputs(s: Awaited<ReturnType<typeof sessionOf>>) {
-  const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
+  const fixes = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
   // The cleaned path (stationary jitter collapsed to one place, single outliers left out): no request is spent on GPS noise.
   const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
   const first = pts[0], last = pts[pts.length - 1];
@@ -351,7 +352,7 @@ export async function sessionVisits(actor: Actor, projectId: string, sessionId: 
   }
   const sites = await Site.find({ _id: { $in: [...new Set(visits.map((v) => v.siteId))].map(oid) } }).select('siteCode shopName dealerName lat lng').lean();
   const siteBy = new Map(sites.map((x) => [String(x._id), x]));
-  const fixes = await LocationFix.find({ sessions: s._id }).select('lat lng capturedAt').sort({ capturedAt: 1 }).lean();
+  const fixes = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng capturedAt').sort({ capturedAt: 1 }).lean();
   return {
     sessionId: String(s._id),
     source,
@@ -405,7 +406,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
   const shopRow = shopId && Types.ObjectId.isValid(shopId) ? await Site.findOne({ _id: shopId, project: oid(projectId), deletedAt: null }).select('lat lng siteCode').lean() : null;
   const sessIds = picked.map((s) => s._id);
   // One query for every person's accepted fixes (route distance + stationary): bounded to the picked sessions.
-  const fixes = sessIds.length ? await LocationFix.find({ sessions: { $in: sessIds } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean() : [];
+  const fixes = sessIds.length ? await LocationFix.find({ sessions: { $in: sessIds }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean() : [];
   const persons = picked.map((s) => {
     const last = s.tracking?.lastFix;
     const at = s.tracking?.lastFixAt ?? null;
@@ -428,9 +429,11 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
     };
   });
   const shops = await Site.find({ project: oid(projectId), deletedAt: null, lat: { $ne: null }, lng: { $ne: null } }).select('siteCode shopName dealerName address1 address2 district lat lng assignedTo').limit(500).lean();
-  const subs = await RecceSubmission.find({ site: { $in: shops.map((x) => x._id) } }).select('site status').lean();
+  const subs = await RecceSubmission.find({ site: { $in: shops.map((x) => x._id) } }).select('site status mediaItems.units.status').lean();
   const stBy = new Map(subs.map((x) => [String(x.site), x.status]));
   const subBy = new Map(subs.map((x) => [String(x.site), String(x._id)]));
+  // Units sent back by a reviewer (REWORK / REJECTED) while the shop as a whole may still be under review.
+  const reworkBy = new Map(subs.map((x) => [String(x.site), ((x as { mediaItems?: { units?: { status?: string }[] }[] }).mediaItems ?? []).reduce((n, m) => n + (m.units ?? []).filter((u) => u.status === 'REWORK' || u.status === 'REJECTED').length, 0)]));
   const inter = await ShopInteraction.aggregate([{ $match: { project: oid(projectId) } }, { $sort: { at: 1 } }, { $group: { _id: { s: '$session', site: '$site' }, ev: { $push: { k: '$kind', at: '$at' } } } }]);
   const ms = new Map<string, number>();
   for (const g of inter) {
@@ -442,11 +445,34 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
     }
     ms.set(String(g._id.site), (ms.get(String(g._id.site)) ?? 0) + total);
   }
+  // Visit times per shop from the recorded app events (capture time `at`, never sync time). One event stream per SESSION, so an open shop
+  // that another shop replaced without a close keeps an unknown end. These are in-app interaction times, not confirmed physical arrival / departure.
+  const evAll = await ShopInteraction.find({ project: oid(projectId) }).select('session site kind reason at').sort({ at: 1 }).lean();
+  const evBySession = new Map<string, typeof evAll>();
+  for (const e of evAll) { const k = String(e.session); const l = evBySession.get(k); if (l) l.push(e); else evBySession.set(k, [e]); }
+  const sessById = new Map(sessions.map((x) => [String(x._id), x]));
+  const visitsBy = new Map<string, unknown[]>();
+  for (const [sid, evs] of evBySession) {
+    const sess = sessById.get(sid);
+    if (!sess) continue;
+    const vs = visitsFromEvents(evs.map((e) => ({ site: e.site, kind: e.kind, reason: e.reason ?? '', at: e.at })));
+    vs.forEach((v, i) => {
+      const l = visitsBy.get(v.siteId) ?? [];
+      l.push({
+        sessionId: sid, person: { id: String(sess.assignee), name: who.get(String(sess.assignee))?.name ?? 'Unknown', type: sess.channel },
+        openedAt: v.openedAt, closedAt: v.closedAt, exitKnown: v.exitKnown, interactionMs: v.interactionMs, unknownSegments: v.unknownSegments,
+        // Only the newest visit of a still running session can be "in progress"; any other open end is simply not recorded.
+        active: !v.exitKnown && !sess.endedAt && i === vs.length - 1,
+      });
+      visitsBy.set(v.siteId, l);
+    });
+  }
+  const visitsOf = (siteId: string) => ((visitsBy.get(siteId) ?? []) as { openedAt: Date }[]).sort((a, b) => +b.openedAt - +a.openedAt).slice(0, 20);
   const names = await User.find({ _id: { $in: shops.map((x) => x.assignedTo).filter(Boolean) } }).select('name').lean();
   const nameBy = new Map(names.map((u) => [String(u._id), u.name]));
   return {
     generatedAt: now, staleAfterMinutes: env.TRACKING_ALERT_MINUTES, persons,
-    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null })),
+    shops: shops.map((x) => ({ id: String(x._id), code: x.siteCode, name: x.shopName ?? x.dealerName ?? '', address: [x.address1, x.address2, x.district].filter(Boolean).join(', '), lat: x.lat, lng: x.lng, assignedTo: x.assignedTo ? String(x.assignedTo) : null, assignedName: x.assignedTo ? (nameBy.get(String(x.assignedTo)) ?? null) : null, status: SHOP_STATUS(stBy.get(String(x._id))), recceStatus: stBy.get(String(x._id)) ?? null, reworkUnits: reworkBy.get(String(x._id)) ?? 0, interactionMs: ms.get(String(x._id)) ?? 0, submissionId: subBy.get(String(x._id)) ?? null, visits: visitsOf(String(x._id)) })),
   };
 }
 
@@ -474,8 +500,9 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
   const seen = new Map<string, number>();
   for (const s of starts) { const k = `${s.assignee}:${s.channel}`; const n = (seen.get(k) ?? 0) + 1; seen.set(k, n); number.set(String(s._id), n); }
   const ids = sessions.map((s) => s._id);
-  const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids } }).select('lat lng accuracy capturedAt receivedAt source sessions quality').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
+  const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt source sessions quality').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
   const fixesTruncated = fixes.length >= MAX_OVERALL_FIXES;
+  const manual = await manualPoints(ids);
   const bySession = new Map<string, typeof fixes>();
   for (const f of fixes) for (const sid of f.sessions) { const k = String(sid); if (!bySession.has(k)) bySession.set(k, []); bySession.get(k)!.push(f); }
   const alerts = ids.length ? await TrackingAlert.find({ session: { $in: ids } }).select('session type reason openedAt resolvedAt').lean() : [];
@@ -496,6 +523,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       distanceM: Math.round(r.distanceM), acceptedPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy,
       stationaryMs: st.episodes.reduce((n, e) => n + e.durationMs, 0), missingIntervals: st.missingIntervals,
       analysis: analysisOf(timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null }), MAX_POINTS_PER_SESSION),
+      manualPoints: manual.get(String(s._id)) ?? [],
       points: sample(r.points, MAX_POINTS_PER_SESSION).map((x) => ({ at: x.capturedAt, lat: x.lat, lng: x.lng, accuracy: x.accuracy, source: x.source, legM: Math.round(x.legM), quality: x.quality ?? null, sync: +x.receivedAt - +x.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME' })),
       lastLocation: s.tracking?.lastFix?.lat != null ? { lat: s.tracking.lastFix.lat, lng: s.tracking.lastFix.lng, accuracy: s.tracking.lastFix.accuracy, at: lastAt, stale, live: !stale && !s.endedAt } : null,
       tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },

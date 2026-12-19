@@ -8,6 +8,7 @@ import { env } from '../../config/env';
 import { User } from '../users/user.model';
 import type { Role } from '../roles/roles';
 import { TrackingGrant } from './lifecycle.model';
+import { dropGrantSockets } from './tracking.bus';
 
 const FIELD_ROLES = ['VENDOR', 'RECCE_EXECUTIVE'];
 const sha = (t: string) => crypto.createHash('sha256').update(t).digest('hex');
@@ -17,14 +18,34 @@ export const grantBody = z.object({ deviceId: z.string().trim().min(1).max(80) }
 export async function issueGrant(actor: Actor, deviceId: string) {
   const token = `trk_${crypto.randomBytes(32).toString('base64url')}`;
   const expiresAt = new Date(Date.now() + env.TRACKING_GRANT_DAYS * 24 * 3600_000);
+  const old = await TrackingGrant.find({ user: new Types.ObjectId(actor.id), deviceId, revokedAt: null }).select('_id').lean();
   await TrackingGrant.updateMany({ user: new Types.ObjectId(actor.id), deviceId, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'REISSUED' } });
+  dropGrantSockets(old.map((g) => String(g._id)));
   await TrackingGrant.create({ tokenHash: sha(token), user: new Types.ObjectId(actor.id), deviceId, expiresAt });
   return { token, expiresAt };
 }
 
 /** Sign out (and any other security event): every background-upload permission of the person stops at once. */
 export async function revokeUserGrants(userId: string, reason = 'SIGNED_OUT') {
+  const live = await TrackingGrant.find({ user: new Types.ObjectId(userId), revokedAt: null }).select('_id').lean();
+  dropGrantSockets(live.map((g) => String(g._id)));
   await TrackingGrant.updateMany({ user: new Types.ObjectId(userId), revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: reason } });
+}
+
+/** Checks a tracking permission (HTTP and the `/tracking` socket): live, unexpired, account active, field role. */
+export async function verifyGrant(token: string) {
+  if (!token.startsWith('trk_')) throw AppError.unauthorized('Tracking permission missing', 'GRANT_MISSING');
+  const g = await TrackingGrant.findOne({ tokenHash: sha(token) }).lean();
+  if (!g || g.revokedAt) throw AppError.unauthorized('Tracking permission was withdrawn. Open the app.', 'GRANT_REVOKED');
+  if (+g.expiresAt <= Date.now()) throw AppError.unauthorized('Tracking permission expired. Open the app.', 'GRANT_EXPIRED');
+  const u = await User.findOne({ _id: g.user, isActive: true, deletedAt: null }).select('role').lean();
+  if (!u || !FIELD_ROLES.includes(String(u.role))) {
+    await TrackingGrant.updateOne({ _id: g._id }, { $set: { revokedAt: new Date(), revokedReason: 'ACCOUNT_INACTIVE' } });
+    dropGrantSockets([String(g._id)]);
+    throw new AppError(403, 'ACCOUNT_INACTIVE', 'This account can no longer send tracking data.');
+  }
+  void TrackingGrant.updateOne({ _id: g._id }, { $set: { lastUsedAt: new Date() } }).catch(() => undefined);
+  return { grantId: String(g._id), userId: String(g.user), role: u.role as Role, deviceId: g.deviceId as string };
 }
 
 /**
@@ -37,17 +58,9 @@ export async function authenticateGrant(req: Request, _res: Response, next: Next
     const header = req.get('authorization') ?? '';
     const token = header.startsWith('Bearer trk_') ? header.slice(7) : '';
     if (!token) throw AppError.unauthorized('Tracking permission missing', 'GRANT_MISSING');
-    const g = await TrackingGrant.findOne({ tokenHash: sha(token) }).lean();
-    if (!g || g.revokedAt) throw AppError.unauthorized('Tracking permission was withdrawn. Open the app.', 'GRANT_REVOKED');
-    if (+g.expiresAt <= Date.now()) throw AppError.unauthorized('Tracking permission expired. Open the app.', 'GRANT_EXPIRED');
-    const u = await User.findOne({ _id: g.user, isActive: true, deletedAt: null }).select('role').lean();
-    if (!u || !FIELD_ROLES.includes(String(u.role))) {
-      await TrackingGrant.updateOne({ _id: g._id }, { $set: { revokedAt: new Date(), revokedReason: 'ACCOUNT_INACTIVE' } });
-      throw new AppError(403, 'ACCOUNT_INACTIVE', 'This account can no longer send tracking data.');
-    }
-    req.auth = { sub: String(g.user), role: u.role as Role };
+    const g = await verifyGrant(token);
+    req.auth = { sub: g.userId, role: g.role };
     (req as Request & { trackingDeviceId?: string }).trackingDeviceId = g.deviceId;
-    void TrackingGrant.updateOne({ _id: g._id }, { $set: { lastUsedAt: new Date() } }).catch(() => undefined);
     next();
   } catch (e) {
     next(e);

@@ -130,7 +130,7 @@ intentSchema.index({ user: 1, site: 1, clientId: 1 }, { unique: true });
 intentSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 30 * 24 * 3600 });
 export const UploadIntent = model('UploadIntent', intentSchema);
 
-export const FIX_SOURCES = ['START', 'PERIODIC', 'END'] as const;
+export const FIX_SOURCES = ['START', 'PERIODIC', 'END', 'ON_DEMAND'] as const;
 export const FAULT_REASONS = ['GPS_DISABLED', 'PERMISSION_DENIED', 'TIMEOUT', 'POOR_ACCURACY', 'SERVICE_INTERRUPTED', 'UNKNOWN'] as const;
 
 /**
@@ -167,6 +167,8 @@ const fixSchema = new Schema(
     captureReason: { type: String, default: null },
     /** Which part of the app sent it: the app screen ('APP') or the Android background service ('NATIVE'). */
     via: { type: String, enum: ['APP', 'NATIVE', null], default: null },
+    /** ON_DEMAND only: the Operations request this reading answers. Never counted as a periodic fix. */
+    captureRequest: { type: Schema.Types.ObjectId, default: null },
   },
   { timestamps: false },
 );
@@ -242,3 +244,41 @@ const grantSchema = new Schema(
 grantSchema.index({ user: 1, deviceId: 1, revokedAt: 1 });
 grantSchema.index({ expiresAt: 1 });
 export const TrackingGrant = model('TrackingGrant', grantSchema);
+
+/**
+ * Request state machine (stored names kept from the first release; PENDING = CREATED, SYNCED = PERSISTED):
+ * PENDING -> DELIVERED (phone poll) | RECEIVED (socket ack) -> CAPTURING -> CAPTURED -> UPLOADING -> SYNCED; FAILED / EXPIRED terminal.
+ * Allowed moves: `CAPTURE_MOVES` in capture.service.ts (the only writer).
+ */
+export const CAPTURE_STATUSES = ['PENDING', 'DELIVERED', 'RECEIVED', 'CAPTURING', 'CAPTURED', 'UPLOADING', 'SYNCED', 'FAILED', 'EXPIRED'] as const;
+export const CAPTURE_FAILURES = ['LOCATION_DISABLED', 'GPS_DISABLED', 'PERMISSION_DENIED', 'CAPTURE_TIMEOUT', 'LOCATION_UNAVAILABLE', 'CAPTURE_FAILED', 'UPLOAD_FAILED', 'SESSION_ENDED', 'DEVICE_MISMATCH', 'UNKNOWN'] as const;
+/**
+ * Operations asks one active session's phone for an extra GPS reading. Delivered by the phone polling (the existing tracking grant);
+ * it never touches the periodic schedule. The answering fix has eventId `ondemand:<_id>` (retry-safe, one fix per request).
+ */
+const captureSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    requestedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    requestedAt: { type: Date, default: Date.now },
+    expiresAt: { type: Date, required: true },
+    status: { type: String, enum: CAPTURE_STATUSES, default: 'PENDING' },
+    deviceId: { type: String, default: null },
+    deliveredAt: { type: Date, default: null },
+    failure: { type: String, enum: [...CAPTURE_FAILURES, null], default: null },
+    failedAt: { type: Date, default: null },
+    capturedAt: { type: Date, default: null },
+    syncedAt: { type: Date, default: null },
+    receivedAt: { type: Date, default: null },
+    /** Append-only audit of every accepted move (server time). */
+    transitions: { type: [{ _id: false, at: Date, from: String, to: String, by: { type: String, enum: ['SERVER', 'POLL', 'SOCKET', 'UPLOAD'] }, reason: { type: String, default: null } }], default: [] },
+  },
+  { timestamps: false },
+);
+captureSchema.index({ session: 1, requestedAt: -1 });
+captureSchema.index({ user: 1, status: 1, expiresAt: 1 });
+// One open request per session at a time (two Operations users clicking together: one wins).
+captureSchema.index({ session: 1 }, { unique: true, partialFilterExpression: { status: { $in: ['PENDING', 'DELIVERED', 'CAPTURING'] } } });
+export const CaptureRequest = model('CaptureRequest', captureSchema);

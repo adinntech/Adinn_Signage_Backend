@@ -8,6 +8,8 @@ import { Project } from '../projects/project.model';
 import { stageRecipients } from '../recce-review/recceReview.common';
 import { User } from '../users/user.model';
 import { Site } from '../sites/site.model';
+import { acceptOnDemand } from './capture.service';
+import { emitPersisted } from './tracking.bus';
 import { FAULT_REASONS, LocationFix, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert } from './lifecycle.model';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -37,14 +39,16 @@ export const fixesBody = z.object({
     lng: z.number().min(-180).max(180),
     accuracy: z.number().min(0).max(100000),
     provider: z.string().trim().max(30).optional(),
-    source: z.literal('PERIODIC'), // START / END fixes are made by the server from the Start / End requests
+    source: z.enum(['PERIODIC', 'ON_DEMAND']), // START / END fixes are made by the server from the Start / End requests
+    captureRequestId: objectId.optional(), // ON_DEMAND only: the Operations request this reading answers
     sessionIds: z.array(objectId).min(1).max(20),
     elapsedMs: z.number().int().min(0).optional(),
     speed: z.number().min(0).max(300).optional(),
     bearing: z.number().min(0).max(360).optional(),
     mock: z.boolean().optional(),
     fixAgeMs: z.number().int().min(0).max(24 * 3600_000).optional(),
-    captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED']).optional(),
+    // ON_DEMAND: sent by the phone with its Current Location reading (additive; older values unchanged).
+    captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED', 'ON_DEMAND']).optional(),
   }).strict()).max(100).default([]),
   faults: z.array(z.object({ eventId, at: z.coerce.date(), reason: z.enum(FAULT_REASONS), sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(50).default([]),
   /** Shop screen opened / closed in the app (interaction time, not physical arrival). */
@@ -151,11 +155,12 @@ export function insideWindow(s: Sess, at: Date, now: Date) {
 /** The server's own START / END fix of a lifecycle request (idempotent per session + source). */
 export async function recordLifecycleFix(userId: string, session: { _id: Types.ObjectId; project: Types.ObjectId }, source: 'START' | 'END', gps: { lat: number; lng: number; accuracy: number; deviceTime?: Date | null }, deviceId?: string | null) {
   const at = gps.deviceTime && Math.abs(+gps.deviceTime - Date.now()) < 24 * 3600_000 ? gps.deviceTime : new Date();
-  await LocationFix.updateOne(
+  const w = await LocationFix.updateOne(
     { user: oid(userId), eventId: `lifecycle:${session._id}:${source}` },
     { $setOnInsert: { user: oid(userId), eventId: `lifecycle:${session._id}:${source}`, deviceId: deviceId ?? null, capturedAt: at, receivedAt: new Date(), lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, provider: null, source, sessions: [session._id], projects: [session.project], verification: 'ACCEPTED', quality: qualityOf(gps.accuracy), via: 'APP' } },
     { upsert: true },
   );
+  if (w.upsertedCount) emitPersisted({ eventId: `lifecycle:${session._id}:${source}`, projectId: String(session.project), sessionIds: [String(session._id)], userId, source, capturedAt: at, lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, quality: qualityOf(gps.accuracy), late: false });
   return at;
 }
 
@@ -177,6 +182,14 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   let prev: (typeof sorted)[number] | null = null;
   for (const f of sorted) {
     const at = f.capturedAt;
+    if (f.source === 'ON_DEMAND') {
+      // A manual reading: tied to its own request (never to client session ids), kept out of the periodic chain and of session health.
+      const r = await acceptOnDemand(actor, f, input.deviceId, now, qualityOf, opts.via ?? 'APP');
+      if (!r.ok) rejected.push({ eventId: f.eventId, reason: r.reason });
+      else if (r.duplicate) duplicate.push(f.eventId);
+      else accepted.push(f.eventId);
+      continue;
+    }
     if (f.lat === 0 && f.lng === 0) { rejected.push({ eventId: f.eventId, reason: 'INVALID_COORDINATES' }); continue; }
     if (+at > +now + FUTURE_TOLERANCE_MS) { rejected.push({ eventId: f.eventId, reason: 'FUTURE_TIMESTAMP' }); continue; }
     if (+now - +at > MAX_AGE_MS) { rejected.push({ eventId: f.eventId, reason: 'TOO_OLD' }); continue; }
@@ -199,6 +212,8 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
     );
     if (!r.upsertedCount) { duplicate.push(f.eventId); continue; }
     accepted.push(f.eventId);
+    // Published only after the write, once per project (a duplicate was not written, so it is not published again).
+    for (const pid of new Set(sessions.map((s) => String(s.project)))) emitPersisted({ eventId: f.eventId, projectId: pid, sessionIds: sessions.filter((s) => String(s.project) === pid).map((s) => String(s._id)), userId: actor.id, source: 'PERIODIC', capturedAt: at, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: qualityOf(f.accuracy), late: +now - +at > LATE_MS });
     for (const s of sessions) {
       const t = touched.get(String(s._id));
       if (!t) touched.set(String(s._id), { newest: at, fix: { lat: f.lat, lng: f.lng, accuracy: f.accuracy }, n: 1 });
