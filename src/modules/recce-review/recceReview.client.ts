@@ -15,7 +15,7 @@ import { ClientBoardDecision } from './recceReview.model';
 type Row = any;
 type Size = { width: number; height: number; unit: string };
 
-const INCH: Record<string, number> = { FT: 12, IN: 1, CM: 1 / 2.54, MM: 1 / 25.4, M: 39.3701 };
+export const INCH: Record<string, number> = { FT: 12, IN: 1, CM: 1 / 2.54, MM: 1 / 25.4, M: 39.3701 };
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const r4 = (n: number) => Math.round(n * 10000) / 10000;
 /** Square feet of a size: width x height in inches / 144, 2 decimals. */

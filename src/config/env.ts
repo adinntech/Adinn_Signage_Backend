@@ -169,6 +169,13 @@ const schema = z
      * MASTER SWITCH. false (default): no call is ever made to Zoho; vendors, customers and clients are read from the copy saved in
      * our database. true: Zoho is called (screens, estimates, and the background sync that keeps the database copy up to date).
      */
+    // ---- BOM Studio (separate app: signage-bom). Empty = the BOM link is off. ----
+    /** Address of the BOM Studio API (server to server), e.g. http://localhost:4100 */
+    BOM_API_URL: optional,
+    /** Address of the BOM Studio web app the BOM logins are sent to, e.g. http://localhost:3100 */
+    BOM_WEB_URL: optional,
+    /** Secret shared with signage-bom (its SSO_SECRET), min 32 characters. Signs the short-lived sign-in hand-over token. */
+    BOM_SSO_SECRET: optional,
     ZOHO_API_ENABLED: z.enum(['true', 'false']).default('false'),
     /** Shop contact verification before a recce starts (on by default; only the test config switches it off for the older suites). */
     SHOP_CONTACT_VERIFICATION: z.enum(['true', 'false']).default('true'),
@@ -225,6 +232,7 @@ const schema = z
     DO_SPACES_ACL: z.enum(['public-read', 'private']).default('public-read'),
   })
   .superRefine((v, ctx) => {
+    if (v.BOM_SSO_SECRET && v.BOM_SSO_SECRET.length < 32) ctx.addIssue({ code: 'custom', path: ['BOM_SSO_SECRET'], message: 'BOM_SSO_SECRET must be at least 32 characters' });
     if (v.STORAGE_TYPE !== 'local') {
       for (const k of ['DO_SPACES_BUCKET', 'DO_SPACES_ENDPOINT', 'DO_SPACES_REGION', 'DO_SPACES_KEY', 'DO_SPACES_SECRET'] as const) {
         if (!v[k]) ctx.addIssue({ code: 'custom', path: [k], message: `${k} is required when STORAGE_TYPE=${v.STORAGE_TYPE}` });
@@ -285,5 +293,9 @@ export const env = {
   zohoSyncMs: parsed.data.ZOHO_SYNC_INTERVAL_MINUTES * 60_000,
   zohoAccountsUrl: parsed.data.ZOHO_ACCOUNTS_URL.replace(/\/+$/, ''),
   zohoApiUrl: parsed.data.ZOHO_API_URL.replace(/\/+$/, ''),
+  /** The BOM Studio link (sign-in hand-over and sending approved boards) works only when all three BOM_* values are set. */
+  bomEnabled: !!(parsed.data.BOM_API_URL && parsed.data.BOM_WEB_URL && parsed.data.BOM_SSO_SECRET),
+  bomApiUrl: (parsed.data.BOM_API_URL ?? '').replace(/\/+$/, ''),
+  bomWebUrl: (parsed.data.BOM_WEB_URL ?? '').replace(/\/+$/, ''),
   pushEnabled: !!(parsed.data.VAPID_PUBLIC_KEY && parsed.data.VAPID_PRIVATE_KEY),
 };
