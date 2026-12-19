@@ -2,16 +2,8 @@
 $c=is_array($data['client']??null)?$data['client']:[];$p=is_array($data['project']??null)?$data['project']:[];
 
 $hasDetails=is_array($data['details']['sections']??null)&&count($data['details']['sections'])>0;
-if($hasDetails){
- $d=$data['details'];
- $line=!empty($d['existing'])
-  ?'Please create the project code and estimation code for the order below.'
-  :'This is a new client. Please create the client in Zoho, then the project code and estimation code for the order below.';
-}else $line='Please create a project code for the following project and share the generated code by replying to this email.';
 
-pageStart('Project Code Creation Request',$line,$config,'folder');
-chips($data,'Project Code');
-para('Dear Team,');
+pageStart('Project Code Creation Request','',$config,'folder',(string)($data['requestId']??''));
 
 if($hasDetails){
  detailsCards($data);

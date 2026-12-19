@@ -36,7 +36,7 @@ function fileBadge(string $name):array{
 }
 
 /* Opens the document: banner image, then the title and an optional one-line subtitle. ($icon is accepted for older calls; not shown.) */
-function pageStart(string $title,string $subtitle,array $config,string $icon=''):void{
+function pageStart(string $title,string $subtitle,array $config,string $icon='',string $requestId=''):void{
  $f=MAIL_FONT;$GLOBALS['signage_asset']=$config['asset_url']??'';
  $banner=rtrim($config['asset_url']??'','/').'/Signage_Email_Header.png';
  echo '<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet"><title>'.esc($title).'</title></head>';
@@ -49,7 +49,10 @@ function pageStart(string $title,string $subtitle,array $config,string $icon='')
  echo '<tr><td style="padding:22px 24px 6px;font-family:'.$f.'"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 16px"><tr>';
  echo '<td valign="middle" style="border-left:3px solid '.MAIL_ACCENT.'"><div style="font-size:21px;line-height:1.3;font-weight:700;letter-spacing:-.2px;color:'.MAIL_NAVY.';padding-left:14px">'.esc($title).'</div>';
  if($subtitle!=='')echo '<div style="font-size:13px;font-weight:400;line-height:1.6;color:'.MAIL_MUTED.';padding:3px 0 0 14px">'.esc($subtitle).'</div>';
- echo '</td></tr></table>';
+ echo '</td>';
+ /* Optional Request ID at the top right of the title row (used instead of the four summary tiles). */
+ if($requestId!=='')echo '<td align="right" valign="top" style="padding:2px 0 0 12px;font-family:'.$f.'"><div style="font-size:10.5px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:'.MAIL_NAVY.'">Request ID</div><div style="font-size:12px;font-weight:400;color:'.MAIL_INK.';margin-top:2px;word-break:break-all">'.esc($requestId).'</div></td>';
+ echo '</tr></table>';
 }
 
 /* Four summary tiles: Request ID, Date, Type, Requested by. */

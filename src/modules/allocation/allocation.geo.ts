@@ -14,8 +14,37 @@ export function haversineKm(a: LatLng, b: LatLng) {
 export const roadKm = (a: LatLng, b: LatLng) => Math.round(haversineKm(a, b) * ROAD_FACTOR * 10) / 10;
 export const hasCoords = (p: { lat?: number | null | undefined; lng?: number | null | undefined }): p is LatLng => typeof p.lat === 'number' && typeof p.lng === 'number' && Math.abs(p.lat) <= 90 && Math.abs(p.lng) <= 180;
 
-/** Visit order: always go to the closest shop not yet visited. */
+/**
+ * Visit order for a round trip from `origin`: first the closest shop not yet visited each time, then 2-opt (reversing any stretch of
+ * the route that makes the whole round trip shorter) until nothing improves. The first stop is always still reachable from the start
+ * point; the result is never longer than the plain nearest-next order. The same steps run in the web app (`routeOrder`), so the
+ * list, the numbered pins, the arrows and the km all follow one order.
+ */
 export function nearestOrder<T extends LatLng>(origin: LatLng, points: T[]): T[] {
+  const out = nearestNext(origin, points);
+  const n = out.length;
+  if (n < 3) return out;
+  const d = (a: LatLng, b: LatLng) => haversineKm(a, b);
+  for (let pass = 0; pass < 50; pass++) {
+    let better = false;
+    for (let i = 0; i < n - 1; i++) {
+      for (let j = i + 1; j < n; j++) {
+        const before = i === 0 ? origin : out[i - 1]!;
+        const after = j === n - 1 ? origin : out[j + 1]!;
+        // Reversing out[i..j] swaps the two links (before->i, j->after) for (before->j, i->after).
+        if (d(before, out[j]!) + d(out[i]!, after) < d(before, out[i]!) + d(out[j]!, after) - 1e-9) {
+          out.splice(i, j - i + 1, ...out.slice(i, j + 1).reverse());
+          better = true;
+        }
+      }
+    }
+    if (!better) break;
+  }
+  return out;
+}
+
+/** Visit order: always go to the closest shop not yet visited. */
+function nearestNext<T extends LatLng>(origin: LatLng, points: T[]): T[] {
   const left = [...points];
   const out: T[] = [];
   let at = origin;

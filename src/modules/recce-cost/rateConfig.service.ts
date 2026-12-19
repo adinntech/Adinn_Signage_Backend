@@ -45,6 +45,7 @@ export const rateBody = z.object({
   maxDutyHours: z.coerce.number().min(1).max(24).default(DEFAULT_RATES.maxDutyHours),
   suspenseBufferPercent: z.coerce.number().min(0).max(50).default(DEFAULT_RATES.suspenseBufferPercent),
   maxTripDays: z.coerce.number().int().min(1).max(7).default(DEFAULT_RATES.maxTripDays),
+  localReturnKm: z.coerce.number().min(0).max(500).default(DEFAULT_RATES.localReturnKm),
   bikeMaxKm: z.coerce.number().min(1).max(5_000).default(DEFAULT_RATES.bikeMaxKm),
   bikeKmBasis: z.enum(['ONE_WAY', 'DAY_TOTAL']).default(DEFAULT_RATES.bikeKmBasis),
   bikeCheckShops: z.coerce.number().int().min(1).max(5).default(DEFAULT_RATES.bikeCheckShops),

@@ -4,10 +4,7 @@
 $v=is_array($data['vendor']??null)?$data['vendor']:[];
 $a=is_array($data['amounts']??null)?$data['amounts']:[];
 
-pageStart('Vendor Rate Approval Request','The rate entered for the vendor below is above the company rate set by Admin. Please review and confirm.',$config,'tag');
-chips($data,'Rate Approval');
-
-para('Dear Sir/Madam,');
+pageStart('Vendor Rate Approval Request','',$config,'tag',(string)($data['requestId']??''));
 
 echo card('Vendor Details',rowsHtml([
  ['','Vendor',$v['vendorName']??''],
