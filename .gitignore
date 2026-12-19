@@ -7,5 +7,16 @@ dist
 .env.*
 !.env.example
 !.env.*.example
+# other secrets / credentials (Firebase FCM, Google, certificates, keys)
+*.pem
+*.key
+*.p12
+*.pfx
+*firebase-adminsdk*.json
+service-account*.json
+serviceAccount*.json
+google-credentials*.json
+config.local.php
+
 # local file storage
 public/uploads
