@@ -6,9 +6,9 @@ import { User } from '../users/user.model';
 import { BomBridgeSend } from './bomLink.model';
 import { signSsoToken } from './bomLink.token';
 
-const BOM_ROLES = ['BOM_ADMIN', 'BOM_OPERATIONS', 'BOM_INVENTORY'];
+export const BOM_ROLES = ['BOM_ADMIN', 'BOM_OPERATIONS', 'BOM_INVENTORY'];
 
-function requireBom() {
+export function requireBom() {
   if (!env.bomEnabled) throw new AppError(503, 'BOM_NOT_CONFIGURED', 'BOM Studio is not connected yet. Set BOM_API_URL, BOM_WEB_URL and BOM_SSO_SECRET.');
 }
 
@@ -63,7 +63,7 @@ export function bomCodeOf(projectCode: string, shopCode: string, n: number): str
   if (room < 4) return `${clean(projectCode).slice(0, 30)}-${n}`.slice(0, 40);
   return `${clean(projectCode).slice(0, room)}${suffix}`;
 }
-const inches = (m: { width: number; height: number; unit: string }) => {
+export const inches = (m: { width: number; height: number; unit: string }) => {
   const k = INCH[String(m.unit ?? 'FT').toUpperCase()] ?? 12;
   return { widthInches: Math.round(m.width * k * 100) / 100, heightInches: Math.round(m.height * k * 100) / 100 };
 };

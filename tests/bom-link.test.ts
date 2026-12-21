@@ -187,3 +187,56 @@ describe('mapping helpers', () => {
     expect(long.endsWith('-12')).toBe(true);
   });
 });
+
+describe('GET /bom-link/feed/* (BOM Studio pulls the client-approved boards)', () => {
+  const feedToken = (sub: string, over: jwt.SignOptions = {}, secret = SECRET) => jwt.sign({}, secret, { algorithm: 'HS256', subject: sub, issuer: 'signage-bom', audience: 'signage-recce', expiresIn: 60, ...over });
+  const bearer = (t: string) => ({ Authorization: `Bearer ${t}` });
+
+  it('refuses a missing, forged, wrong-audience or non-BOM token (a normal CRM login does not work here)', async () => {
+    expect((await request(app).get('/api/v1/bom-link/feed/projects')).status).toBe(401);
+    expect((await request(app).get('/api/v1/bom-link/feed/projects').set(bearer(feedToken(ids.ops, {}, 'x'.repeat(40))))).status).toBe(401);
+    expect((await request(app).get('/api/v1/bom-link/feed/projects').set(bearer(feedToken(ids.ops, { audience: 'signage-bom' })))).status).toBe(401);
+    expect((await request(app).get('/api/v1/bom-link/feed/projects').set(as('ops'))).status).toBe(401);
+    expect((await request(app).get('/api/v1/bom-link/feed/projects').set(bearer(feedToken(ids.cs)))).status).toBe(403);
+  });
+
+  it('lists only projects with a client-approved board, newest first, and filters by search', async () => {
+    const mongoose = (await import('mongoose')).default;
+    const { ClientBoardDecision } = await import('../src/modules/recce-review/recceReview.model');
+    const { Client } = await import('../src/modules/clients/client.model');
+    const oid = () => new mongoose.Types.ObjectId();
+    const [older, newer, pending] = [oid(), oid(), oid()];
+    const akash = oid();
+    await mongoose.connection.collection('clients').insertOne({ _id: akash, name: 'AKASH BAJAJ' });
+    await mongoose.connection.collection('projects').insertMany([
+      { _id: older, code: '11110001', name: 'Older order', client: akash, createdAt: new Date('2026-12-01'), deletedAt: null },
+      { _id: newer, code: '84347438', name: 'Newer order', clientDetails: [{ name: 'MANI STORES' }], createdAt: new Date('2026-12-17'), deletedAt: null },
+      { _id: pending, code: '22220002', name: 'Nothing approved', clientDetails: [{ name: 'NOBODY' }], createdAt: new Date('2026-12-18'), deletedAt: null },
+    ]);
+    const row = (project: unknown, status: string, key: string) => ({ project, site: oid(), key, status });
+    await ClientBoardDecision.collection.insertMany([row(older, 'APPROVED', 'a'), row(newer, 'APPROVED', 'b'), row(pending, 'PENDING', 'c')]);
+    const t = bearer(feedToken(ids.ops));
+    const all = await request(app).get('/api/v1/bom-link/feed/projects').set(t);
+    expect(all.status).toBe(200);
+    expect(all.body.data.map((p: { code: string }) => p.code)).toEqual(['84347438', '11110001']);
+    expect(all.body.data[0]).toEqual({ id: String(newer), code: '84347438', name: 'Newer order', client: 'MANI STORES' });
+    const found = await request(app).get('/api/v1/bom-link/feed/projects?q=akash').set(t);
+    expect(found.body.data.map((p: { code: string }) => p.code)).toEqual(['11110001']);
+  });
+
+  it('returns shop-wise boards with the BOM board type, size in inches and a proposed Project ID (read only)', async () => {
+    // earlier tests changed the shared stub: this one needs its second shop to have no approved size
+    (approved.value.shops[1]!.boards[0] as { measurement: unknown }).measurement = null;
+    const r = await request(app).get(`/api/v1/bom-link/feed/projects/${PROJECT}/boards`).set(bearer(feedToken(ids.ops)));
+    expect(r.status).toBe(200);
+    const [gsb, nlb] = r.body.data.shops[0].boards;
+    // size in inches = the approved size as the CRM holds it (feet x 12)
+    expect(gsb.measurement.unit).toBe('FT');
+    expect(gsb.bom).toMatchObject({ boardType: 'gsb_single', widthInches: gsb.measurement.width * 12, heightInches: gsb.measurement.height * 12, projectCode: 'ADN-26-0042-S12-1' });
+    expect(nlb.bom).toMatchObject({ boardType: 'non_lit', widthInches: 96, heightInches: 36 });
+    // a media with no BOM type yet and no size: nothing invented
+    expect(r.body.data.shops[1].boards[0].bom).toMatchObject({ boardType: null, widthInches: null, heightInches: null });
+    // GET only: no write verbs on the feed
+    expect((await request(app).post('/api/v1/bom-link/feed/projects').set(bearer(feedToken(ids.ops)))).status).toBeGreaterThanOrEqual(400);
+  });
+});
