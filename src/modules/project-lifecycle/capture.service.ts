@@ -38,7 +38,7 @@ export const ackBody = z.object({ state: z.enum(['RECEIVED', 'CAPTURING', 'CAPTU
 
 type Doc = {
   _id: Types.ObjectId; project: Types.ObjectId; session: Types.ObjectId; user: Types.ObjectId; status: Status; requestedAt: Date; expiresAt: Date;
-  deviceId?: string | null; deliveredAt?: Date | null; receivedAt?: Date | null; failure?: string | null; capturedAt?: Date | null; syncedAt?: Date | null;
+  deviceId?: string | null; deviceBound?: boolean; deliveredAt?: Date | null; receivedAt?: Date | null; failure?: string | null; capturedAt?: Date | null; syncedAt?: Date | null;
 };
 
 /**
@@ -70,12 +70,18 @@ async function expireStale(filter: Record<string, unknown> = {}) {
 }
 
 /**
- * Sends a request to EVERY phone of the session's person that holds a tracking permission. The phone the session was started on is not
- * trusted as the target: a reinstall / cleared app data gives the same person a new device id while the session keeps the old one, and
- * that must not strand the request. The first phone that acknowledges claims it (the others get DEVICE_MISMATCH). Not proof of receipt.
+ * A request of a device-bound session (TRACKING_DEVICE_BOUND) goes ONLY to the phone that started the session: it is the only phone that
+ * may answer it (any other phone gets DEVICE_MISMATCH, nothing is claimed). A request of an older, unbound session keeps the earlier rule:
+ * sent to EVERY phone of the person holding a tracking permission, and the first phone that acknowledges claims it (a reinstall gives the
+ * person a new device id while such a session keeps the old one). Not proof of receipt.
  */
 async function deliver(r: Doc) {
-  emitToDevice(String(r.user), null, EVENTS.captureRequest, { v: 1, id: String(r._id), sessionId: String(r.session), requestedAt: r.requestedAt, expiresAt: r.expiresAt });
+  emitToDevice(String(r.user), r.deviceBound ? r.deviceId ?? null : null, EVENTS.captureRequest, { v: 1, id: String(r._id), sessionId: String(r.session), requestedAt: r.requestedAt, expiresAt: r.expiresAt });
+}
+/** Is this phone allowed to see / answer this request? Bound: only its phone (a missing phone id proves nothing). Unbound: the earlier rule. */
+export function phoneMayAnswer(r: Pick<Doc, 'deviceId' | 'deviceBound'>, deviceId: string | undefined) {
+  if (r.deviceBound) return !!r.deviceId && r.deviceId === deviceId;
+  return !r.deviceId || !deviceId || r.deviceId === deviceId;
 }
 
 /** Operations asks the phone of one ACTIVE session for an extra reading. Never touches the periodic schedule. */
@@ -91,7 +97,9 @@ export async function requestCapture(actor: Actor, projectId: string, sessionId:
   if (wait > 0) throw new AppError(429, 'CAPTURE_RATE_LIMITED', `Please wait ${Math.ceil(wait / 1000)} s before requesting again.`, { retryAfterSeconds: Math.ceil(wait / 1000) });
   let doc: Doc;
   try {
-    doc = (await CaptureRequest.create({ project: s.project, session: s._id, user: s.assignee, requestedBy: oid(actor.id), requestedAt: now, expiresAt: new Date(+now + env.CAPTURE_REQUEST_EXPIRY_SECONDS * 1000), transitions: [{ at: now, from: null, to: 'PENDING', by: 'SERVER' }] })).toObject() as unknown as Doc;
+    // The session's bound phone is the only owner of the request from the start (never "first phone that polls").
+    const bound = env.trackingDeviceBound ? s.tracking?.boundDeviceId ?? null : null;
+    doc = (await CaptureRequest.create({ project: s.project, session: s._id, user: s.assignee, requestedBy: oid(actor.id), requestedAt: now, ...(bound ? { deviceId: bound, deviceBound: true } : {}), expiresAt: new Date(+now + env.CAPTURE_REQUEST_EXPIRY_SECONDS * 1000), transitions: [{ at: now, from: null, to: 'PENDING', by: 'SERVER' }] })).toObject() as unknown as Doc;
   } catch (e) {
     if ((e as { code?: number }).code === 11000) throw new AppError(409, 'CAPTURE_IN_PROGRESS', 'A location request is already in progress for this session.');
     throw e;
@@ -138,13 +146,16 @@ async function openFor(userId: string, deviceId: string | undefined) {
   const rows = (await CaptureRequest.find({ user: oid(userId), status: { $in: ['PENDING', 'DELIVERED', 'RECEIVED'] }, expiresAt: { $gt: new Date() } }).sort({ requestedAt: 1 }).limit(MAX_DELIVER).lean()) as Doc[];
   if (!rows.length) return [];
   const live = new Set((await ProjectWorkSession.find({ _id: { $in: rows.map((r) => r.session) }, assignee: oid(userId), endedAt: null }).select('_id').lean()).map((x) => String(x._id)));
-  return rows.filter((r) => live.has(String(r.session)) && (!r.deviceId || !deviceId || r.deviceId === deviceId));
+  return rows.filter((r) => live.has(String(r.session)) && phoneMayAnswer(r, deviceId));
 }
 
-/** Phone poll (tracking grant; fallback while the socket is down). The answer IS the delivery, so the first poll stamps the device. */
+/**
+ * Phone poll (tracking grant; fallback while the socket is down). The answer IS the delivery. Unbound request: the first poll stamps the
+ * device (compare-and-set on `deviceId: null`). Bound request: only its own phone ever sees it, and the move is conditioned on that phone.
+ */
 export async function pendingForDevice(actor: Actor, deviceId: string | undefined) {
   const rows = await openFor(actor.id, deviceId);
-  for (const r of rows) if (r.status === 'PENDING') await move(r._id, 'DELIVERED', 'POLL', { deliveredAt: new Date(), deviceId: deviceId ?? null }, { deviceId: null });
+  for (const r of rows) if (r.status === 'PENDING') await move(r._id, 'DELIVERED', 'POLL', { deliveredAt: new Date(), ...(r.deviceBound ? {} : { deviceId: deviceId ?? null }) }, r.deviceBound ? { deviceId: r.deviceId, deviceBound: true } : { deviceId: null });
   return { requests: rows.map((r) => ({ id: String(r._id), sessionId: String(r.session), requestedAt: r.requestedAt, expiresAt: r.expiresAt })) };
 }
 
@@ -161,7 +172,7 @@ export async function resendOpen(userId: string, deviceId: string) {
 export async function ackCapture(actor: Actor, requestId: string, input: z.infer<typeof ackBody>, deviceId?: string, by: By = 'POLL') {
   const r = (await CaptureRequest.findOne({ _id: requestId, user: oid(actor.id) }).lean()) as Doc | null;
   if (!r) throw AppError.notFound('Capture request not found');
-  if (r.deviceId && deviceId && r.deviceId !== deviceId) throw new AppError(409, 'DEVICE_MISMATCH', 'This request belongs to another phone.');
+  if (!phoneMayAnswer(r, deviceId)) throw new AppError(409, 'DEVICE_MISMATCH', 'This request belongs to another phone.');
   const now = new Date();
   if (BEFORE_CAPTURE.includes(r.status) && +r.expiresAt <= +now) {
     await move(r._id, 'EXPIRED', 'SERVER');
@@ -205,7 +216,7 @@ export async function acceptOnDemand(actor: Actor, f: OnDemandFix, deviceId: str
   const r = (await CaptureRequest.findOne({ _id: f.captureRequestId, user: oid(actor.id) }).lean()) as Doc | null;
   if (!r) return { ok: false as const, reason: 'UNKNOWN_CAPTURE_REQUEST' };
   if (r.status === 'FAILED') return { ok: false as const, reason: 'REQUEST_FAILED' };
-  if (r.deviceId && deviceId && r.deviceId !== deviceId) return { ok: false as const, reason: 'DEVICE_MISMATCH' };
+  if (!phoneMayAnswer(r, deviceId)) return { ok: false as const, reason: 'DEVICE_MISMATCH' };
   if (+f.capturedAt < +r.requestedAt - SKEW_MS || +f.capturedAt > +r.expiresAt + SKEW_MS || +f.capturedAt > +now + FUTURE_MS) return { ok: false as const, reason: 'OUTSIDE_REQUEST_WINDOW' };
   const s = await ProjectWorkSession.findOne({ _id: r.session, assignee: oid(actor.id) }).select('project startedAt endedAt').lean();
   if (!s || +f.capturedAt < +s.startedAt || (s.endedAt && +f.capturedAt > +s.endedAt + 60_000)) return { ok: false as const, reason: 'SESSION_NOT_ACTIVE_AT_CAPTURE' };
@@ -216,7 +227,7 @@ export async function acceptOnDemand(actor: Actor, f: OnDemandFix, deviceId: str
     { upsert: true },
   );
   await move(r._id, 'SYNCED', 'UPLOAD', { capturedAt: f.capturedAt, syncedAt: now });
-  if (res.upsertedCount) emitPersisted({ eventId: f.eventId, projectId: String(r.project), sessionIds: [String(r.session)], userId: actor.id, source: 'ON_DEMAND', capturedAt: f.capturedAt, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: quality(f.accuracy), late });
+  if (res.upsertedCount) emitPersisted({ eventId: f.eventId, projectId: String(r.project), sessionIds: [String(r.session)], userId: actor.id, source: 'ON_DEMAND', capturedAt: f.capturedAt, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: quality(f.accuracy), late, receivedAt: now });
   return { ok: true as const, duplicate: !res.upsertedCount };
 }
 

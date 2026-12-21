@@ -176,6 +176,11 @@ const schema = z
     PROJECT_LIFECYCLE: z.enum(['true', 'false']).default('true'),
     /** GPS tracking: minutes without a valid fix before a session is "interrupted" (alert), hours before a session is called long-running, days periodic fixes are kept. */
     TRACKING_ALERT_MINUTES: z.coerce.number().int().min(5).max(240).default(15),
+    /**
+     * Session-level device binding: a work session started with this flag on is bound to the phone (install id) that started it; only that
+     * phone moves the session's live location, route and manual capture. Off by default (production keeps today's behaviour until approved).
+     */
+    TRACKING_DEVICE_BOUND: z.enum(['true', 'false']).default('false'),
     CAPTURE_REQUEST_EXPIRY_SECONDS: z.coerce.number().int().min(30).max(600).default(120),
     CAPTURE_REQUEST_MIN_GAP_SECONDS: z.coerce.number().int().min(5).max(600).default(30),
     SESSION_LONG_RUNNING_HOURS: z.coerce.number().int().min(1).max(720).default(12),
@@ -275,6 +280,7 @@ export const env = {
   zohoApiOn: parsed.data.ZOHO_API_ENABLED === 'true',
   shopContactVerification: parsed.data.SHOP_CONTACT_VERIFICATION !== 'false',
   projectLifecycle: parsed.data.PROJECT_LIFECYCLE !== 'false',
+  trackingDeviceBound: parsed.data.TRACKING_DEVICE_BOUND === 'true',
   /** Zoho keys are in the environment (whatever the switch says). */
   zohoConfigured: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
   /** CRM customers: keys present AND the switch on. */

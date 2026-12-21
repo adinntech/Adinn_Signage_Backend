@@ -125,7 +125,8 @@ export async function detachProjectFixes(id: Types.ObjectId) {
   const sessionIds = (await ProjectWorkSession.find({ project: id }).select('_id').lean()).map((s) => s._id);
   const touched = (await LocationFix.find({ $or: [{ projects: id }, { sessions: { $in: sessionIds } }] }).select('_id').lean()).map((d) => d._id);
   if (!touched.length) return { 'GPS fixes removed': 0, 'GPS fixes kept for other projects': 0 };
-  await LocationFix.updateMany({ _id: { $in: touched } }, { $pull: { projects: id, sessions: { $in: sessionIds } } });
+  // `otherDeviceSessions` (device binding: another phone's raw reading) is cleaned the same way; such a fix never had a session, so it goes.
+  await LocationFix.updateMany({ _id: { $in: touched } }, { $pull: { projects: id, sessions: { $in: sessionIds }, otherDeviceSessions: { $in: sessionIds } } });
   const gone = (await LocationFix.deleteMany({ _id: { $in: touched }, sessions: { $size: 0 } })).deletedCount ?? 0;
   return { 'GPS fixes removed': gone, 'GPS fixes kept for other projects': touched.length - gone };
 }

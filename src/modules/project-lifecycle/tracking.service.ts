@@ -10,7 +10,7 @@ import { User } from '../users/user.model';
 import { Site } from '../sites/site.model';
 import { acceptOnDemand } from './capture.service';
 import { emitPersisted } from './tracking.bus';
-import { FAULT_REASONS, LocationFix, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert } from './lifecycle.model';
+import { FAULT_REASONS, LocationFix, MOTION_STATES, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert } from './lifecycle.model';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const MIN = 60_000;
@@ -49,6 +49,8 @@ export const fixesBody = z.object({
     fixAgeMs: z.number().int().min(0).max(24 * 3600_000).optional(),
     // ON_DEMAND: sent by the phone with its Current Location reading (additive; older values unchanged).
     captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED', 'ON_DEMAND']).optional(),
+    motionState: z.enum(MOTION_STATES).optional(), // additive, informational
+
   }).strict()).max(100).default([]),
   faults: z.array(z.object({ eventId, at: z.coerce.date(), reason: z.enum(FAULT_REASONS), sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(50).default([]),
   /** Shop screen opened / closed in the app (interaction time, not physical arrival). */
@@ -143,7 +145,16 @@ export function stationaryOf<T extends { lat: number; lng: number; accuracy: num
 
 /* ------------------------------------------------ session window ------------------------------------------------ */
 
-type Sess = { _id: Types.ObjectId; project: Types.ObjectId; startedAt: Date; endedAt: Date | null; deviceId?: string | null };
+type Sess = { _id: Types.ObjectId; project: Types.ObjectId; startedAt: Date; endedAt: Date | null; deviceId?: string | null; tracking?: { boundDeviceId?: string | null } | null };
+/**
+ * Device binding (TRACKING_DEVICE_BOUND): may this upload's phone feed this session? A session bound at Start accepts only its own phone
+ * (an upload without a phone id cannot prove it). A session without a binding (started before binding, or with the flag off) and any
+ * session while the flag is off: true (the older behaviour). Judged per session, so a mismatch never blocks another session.
+ */
+export function deviceMayFeed(s: Sess, deviceId: string | undefined) {
+  const bound = env.trackingDeviceBound ? s.tracking?.boundDeviceId ?? null : null;
+  return !bound || bound === deviceId;
+}
 export function insideWindow(s: Sess, at: Date, now: Date) {
   const from = +s.startedAt;
   const to = (s.endedAt ? +s.endedAt : +now + FUTURE_TOLERANCE_MS) + END_TOLERANCE_MS;
@@ -160,7 +171,7 @@ export async function recordLifecycleFix(userId: string, session: { _id: Types.O
     { $setOnInsert: { user: oid(userId), eventId: `lifecycle:${session._id}:${source}`, deviceId: deviceId ?? null, capturedAt: at, receivedAt: new Date(), lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, provider: null, source, sessions: [session._id], projects: [session.project], verification: 'ACCEPTED', quality: qualityOf(gps.accuracy), via: 'APP' } },
     { upsert: true },
   );
-  if (w.upsertedCount) emitPersisted({ eventId: `lifecycle:${session._id}:${source}`, projectId: String(session.project), sessionIds: [String(session._id)], userId, source, capturedAt: at, lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, quality: qualityOf(gps.accuracy), late: false });
+  if (w.upsertedCount) emitPersisted({ eventId: `lifecycle:${session._id}:${source}`, projectId: String(session.project), sessionIds: [String(session._id)], userId, source, capturedAt: at, lat: gps.lat, lng: gps.lng, accuracy: gps.accuracy, quality: qualityOf(gps.accuracy), late: false, receivedAt: new Date() });
   return at;
 }
 
@@ -168,7 +179,7 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   const now = new Date();
   const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds)])];
   // Client ids are candidates only: a session counts when it belongs to THIS login.
-  const candidates = ids.length ? ((await ProjectWorkSession.find({ _id: { $in: ids.map(oid) }, assignee: oid(actor.id) }).select('project startedAt endedAt deviceId').lean()) as unknown as Sess[]) : [];
+  const candidates = ids.length ? ((await ProjectWorkSession.find({ _id: { $in: ids.map(oid) }, assignee: oid(actor.id) }).select('project startedAt endedAt deviceId tracking.boundDeviceId').lean()) as unknown as Sess[]) : [];
   // A session of a deleted project takes nothing more.
   const alive = new Set((await Project.find({ _id: { $in: candidates.map((s) => s.project) }, deletedAt: null }).select('_id').lean()).map((p) => String(p._id)));
   const owned = candidates.filter((s) => alive.has(String(s.project)));
@@ -176,7 +187,9 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   const accepted: string[] = [];
   const duplicate: string[] = [];
   const rejected: { eventId: string; reason: string }[] = [];
-  const touched = new Map<string, { newest: Date; fix: { lat: number; lng: number; accuracy: number }; n: number }>();
+  /** Stored as raw history only for at least one named session, because that session is bound to another phone. */
+  const otherDevice: string[] = [];
+  const touched = new Map<string, { newest: Date; eventId: string; fix: { lat: number; lng: number; accuracy: number }; n: number }>();
 
   const sorted = [...input.fixes].sort((a, b) => +a.capturedAt - +b.capturedAt);
   let prev: (typeof sorted)[number] | null = null;
@@ -193,49 +206,61 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
     if (f.lat === 0 && f.lng === 0) { rejected.push({ eventId: f.eventId, reason: 'INVALID_COORDINATES' }); continue; }
     if (+at > +now + FUTURE_TOLERANCE_MS) { rejected.push({ eventId: f.eventId, reason: 'FUTURE_TIMESTAMP' }); continue; }
     if (+now - +at > MAX_AGE_MS) { rejected.push({ eventId: f.eventId, reason: 'TOO_OLD' }); continue; }
-    const sessions = f.sessionIds.map((id) => byId.get(id)).filter((s): s is Sess => !!s && insideWindow(s, at, now));
-    if (!sessions.length) { rejected.push({ eventId: f.eventId, reason: 'NO_VALID_SESSION' }); continue; }
+    const named = f.sessionIds.map((id) => byId.get(id)).filter((s): s is Sess => !!s && insideWindow(s, at, now));
+    if (!named.length) { rejected.push({ eventId: f.eventId, reason: 'NO_VALID_SESSION' }); continue; }
+    // Device binding, per session: only the sessions this phone may feed take the reading; the others get it as raw history only.
+    const sessions = named.filter((s) => deviceMayFeed(s, input.deviceId));
+    const refused = named.filter((s) => !sessions.includes(s));
     // The phone's monotonic clock moves with real time even when the wall clock is changed: a big disagreement is flagged, not trusted.
+    // One upload always comes from ONE phone (its grant's / request's device id), so consecutive readings of the batch share one monotonic
+    // clock; a negative difference means the phone restarted between them (clock reset) and is not compared. (The earlier extra check
+    // compared the upload's device id with itself and was always true; it is removed without changing the result.)
     let suspect = false;
-    if (prev && f.elapsedMs != null && prev.elapsedMs != null && (input.deviceId ?? '') === (input.deviceId ?? '')) {
+    if (prev && f.elapsedMs != null && prev.elapsedMs != null) {
       const wall = +at - +prev.capturedAt;
       const mono = f.elapsedMs - prev.elapsedMs;
       if (mono >= 0 && Math.abs(wall - mono) > 5 * MIN) suspect = true;
     }
     prev = f;
-    // The session was started on another phone: kept (the person may have switched phones) but marked.
+    // Unbound (older) session started on another phone: kept and attached as before (the person may have switched phones) but marked.
     const other = !!input.deviceId && sessions.some((s) => s.deviceId && s.deviceId !== input.deviceId);
+    const verification = !sessions.length ? 'OTHER_DEVICE' : suspect ? 'CLOCK_SUSPECT' : other ? 'OTHER_DEVICE' : +now - +at > LATE_MS ? 'ACCEPTED_LATE' : 'ACCEPTED';
     const r = await LocationFix.updateOne(
       { user: oid(actor.id), eventId: f.eventId },
-      { $setOnInsert: { user: oid(actor.id), eventId: f.eventId, deviceId: input.deviceId ?? null, capturedAt: at, receivedAt: now, lat: f.lat, lng: f.lng, accuracy: f.accuracy, provider: f.provider ?? null, source: 'PERIODIC', sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map(oid), verification: suspect ? 'CLOCK_SUSPECT' : other ? 'OTHER_DEVICE' : +now - +at > LATE_MS ? 'ACCEPTED_LATE' : 'ACCEPTED', elapsedMs: f.elapsedMs ?? null, batchId: input.batchId ?? null, speed: f.speed ?? null, bearing: f.bearing ?? null, mock: f.mock ?? null, fixAgeMs: f.fixAgeMs ?? null, quality: qualityOf(f.accuracy), captureReason: f.captureReason ?? null, via: opts.via ?? 'APP' } },
+      { $setOnInsert: { user: oid(actor.id), eventId: f.eventId, deviceId: input.deviceId ?? null, capturedAt: at, receivedAt: now, lat: f.lat, lng: f.lng, accuracy: f.accuracy, provider: f.provider ?? null, source: 'PERIODIC', sessions: sessions.map((s) => s._id), projects: [...new Set(named.map((s) => String(s.project)))].map(oid), ...(refused.length ? { otherDeviceSessions: refused.map((s) => s._id) } : {}), verification, elapsedMs: f.elapsedMs ?? null, batchId: input.batchId ?? null, speed: f.speed ?? null, bearing: f.bearing ?? null, mock: f.mock ?? null, fixAgeMs: f.fixAgeMs ?? null, quality: qualityOf(f.accuracy), captureReason: f.captureReason ?? null, motionState: f.motionState ?? null, via: opts.via ?? 'APP' } },
       { upsert: true },
     );
     if (!r.upsertedCount) { duplicate.push(f.eventId); continue; }
     accepted.push(f.eventId);
-    // Published only after the write, once per project (a duplicate was not written, so it is not published again).
-    for (const pid of new Set(sessions.map((s) => String(s.project)))) emitPersisted({ eventId: f.eventId, projectId: pid, sessionIds: sessions.filter((s) => String(s.project) === pid).map((s) => String(s._id)), userId: actor.id, source: 'PERIODIC', capturedAt: at, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: qualityOf(f.accuracy), late: +now - +at > LATE_MS });
+    if (refused.length) otherDevice.push(f.eventId);
+    // Published only after the write, once per project, and only with the sessions the reading belongs to (a duplicate was not written,
+    // so it is not published again; a reading kept only as another phone's raw history is not published at all).
+    for (const pid of new Set(sessions.map((s) => String(s.project)))) emitPersisted({ eventId: f.eventId, projectId: pid, sessionIds: sessions.filter((s) => String(s.project) === pid).map((s) => String(s._id)), userId: actor.id, source: 'PERIODIC', capturedAt: at, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: qualityOf(f.accuracy), late: +now - +at > LATE_MS, receivedAt: now, motionState: f.motionState ?? null });
     for (const s of sessions) {
       const t = touched.get(String(s._id));
-      if (!t) touched.set(String(s._id), { newest: at, fix: { lat: f.lat, lng: f.lng, accuracy: f.accuracy }, n: 1 });
-      else { t.n++; if (+at > +t.newest) { t.newest = at; t.fix = { lat: f.lat, lng: f.lng, accuracy: f.accuracy }; } }
+      const fx = { lat: f.lat, lng: f.lng, accuracy: f.accuracy };
+      if (!t) touched.set(String(s._id), { newest: at, eventId: f.eventId, fix: fx, n: 1 });
+      else { t.n++; if (+at > +t.newest || (+at === +t.newest && f.eventId > t.eventId)) { t.newest = at; t.eventId = f.eventId; t.fix = fx; } }
     }
   }
 
-  for (const [sid, t] of touched) await touchSession(sid, t.newest, t.fix, t.n, now);
+  for (const [sid, t] of touched) await touchSession(sid, t.newest, t.eventId, t.fix, t.n, now);
 
   for (const f of input.faults) {
     for (const id of f.sessionIds) {
       const s = byId.get(id);
       if (!s || s.endedAt) continue;
+      if (!deviceMayFeed(s, input.deviceId)) continue; // another phone's GPS problem says nothing about the bound phone
       await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null, $or: [{ 'tracking.failure.at': null }, { 'tracking.failure.at': { $lt: f.at } }] }, { $set: { 'tracking.failure': { reason: f.reason, at: f.at } } });
     }
   }
 
   const shop = await ingestShopEvents(actor, input.shopEvents, byId, now);
 
-  const all = await ProjectWorkSession.find({ _id: { $in: ids.filter((i) => Types.ObjectId.isValid(i)).map(oid) }, assignee: oid(actor.id) }).select('project endedAt').lean();
-  const live = new Map(all.map((s) => [String(s._id), { id: String(s._id), projectId: String(s.project), active: !s.endedAt && alive.has(String(s.project)) }]));
-  return { accepted, duplicate, rejected, shopEvents: shop, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false }) };
+  const all = await ProjectWorkSession.find({ _id: { $in: ids.filter((i) => Types.ObjectId.isValid(i)).map(oid) }, assignee: oid(actor.id) }).select('project endedAt tracking.boundDeviceId').lean();
+  // `otherDevice` (additive): the session is bound to another phone, so this phone's readings stay raw history for it.
+  const live = new Map(all.map((s) => [String(s._id), { id: String(s._id), projectId: String(s.project), active: !s.endedAt && alive.has(String(s.project)), otherDevice: !deviceMayFeed(s as unknown as Sess, input.deviceId) }]));
+  return { accepted, duplicate, rejected, otherDevice, shopEvents: shop, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false, otherDevice: false }) };
 }
 
 /**
@@ -266,19 +291,24 @@ async function ingestShopEvents(actor: Actor, events: z.infer<typeof fixesBody>[
   return { accepted, duplicate, rejected };
 }
 
-/** Records the newest accepted fix on an ACTIVE session; a recent fix resolves the open alert, an old offline batch never does. */
-async function touchSession(sessionId: string, newest: Date, fix: { lat: number; lng: number; accuracy: number }, n: number, now: Date) {
-  const s = await ProjectWorkSession.findOne({ _id: sessionId, endedAt: null }).select('tracking').lean();
+/**
+ * Records the newest accepted fix on an ACTIVE session; a recent fix resolves the open alert, an old offline batch never does.
+ * Ordering is decided by the database, not by an earlier read: the last-fix write is ONE conditional update that applies only while the
+ * stored `lastFixAt` is older (or equal with a smaller event id: stable tie-breaker), so concurrent / delayed batches can never put an
+ * older reading over a newer one. `receivedAt` stays on the fix itself (`lastSyncAt` = server time of this write).
+ */
+export async function touchSession(sessionId: string, newest: Date, eventId: string, fix: { lat: number; lng: number; accuracy: number }, n: number, now: Date) {
+  const won = await ProjectWorkSession.updateOne(
+    { _id: sessionId, endedAt: null, $or: [{ 'tracking.lastFixAt': null }, { 'tracking.lastFixAt': { $lt: newest } }, { 'tracking.lastFixAt': newest, 'tracking.lastFixEventId': { $lt: eventId } }] },
+    { $set: { 'tracking.lastFixAt': newest, 'tracking.lastFix': fix, 'tracking.lastFixEventId': eventId } },
+  );
+  const s = await ProjectWorkSession.findOneAndUpdate({ _id: sessionId, endedAt: null }, { $set: { 'tracking.lastSyncAt': now }, $inc: { 'tracking.fixCount': n } }, { returnDocument: 'after' }).select('tracking').lean();
   if (!s) return; // ended session: history only, health stays STOPPED
-  const prevAt = s.tracking?.lastFixAt;
-  const set: Record<string, unknown> = { 'tracking.lastSyncAt': now };
-  const newer = !prevAt || +newest > +prevAt;
-  if (newer) { set['tracking.lastFixAt'] = newest; set['tracking.lastFix'] = fix; }
-  const effective = newer ? newest : prevAt!;
-  const recent = +now - +effective <= alertMs();
-  set['tracking.health'] = recent ? 'TRACKING' : (s.tracking?.health ?? 'UNKNOWN');
-  await ProjectWorkSession.updateOne({ _id: sessionId, endedAt: null }, { $set: set, $inc: { 'tracking.fixCount': n } });
-  if (recent && newer) await TrackingAlert.updateMany({ session: oid(sessionId), type: 'TRACKING_INTERRUPTED', resolvedAt: null }, { $set: { resolvedAt: now } });
+  const effective = s.tracking?.lastFixAt;
+  const recent = !!effective && +now - +effective <= alertMs();
+  // Health follows the stored newest fix; set only while that fix is still the stored one (a newer write in between already decided).
+  if (recent && s.tracking?.health !== 'TRACKING') await ProjectWorkSession.updateOne({ _id: sessionId, endedAt: null, 'tracking.lastFixAt': effective }, { $set: { 'tracking.health': 'TRACKING' } });
+  if (won.modifiedCount && +now - +newest <= alertMs()) await TrackingAlert.updateMany({ session: oid(sessionId), type: 'TRACKING_INTERRUPTED', resolvedAt: null }, { $set: { resolvedAt: now } });
 }
 
 /* ------------------------------------------------ sweep: interruption + long running alerts ------------------------------------------------ */
