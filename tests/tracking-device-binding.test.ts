@@ -394,7 +394,8 @@ describe('I/J. legacy sessions and the flag', () => {
     const d = await fixDoc('EXEC', f.eventId);
     expect(d?.sessions.map(String)).toEqual([s]);
     expect(d?.verification).toBe('OTHER_DEVICE'); // the earlier label, still attached
-    expect((await sessionDoc(s)).tracking?.lastFix).toMatchObject({ lat: 10.1 });
+    // Trusted route integrity (2026-12-21, approved): another phone's reading is raw history only; it no longer becomes the live location.
+    expect((await sessionDoc(s)).tracking?.lastFix).not.toMatchObject({ lat: 10.1 });
     await freshGap();
     const id = (await ask('OPS', p, s)).body.data.id as string;
     const { CaptureRequest } = await models();
@@ -424,7 +425,8 @@ describe('I/J. legacy sessions and the flag', () => {
     expect(r.body.data.otherDevice).toEqual([]);
     expect((await fixDoc('EXEC', f.eventId))?.sessions.map(String)).toEqual([s]);
     expect((await fixDoc('EXEC', f.eventId))?.verification).toBe('OTHER_DEVICE');
-    expect(gpsEmits(f.eventId)).toHaveLength(1);
+    // Trusted route integrity (2026-12-21, approved): the session was started on phone-J, so phone-K's reading is not published live.
+    expect(gpsEmits(f.eventId)).toHaveLength(0);
     expect((await sessionDoc(s)).tracking?.boundDeviceId).toBe('phone-J'); // stored binding untouched
     await freshGap();
     const id = (await ask('OPS', p, s)).body.data.id as string;

@@ -235,8 +235,11 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
     if (refused.length) otherDevice.push(f.eventId);
     // Published only after the write, once per project, and only with the sessions the reading belongs to (a duplicate was not written,
     // so it is not published again; a reading kept only as another phone's raw history is not published at all).
-    for (const pid of new Set(sessions.map((s) => String(s.project)))) emitPersisted({ eventId: f.eventId, projectId: pid, sessionIds: sessions.filter((s) => String(s.project) === pid).map((s) => String(s._id)), userId: actor.id, source: 'PERIODIC', capturedAt: at, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: qualityOf(f.accuracy), late: +now - +at > LATE_MS, receivedAt: now, motionState: f.motionState ?? null });
-    for (const s of sessions) {
+    // An older (unbound) session started on ANOTHER phone keeps this reading as raw history (attached + OTHER_DEVICE, as before), but it
+    // never becomes that session's live location or a live map update: the route readers use the same owner rule (`trusted.ts`).
+    const owned = sessions.filter((s) => !(input.deviceId && s.deviceId && s.deviceId !== input.deviceId));
+    for (const pid of new Set(owned.map((s) => String(s.project)))) emitPersisted({ eventId: f.eventId, projectId: pid, sessionIds: owned.filter((s) => String(s.project) === pid).map((s) => String(s._id)), userId: actor.id, source: 'PERIODIC', capturedAt: at, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: qualityOf(f.accuracy), late: +now - +at > LATE_MS, receivedAt: now, motionState: f.motionState ?? null });
+    for (const s of owned) {
       const t = touched.get(String(s._id));
       const fx = { lat: f.lat, lng: f.lng, accuracy: f.accuracy };
       if (!t) touched.set(String(s._id), { newest: at, eventId: f.eventId, fix: fx, n: 1 });
