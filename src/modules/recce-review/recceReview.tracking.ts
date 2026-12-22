@@ -8,7 +8,7 @@ import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
 import { stageDecision, visibleProject } from './recceReview.approval';
 import { clientNameFor, EVENT_LABEL, getConfig, nameMap } from './recceReview.common';
-import { RecceSubmission } from './recceReview.model';
+import { ClientBoardDecision, RecceSubmission } from './recceReview.model';
 
 /**
  * Project Tracking (Client Servicing): one project's allocation mind map (vendors / in-house staff), shop-wise progress and the
@@ -30,6 +30,8 @@ export const trackingShopsQuery = z.object({
   // REFUSAL_APPROVED (additive filter value): shops whose latest refusal is approved. Those shops never match a recce status filter.
   status: z.enum(['all', ...TRACK_STATUSES, 'REFUSAL_APPROVED']).default('all'),
   approval: z.enum(['all', 'PENDING', 'APPROVED', 'REJECTED']).default('all'),
+  /** 2026-12-22: Approval view: team = shops with a board approved by Operations / CS, client = shops with a board the client approved. */
+  view: z.enum(['all', 'team', 'client']).default('all'),
   district: z.string().trim().max(80).optional(),
   q: z.string().trim().max(100).optional(),
   page: z.coerce.number().int().min(1).default(1),
@@ -65,11 +67,30 @@ async function load(projectId: Types.ObjectId) {
   return { sites, subBy: new Map(subs.map((s) => [String(s.site), s])) };
 }
 
+/** 2026-12-22: board units per shop: total, approved by the team (Operations / CS, unit status) and approved by the client. */
+async function boardCounts(projectId: Types.ObjectId) {
+  const [subs, client] = await Promise.all([
+    RecceSubmission.find({ project: projectId }).select('site mediaItems.units.status').lean<Row[]>().exec(),
+    ClientBoardDecision.aggregate<{ _id: Types.ObjectId; n: number }>([{ $match: { project: projectId, status: 'APPROVED' } }, { $group: { _id: '$site', n: { $sum: 1 } } }]),
+  ]);
+  const out = new Map<string, { total: number; team: number; client: number }>();
+  for (const s of subs) {
+    const units = (s.mediaItems ?? []).flatMap((m: Row) => m.units ?? []);
+    out.set(String(s.site), { total: units.length, team: units.filter((u: Row) => u.status === 'APPROVED').length, client: 0 });
+  }
+  for (const c of client) { const x = out.get(String(c._id)) ?? { total: 0, team: 0, client: 0 }; x.client = c.n; out.set(String(c._id), x); }
+  return out;
+}
+
 /* ------------------------------------------------ overview (header, cards, mind map) ------------------------------------------------ */
 
-export async function trackingOverview(actor: Actor, projectId: string) {
+export async function trackingOverview(actor: Actor, projectId: string, view: 'all' | 'team' | 'client' = 'all') {
   const project = await visibleProject(actor, projectId);
   const { sites, subBy } = await load(project._id);
+  // 2026-12-22: Approval view: the mind map (vendors / staff / branches) shows only shops with a board approved by the team or the client.
+  // The summary cards (counts) stay on every shop of the project.
+  const boards = view === 'all' ? null : await boardCounts(project._id);
+  const shown = boards ? sites.filter((s) => (boards.get(String(s._id))?.[view as 'team' | 'client'] ?? 0) > 0) : sites;
   const status = new Map(sites.map((s) => [String(s._id), trackStatus(s, subBy.get(String(s._id)))]));
   const tally = (list: Row[]) => {
     const b = { completed: 0, pending: 0, rejected: 0 };
@@ -78,7 +99,7 @@ export async function trackingOverview(actor: Actor, projectId: string) {
   };
 
   const groups = new Map<string, Row[]>();
-  for (const s of sites.filter((x) => x.channel)) {
+  for (const s of shown.filter((x) => x.channel)) {
     const k = `${s.channel}:${memberKey(s)}`;
     groups.set(k, [...(groups.get(k) ?? []), s]);
   }
@@ -112,11 +133,13 @@ export async function trackingOverview(actor: Actor, projectId: string) {
     },
     counts: {
       total: sites.length, vendor: vendorSites.length, inhouse: inhouseSites.length, notAllocated: sites.filter((s) => !s.channel).length,
-      vendors: vendors.filter((v) => v.id !== 'none').length, staff: staff.filter((v) => v.id !== 'none').length,
+      // Every shop of the project (not only the Approval view): distinct vendors / staff with shops.
+      vendors: new Set(vendorSites.filter((s) => s.vendor).map((s) => String(s.vendor))).size, staff: new Set(inhouseSites.filter((s) => s.assignedTo).map((s) => String(s.assignedTo))).size,
       completed: all.completed, pending: all.pending, rejected: all.rejected,
       percent: { vendor: pct(vendorSites.length, sites.length), inhouse: pct(inhouseSites.length, sites.length), completed: pct(all.completed, sites.length), pending: pct(all.pending, sites.length), rejected: pct(all.rejected, sites.length) },
     },
-    branches: { vendor: tally(vendorSites), inhouse: tally(inhouseSites) },
+    branches: { vendor: tally(shown.filter((s) => s.channel === 'VENDOR')), inhouse: tally(shown.filter((s) => s.channel === 'IN_HOUSE')) },
+    view,
     vendors, staff,
     activity: (await activityPage(project._id, 1, 6)).items,
   };
@@ -141,8 +164,11 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
   // rejected / pending one does not). Only read when a status filter is used; the page rows read their own below.
   const latestAll = q.status !== 'all' ? await latestRefusals(sites.map((s) => s._id)) : null;
   const refusedOf = (s: Row) => latestAll?.get(String(s._id))?.status === 'APPROVED';
+  const boards = await boardCounts(project._id);
   const list = sites.filter((s) => {
     const st = trackStatus(s, subBy.get(String(s._id)));
+    if (q.view === 'team' && !(boards.get(String(s._id))?.team)) return false;
+    if (q.view === 'client' && !(boards.get(String(s._id))?.client)) return false;
     if (q.channel !== 'all' && s.channel !== q.channel) return false;
     if (q.vendor && !(s.channel === 'VENDOR' && memberKey(s) === q.vendor)) return false;
     if (q.staff && !(s.channel === 'IN_HOUSE' && memberKey(s) === q.staff)) return false;
@@ -194,6 +220,8 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
       refusal: ref ? { id: String(ref._id), status: ref.status as string, reasonLabel: ref.reasonLabel as string } : null,
       // Additive: the latest refusal is approved, so the recce status (`status` kept unchanged for older consumers) is not the shop's state.
       refusalApproved: ref?.status === 'APPROVED',
+      // 2026-12-22: board units: total / team approved / client approved.
+      boards: boards.get(String(s._id)) ?? { total: 0, team: 0, client: 0 },
     };
   });
   const districts = [...new Set(sites.map((s) => s.district).filter(Boolean).map(String))].sort();

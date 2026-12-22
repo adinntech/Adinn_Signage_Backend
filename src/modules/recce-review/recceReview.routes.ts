@@ -141,7 +141,7 @@ recceReviewRouter.get('/approval/shops/:siteId', asyncHandler(async (req, res) =
 // Project Tracking (Client Servicing): allocation mind map, shop-wise progress and activity of one project (read-only).
 // Operations see every project (visibleProject → reviewProjectFilter).
 const trackers = requireRole('OPERATIONS', 'RECCE_COORDINATOR', 'CLIENT_SERVICING', 'SUPER_ADMIN');
-recceReviewRouter.get('/tracking/projects/:projectId', trackers, asyncHandler(async (req, res) => ok(res, await pt.trackingOverview(A(req), pa.projectParam.parse(req.params).projectId))));
+recceReviewRouter.get('/tracking/projects/:projectId', trackers, asyncHandler(async (req, res) => ok(res, await pt.trackingOverview(A(req), pa.projectParam.parse(req.params).projectId, pt.trackingShopsQuery.pick({ view: true }).parse(req.query).view))));
 recceReviewRouter.get('/tracking/projects/:projectId/shops', trackers, asyncHandler(async (req, res) => { const out = await pt.trackingShops(A(req), pa.projectParam.parse(req.params).projectId, pt.trackingShopsQuery.parse(req.query)); ok(res, out); }));
 recceReviewRouter.get('/tracking/projects/:projectId/activity', trackers, asyncHandler(async (req, res) => { const out = await pt.trackingActivity(A(req), pa.projectParam.parse(req.params).projectId, pt.activityQuery.parse(req.query)); ok(res, out.items, out.meta); }));
 // Exports (CS / OPS): PDF of every shop, Excel and PPT (Adinn / Lisha template) of fully approved shops.
