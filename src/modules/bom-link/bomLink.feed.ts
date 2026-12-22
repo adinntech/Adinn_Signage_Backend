@@ -6,7 +6,8 @@ import { ClientBoardDecision } from '../recce-review/recceReview.model';
 import { Client } from '../clients/client.model';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
-import { BOM_ROLES, bomCodeOf, boardTypeOf, inches, requireBom } from './bomLink.service';
+import { catalogLookup, mediaBom } from './bomLink.media';
+import { BOM_ROLES, bomCodeOf, inches, requireBom } from './bomLink.service';
 import { verifyFeedToken } from './bomLink.token';
 
 /**
@@ -64,15 +65,19 @@ export async function feedProjects(q?: string) {
  */
 export async function feedBoards(projectId: string) {
   const a = await clientApprovedBoards(readerOf(), projectId);
+  const lookup = await catalogLookup();
   const shops = a.shops.map((shop) => {
     let n = 0;
     const boards = shop.boards.map((b) => {
       n += 1;
       const size = b.measurement?.width && b.measurement?.height ? inches(b.measurement) : null;
+      const media = mediaBom(b.mediaType, b.side, lookup);
       return {
         ...b,
         bom: {
-          boardType: boardTypeOf(b.mediaType, b.side) ?? null,
+          boardType: media.boardType,
+          /** The catalog media record of this board and what BOM Studio can do with it (mapped / no BOM type / not developed yet). */
+          media,
           widthInches: size?.widthInches ?? null,
           heightInches: size?.heightInches ?? null,
           projectCode: bomCodeOf(a.project.code, shop.code, n),

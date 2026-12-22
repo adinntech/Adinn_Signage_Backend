@@ -176,7 +176,9 @@ describe('mapping helpers', () => {
   it('maps CRM media codes to BOM board types and builds BOM Project IDs within 40 characters', async () => {
     const { boardTypeOf, bomCodeOf } = await import('../src/modules/bom-link/bomLink.service');
     expect(boardTypeOf('GSB', 'Double side')).toBe('gsb_double');
-    expect(boardTypeOf('MDF_GSB_DS', '')).toBe('gsb_double');
+    // Only GSB single / double and NLB single are developed in BOM Studio (2026-12-22); MDF and NLB double side are not.
+    expect(boardTypeOf('MDF_GSB_DS', '')).toBeUndefined();
+    expect(boardTypeOf('NLB', 'Double side')).toBeUndefined();
     expect(boardTypeOf('GSB', '')).toBe('gsb_single');
     expect(boardTypeOf('NLB', '')).toBe('non_lit');
     expect(boardTypeOf('FLEX', '')).toBeUndefined();

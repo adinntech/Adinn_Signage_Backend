@@ -4,6 +4,7 @@ import type { Actor } from '../../common/query';
 import { clientApprovedBoards, INCH } from '../recce-review/recceReview.client';
 import { User } from '../users/user.model';
 import { BomBridgeSend } from './bomLink.model';
+import { catalogLookup, mediaBom, type CatalogLookup } from './bomLink.media';
 import { signSsoToken } from './bomLink.token';
 
 export const BOM_ROLES = ['BOM_ADMIN', 'BOM_OPERATIONS', 'BOM_INVENTORY'];
@@ -47,12 +48,8 @@ async function operationsSession(): Promise<string> {
 }
 
 /** BOM board type for a CRM media code; undefined = Production picks it in the Designer. */
-export function boardTypeOf(mediaType: string | null | undefined, side: string | null | undefined): string | undefined {
-  const code = String(mediaType ?? '').toUpperCase();
-  const double = /double/i.test(String(side ?? '')) || /_DS\b/.test(code);
-  if (code.includes('GSB')) return double ? 'gsb_double' : 'gsb_single';
-  if (/\bNLB\b|^NLB/.test(code)) return 'non_lit';
-  return undefined;
+export function boardTypeOf(mediaType: string | null | undefined, side: string | null | undefined, lookup?: CatalogLookup): string | undefined {
+  return mediaBom(mediaType, side, lookup).boardType ?? undefined;
 }
 
 const clean = (s: string) => s.replace(/[^A-Za-z0-9._/-]+/g, '-').replace(/^-+|-+$/g, '');
@@ -83,6 +80,7 @@ export async function sendApprovedBoards(actor: Actor, projectId: string) {
   const done = await BomBridgeSend.find({ project: projectId }).lean();
   const byKey = new Map(done.map((d) => [`${String(d.site)}#${d.key}`, d]));
   const results: SendResult[] = [];
+  const lookup = await catalogLookup();
   let token: string | null = null;
 
   for (const shop of approved.shops) {
@@ -100,7 +98,7 @@ export async function sendApprovedBoards(actor: Actor, projectId: string) {
         continue;
       }
       token ??= await operationsSession();
-      const boardType = boardTypeOf(b.mediaType, b.side);
+      const boardType = boardTypeOf(b.mediaType, b.side, lookup);
       const r = await bomCall<{ id?: string }>('/api/projects/import', {
         method: 'POST',
         token,

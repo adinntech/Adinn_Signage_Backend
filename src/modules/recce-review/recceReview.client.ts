@@ -54,6 +54,7 @@ async function buildClient(actor: Actor, projectId: string) {
         if (resized) counts.resized += 1;
         return {
           key: clientKey(u), label: u.unitId, mediaType: u.mediaType, boardName: u.boardName, side: u.side,
+          boardKey: u.boardKey, quantity: u.quantity,
           team, teamSqft: sqftOf(team), status, measurement: client, sqft: sqftOf(client), resized,
           history: (d?.history ?? []).map((h: Row) => ({ ...h, by: h.by ? String(h.by) : null })),
         };
@@ -79,7 +80,7 @@ export async function clientApprovedBoards(actor: Actor, projectId: string) {
         // The live decision that made it approved (approve or a new size), newest first.
         const last = [...u.history].reverse().find((h: Row) => !h.reverted && h.action !== 'REVERTED' && h.status === 'APPROVED');
         return {
-          key: u.key, label: u.label, mediaType: u.mediaType, boardName: u.boardName, side: u.side,
+          key: u.key, label: u.label, mediaType: u.mediaType, boardName: u.boardName, side: u.side, boardKey: u.boardKey, quantity: u.quantity,
           measurement: u.measurement, sqft: u.sqft, teamMeasurement: u.team, teamSqft: u.teamSqft, resized: u.resized,
           version: u.history.length, approvedBy: last?.byName || null, approvedByRole: last?.byRole || null, approvedAt: last?.at ?? null,
         };
