@@ -148,6 +148,7 @@ export async function autoEndSession(sessionId: Types.ObjectId, cutoff: Date, no
   await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: effective, endedBy: null, endKind: 'AUTO_END', endKey: `auto-end:${String(s._id)}`, endProcessedAt: now, autoEnd: { reason: 'DAILY_CUTOFF', businessDate: date, executionId, late: +now - +cutoff > env.START_REMINDER_GRACE_MINUTES * 60_000 }, endSummary: counts, assignedAtEnd: { count: mine.length, ids: mine.map((x) => x._id) }, endLocation: { unavailable: true, reason: 'AUTO_END', attemptedAt: now }, 'tracking.health': 'STOPPED' } });
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
   await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence invented)
+  await onSessionEndedRoute(String(s._id)); // last outstanding road-route batch (metadata only)
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'SESSION_AUTO_ENDED', title: 'Project session ended automatically', body: `Your session on ${project?.code ?? 'the project'} ended automatically at ${env.SESSION_AUTO_END_TIME} IST. Your saved recce progress is preserved.`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), dedupe: () => `auto-end:${String(s._id)}` });
   return 'ENDED' as const;
@@ -211,6 +212,7 @@ import { z } from 'zod';
 import { assertProjectAccess } from '../../common/project-access';
 import type { Actor } from '../../common/query';
 import { Vendor } from '../vendors/vendor.model';
+import { onSessionEndedRoute } from './road-route.state';
 
 export const monitorQuery = z.object({ date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((d) => !Number.isNaN(Date.parse(d)), 'Invalid date').optional() }).strict();
 

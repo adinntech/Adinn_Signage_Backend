@@ -89,6 +89,13 @@ const sessionSchema = new Schema(
           lastFixAt: Date,
           lastSyncAt: Date,
           lastFix: new Schema({ lat: Number, lng: Number, accuracy: Number }, { _id: false }),
+          /** Event id of `lastFix` (stable tie-breaker when two fixes carry the same capture time). */
+          lastFixEventId: String,
+          /**
+           * The phone (install id) that started this session, set once at Start while TRACKING_DEVICE_BOUND is on and never rebound.
+           * Only that phone moves lastFix / route / manual capture. Null = a session from before binding: the older behaviour applies.
+           */
+          boundDeviceId: { type: String, default: null },
           failure: new Schema({ reason: String, at: Date }, { _id: false }),
           fixCount: { type: Number, default: 0 },
           longRunningAlertedAt: Date,
@@ -131,6 +138,8 @@ intentSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 30 * 24 * 3600 });
 export const UploadIntent = model('UploadIntent', intentSchema);
 
 export const FIX_SOURCES = ['START', 'PERIODIC', 'END', 'ON_DEMAND'] as const;
+/** Optional phone-reported motion state of a periodic reading (informational; never changes how the reading is used). */
+export const MOTION_STATES = ['INITIALIZING', 'MOVING', 'STATIONARY_CANDIDATE', 'STATIONARY', 'UNKNOWN'] as const;
 export const FAULT_REASONS = ['GPS_DISABLED', 'PERMISSION_DENIED', 'TIMEOUT', 'POOR_ACCURACY', 'SERVICE_INTERRUPTED', 'UNKNOWN'] as const;
 
 /**
@@ -152,6 +161,13 @@ const fixSchema = new Schema(
     /** Sessions the server accepted (never raw client input). */
     sessions: { type: [Schema.Types.ObjectId], default: [] },
     projects: { type: [Schema.Types.ObjectId], default: [] },
+    /**
+     * Sessions the phone named but that are bound to ANOTHER phone (device binding): the reading is kept as raw history only and is
+     * never part of those sessions (no live location, route or office event). Audit / diagnostics only.
+     */
+    otherDeviceSessions: { type: [Schema.Types.ObjectId], default: undefined },
+    /** Motion state the phone reported with the reading (device data, informational; null = not reported). */
+    motionState: { type: String, default: null },
     verification: { type: String, enum: ['ACCEPTED', 'ACCEPTED_LATE', 'CLOCK_SUSPECT', 'OTHER_DEVICE'], default: 'ACCEPTED' },
     /** Phone's monotonic clock reading (device data, informational: used to spot a changed clock). */
     elapsedMs: { type: Number, default: null },
@@ -266,6 +282,8 @@ const captureSchema = new Schema(
     expiresAt: { type: Date, required: true },
     status: { type: String, enum: CAPTURE_STATUSES, default: 'PENDING' },
     deviceId: { type: String, default: null },
+    /** true: `deviceId` was fixed at creation from the session's bound phone; no other phone may claim or answer it. */
+    deviceBound: { type: Boolean, default: false },
     deliveredAt: { type: Date, default: null },
     failure: { type: String, enum: [...CAPTURE_FAILURES, null], default: null },
     failedAt: { type: Date, default: null },

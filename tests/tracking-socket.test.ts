@@ -251,7 +251,9 @@ describe('/tracking socket: Current Location delivery and state machine', () => 
     expect(await LocationFix.exists({ eventId: `ondemand:${id}` })).toBeTruthy();
     const g = gps.find((x) => x.eventId === `ondemand:${id}`)!;
     expect(g).toMatchObject({ v: 1, projectId, sessionIds: [s], source: 'ON_DEMAND', person: { id: uid.EXEC }, accuracy: 18, sync: 'ON_TIME' });
-    expect(Object.keys(g).sort()).toEqual(['accuracy', 'capturedAt', 'eventId', 'lat', 'lng', 'person', 'projectId', 'quality', 'sessionIds', 'source', 'sync', 'v']);
+    // Exact key set (Phase 1 added receivedAt, motionState, accuracyClass; still no device id, token or account data).
+    expect(Object.keys(g).sort()).toEqual(['accuracy', 'accuracyClass', 'capturedAt', 'eventId', 'lat', 'lng', 'motionState', 'person', 'projectId', 'quality', 'receivedAt', 'sessionIds', 'source', 'sync', 'v']);
+    expect(g).toMatchObject({ accuracyClass: 'VALID', motionState: null });
     await until(() => statuses.some((x) => x.request.status === 'SYNCED'));
     expect(statuses.map((x) => x.request.status)).toEqual(['PENDING', 'RECEIVED', 'CAPTURING', 'SYNCED']);
     expect(gpsOnPhone).toHaveLength(0); // a phone never receives GPS

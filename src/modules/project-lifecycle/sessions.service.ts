@@ -17,7 +17,9 @@ import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert } from './lifecycle.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
+import { trustedFixes, trustedLast, type TrustSession } from './trusted';
 import { buildRoadRoute, planSummary, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
+import { eligibleRoutePoints, onSessionEndedRoute, routeStateOf, trackedRoadBuild } from './road-route.state';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
 
@@ -102,7 +104,7 @@ export async function listSessions(actor: Actor, projectId: string, q: z.infer<t
   const page = sessions.slice((q.page - 1) * q.limit, q.page * q.limit);
   const who = await people(sessions);
   const current = await currentShopCounts(projectId, [...new Set(sessions.map((s) => String(s.assignee)))]);
-  const dist = await distances(page.map((s) => s._id));
+  const dist = await distances(page);
   const items = page.map((s) => itemOf(s, who, current, dist, now, from, to));
   // Everyone with shops or sessions on the project (so the Person dropdown also lists people who have not started yet).
   const assigned = await Site.find({ project: oid(projectId), deletedAt: null, assignedTo: { $ne: null } }).select('assignedTo channel').lean();
@@ -118,11 +120,12 @@ async function currentShopCounts(projectId: string, userIds: string[]) {
   return new Map(rows.map((r) => [String(r._id), r.n as number]));
 }
 
-async function distances(sessionIds: Types.ObjectId[]) {
+async function distances(list: (TrustSession & { _id: Types.ObjectId })[]) {
   const out = new Map<string, number>();
-  if (!sessionIds.length) return out;
-  const fixes = await LocationFix.find({ sessions: { $in: sessionIds }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean();
-  for (const id of sessionIds) out.set(String(id), routeOf(fixes.filter((f) => f.sessions.some((x) => String(x) === String(id)))).distanceM);
+  if (!list.length) return out;
+  const fixes = await LocationFix.find({ sessions: { $in: list.map((s) => s._id) }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions deviceId verification source eventId').sort({ capturedAt: 1 }).lean();
+  // Trusted readings only (the session's own phone): another phone's readings never add distance.
+  for (const s of list) out.set(String(s._id), routeOf(trustedFixes(s, fixes.filter((f) => f.sessions.some((x) => String(x) === String(s._id)))).fixes).distanceM);
   return out;
 }
 
@@ -157,7 +160,7 @@ export async function exportSessions(actor: Actor, projectId: string, q: z.infer
   const { project, sessions, from, to, now } = await matching(actor, projectId, q);
   const who = await people(sessions);
   const current = await currentShopCounts(projectId, [...new Set(sessions.map((s) => String(s.assignee)))]);
-  const dist = await distances(sessions.map((s) => s._id));
+  const dist = await distances(sessions);
   const wb = new ExcelJS.Workbook();
   const ws = wb.addWorksheet('Recce Sessions');
   const stamp = new Date();
@@ -200,8 +203,9 @@ function sample<T>(list: T[], max: number) {
 export async function sessionRoute(actor: Actor, projectId: string, sessionId: string) {
   const s = await sessionOf(actor, projectId, sessionId);
   // Only fixes the server attached to THIS session (never another session's or project's).
-  const fixes = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt source verification').sort({ capturedAt: 1 }).lean();
-  const r = routeOf(fixes);
+  const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt deviceId verification source eventId').sort({ capturedAt: 1 }).lean();
+  const trust = trustedFixes(s, raw);
+  const r = routeOf(trust.fixes);
   const now = new Date();
   return {
     sessionId: String(s._id), status: s.endedAt ? 'ENDED' : 'ACTIVE', startedAt: s.startedAt, endedAt: s.endedAt ?? null,
@@ -211,6 +215,8 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
     sessionDurationMs: fullMs(s, now),
     latestAccepted: r.points.length ? { at: r.points[r.points.length - 1]!.capturedAt, lat: r.points[r.points.length - 1]!.lat, lng: r.points[r.points.length - 1]!.lng, accuracy: r.points[r.points.length - 1]!.accuracy } : null,
     totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
+    // Additive: readings kept as raw history only (another phone of the same login) and whether the owning phone is unknown.
+    otherDevicePoints: trust.excluded, ownershipReview: trust.ownershipReview,
     // Additive, derived (never stored): stationary episodes, travel / stationary / unknown intervals and the cleaned path to draw.
     analysis: analysisOf(timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null }), MAX_ROUTE_POINTS),
     distanceNote: `Estimated from GPS samples (straight lines between accepted points), not road distance. Points less accurate than ${r.rules.maxAccuracyM} m, repeated readings and jumps faster than ${r.rules.maxSpeedKmh} km/h are left out; missing intervals are not filled in.`,
@@ -222,9 +228,9 @@ const roadOff = () => env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_
 
 /** Recorded points and routing rule of ONE session (always the whole session: a day scope is applied later, pair by pair). Reads only. */
 async function roadInputs(s: Awaited<ReturnType<typeof sessionOf>>) {
-  const fixes = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt').sort({ capturedAt: 1 }).lean();
-  // The cleaned path (stationary jitter collapsed to one place, single outliers left out): no request is spent on GPS noise.
-  const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
+  // Same eligibility as the batch trigger (`eligibleRoutePoints`: owner rule + route rules), then the cleaned path (stationary jitter
+  // collapsed to one place, single outliers left out): no request is spent on GPS noise.
+  const pts = timelineOf((await eligibleRoutePoints(s)).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
   const first = pts[0], last = pts[pts.length - 1];
   const grace = 5 * 60_000;
   const journeys = first && last
@@ -275,7 +281,12 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
   const { pts, rule, journeys, bikeBasis } = await roadInputs(s);
   const last = pts[pts.length - 1];
   const key = `${String(s._id)}|${day ?? 'ALL'}|${pts.length}|${last ? +last.capturedAt : 0}`;
-  const r = await buildRoadRoute(key, pts, ROAD_MODE, rule, day);
+  const first = pts[0];
+  // Metadata record + route-state events around the build (no Google content stored or emitted); the same running build is shared.
+  const t = await trackedRoadBuild(key, { projectId: String(s.project), sessionId: String(s._id), personId: String(s.assignee), scope: day ?? 'ALL', fromAt: first?.capturedAt ?? null, toAt: last?.capturedAt ?? null, inputPoints: pts.length },
+    () => buildRoadRoute(key, pts, ROAD_MODE, rule, day));
+  const r = t.build;
+  const sid = String(s._id);
   const count = (k: string) => r.segments.filter((x) => x.kind === k).length;
   const notBike = r.segments.filter((x) => x.reason === 'NOT_BIKE_JOURNEY').length;
   const byBasis = (k: string) => r.segments.filter((x) => x.kind === 'ROAD' && x.basis === k).length;
@@ -285,7 +296,9 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
   const gapMs = r.gaps.reduce((n, g) => n + (+g.toAt - +g.fromAt), 0);
   return {
     ...base,
-    segments: r.segments, gaps: r.gaps,
+    // Additive: a deterministic segment id (session + recorded pair times) and its display state (CONFIRMED / PENDING / FAILED / UNAVAILABLE / STATIONARY).
+    segments: r.segments.map((x) => ({ ...x, segmentId: `${sid}:${+x.fromAt}:${+x.toAt}` })), gaps: r.gaps,
+    routeState: { requestId: t.requestId, status: t.status, failureReason: r.issueCode, retryCount: r.retries, coveredTo: last?.capturedAt ?? null, builtAt: t.builtAt },
     roadDistanceM: r.segments.reduce((n, x) => n + (x.kind === 'ROAD' ? x.roadM ?? 0 : 0), 0),
     coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), notBike, roadByBasis: { JOURNEY: byBasis('JOURNEY'), DECLARED_MODE: byBasis('DECLARED_MODE'), ASSUMED: byBasis('ASSUMED'), PUBLIC_TRANSPORT_ESTIMATE: byBasis('PUBLIC_TRANSPORT_ESTIMATE') },
       // Routed share of the MOVING intervals; unrouted distance is the straight sampled distance of unresolved pairs (kept out of the road total).
@@ -294,6 +307,12 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
     bikeJourneys: journeys.length, bikeBasis, usage: roadUsage(),
     issue: r.issue,
   };
+}
+
+/** Route state of one session (REST recovery after a socket reconnect). Same access rule as the road route. */
+export async function sessionRoadState(actor: Actor, projectId: string, sessionId: string) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  return routeStateOf(String(s._id));
 }
 
 /** The timeline with its drawn path thinned to max points (episodes, intervals and the summary always come from every accepted point). */
@@ -352,7 +371,8 @@ export async function sessionVisits(actor: Actor, projectId: string, sessionId: 
   }
   const sites = await Site.find({ _id: { $in: [...new Set(visits.map((v) => v.siteId))].map(oid) } }).select('siteCode shopName dealerName lat lng').lean();
   const siteBy = new Map(sites.map((x) => [String(x._id), x]));
-  const fixes = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng capturedAt').sort({ capturedAt: 1 }).lean();
+  // GPS evidence near a shop comes only from the session's own phone.
+  const fixes = trustedFixes(s, await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng capturedAt deviceId verification source eventId').sort({ capturedAt: 1 }).lean()).fixes;
   return {
     sessionId: String(s._id),
     source,
@@ -406,13 +426,16 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
   const shopRow = shopId && Types.ObjectId.isValid(shopId) ? await Site.findOne({ _id: shopId, project: oid(projectId), deletedAt: null }).select('lat lng siteCode').lean() : null;
   const sessIds = picked.map((s) => s._id);
   // One query for every person's accepted fixes (route distance + stationary): bounded to the picked sessions.
-  const fixes = sessIds.length ? await LocationFix.find({ sessions: { $in: sessIds }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions').sort({ capturedAt: 1 }).lean() : [];
+  const fixes = sessIds.length ? await LocationFix.find({ sessions: { $in: sessIds }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions deviceId verification source eventId').sort({ capturedAt: 1 }).lean() : [];
   const persons = picked.map((s) => {
-    const last = s.tracking?.lastFix;
-    const at = s.tracking?.lastFixAt ?? null;
+    const all = fixes.filter((f) => f.sessions.some((x) => String(x) === String(s._id)));
+    const trust = trustedFixes(s, all);
+    // The stored last fix of an older session may be another phone's reading: then the newest trusted reading is shown instead.
+    const fixed = trustedLast(s.tracking?.lastFixAt, all, trust.fixes);
+    const last = fixed === undefined ? s.tracking?.lastFix : fixed;
+    const at = fixed === undefined ? (s.tracking?.lastFixAt ?? null) : (fixed?.at ?? null);
     const stale = !at || +now - +at > env.TRACKING_ALERT_MINUTES * 60_000;
-    const mine = fixes.filter((f) => f.sessions.some((x) => String(x) === String(s._id)));
-    const route = routeOf(mine);
+    const route = routeOf(trust.fixes);
     const st = stationaryOf(route.points, { now, active: !s.endedAt });
     const label = s.endedAt ? 'Last known location — Session ended' : s.tracking?.health === 'INTERRUPTED' ? 'Last known location — Tracking interrupted' : stale ? 'Last known location — Not recent' : 'Current location';
     const hasShop = shopRow?.lat != null && shopRow?.lng != null;
@@ -424,6 +447,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
       locationAvailable: last?.lat != null,
       distanceTravelledM: Math.round(route.distanceM),
       acceptedPoints: route.points.length,
+      otherDevicePoints: trust.excluded, ownershipReview: trust.ownershipReview,
       stationary: { status: st.status, durationMs: st.current?.durationMs ?? 0, since: st.current?.since ?? null, radiusM: st.radiusM },
       distanceToShop: shopId ? (!shopRow ? { available: false, reason: 'SHOP_NOT_FOUND' } : !hasShop ? { available: false, reason: 'SHOP_LOCATION_UNAVAILABLE' } : last?.lat == null ? { available: false, reason: 'PERSON_LOCATION_UNAVAILABLE' } : { available: true, metres: Math.round(metres({ lat: last.lat, lng: last.lng }, { lat: shopRow!.lat!, lng: shopRow!.lng! })), basedOn: at, stale, straightLine: true }) : undefined,
     };
@@ -500,7 +524,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
   const seen = new Map<string, number>();
   for (const s of starts) { const k = `${s.assignee}:${s.channel}`; const n = (seen.get(k) ?? 0) + 1; seen.set(k, n); number.set(String(s._id), n); }
   const ids = sessions.map((s) => s._id);
-  const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt source sessions quality').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
+  const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt sessions quality deviceId verification source eventId').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
   const fixesTruncated = fixes.length >= MAX_OVERALL_FIXES;
   const manual = await manualPoints(ids);
   const bySession = new Map<string, typeof fixes>();
@@ -508,10 +532,13 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
   const alerts = ids.length ? await TrackingAlert.find({ session: { $in: ids } }).select('session type reason openedAt resolvedAt').lean() : [];
   const items = sessions.map((s) => {
     const mine = bySession.get(String(s._id)) ?? [];
-    const r = routeOf(mine);
+    const trust = trustedFixes(s, mine);
+    const r = routeOf(trust.fixes);
     const st = stationaryOf(r.points, { now, active: !s.endedAt });
     const p = who.get(String(s.assignee));
-    const lastAt = s.tracking?.lastFixAt ?? null;
+    const fixed = trustedLast(s.tracking?.lastFixAt, mine, trust.fixes);
+    const lastFix = fixed === undefined ? s.tracking?.lastFix : fixed;
+    const lastAt = fixed === undefined ? (s.tracking?.lastFixAt ?? null) : (fixed?.at ?? null);
     const stale = !s.endedAt && (!lastAt || +now - +lastAt > env.TRACKING_ALERT_MINUTES * 60_000);
     return {
       id: String(s._id), number: number.get(String(s._id)) ?? null,
@@ -525,7 +552,9 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       analysis: analysisOf(timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null }), MAX_POINTS_PER_SESSION),
       manualPoints: manual.get(String(s._id)) ?? [],
       points: sample(r.points, MAX_POINTS_PER_SESSION).map((x) => ({ at: x.capturedAt, lat: x.lat, lng: x.lng, accuracy: x.accuracy, source: x.source, legM: Math.round(x.legM), quality: x.quality ?? null, sync: +x.receivedAt - +x.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME' })),
-      lastLocation: s.tracking?.lastFix?.lat != null ? { lat: s.tracking.lastFix.lat, lng: s.tracking.lastFix.lng, accuracy: s.tracking.lastFix.accuracy, at: lastAt, stale, live: !stale && !s.endedAt } : null,
+      lastLocation: lastFix?.lat != null ? { lat: lastFix.lat, lng: lastFix.lng, accuracy: lastFix.accuracy!, at: lastAt, stale, live: !stale && !s.endedAt } : null,
+      // Additive: readings of another phone kept as raw history only; true = the owning phone could not be established (screen warns).
+      otherDevicePoints: trust.excluded, ownershipReview: trust.ownershipReview,
       tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },
       alerts: alerts.filter((a) => String(a.session) === String(s._id)).map((a) => ({ type: a.type, reason: a.reason, openedAt: a.openedAt, resolvedAt: a.resolvedAt ?? null, status: a.resolvedAt ? 'RESOLVED' : 'OPEN' })),
     };
@@ -572,6 +601,7 @@ export async function forceEnd(actor: Actor, projectId: string, sessionId: strin
   await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: now, endedBy: oid(actor.id), endKind: 'FORCE_END', forcedBy: oid(actor.id), forceReason: input.reason, endKey: input.idempotencyKey ?? `force-${String(s._id)}`, assignedAtEnd: { count: ev.length, ids: ev.map((x) => x._id) }, endLocation: { unavailable: true, reason: 'FORCE_ENDED', attemptedAt: now }, 'tracking.health': 'STOPPED' } });
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
   await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence is invented)
+  await onSessionEndedRoute(String(s._id));
   await recordAudit({ actor, action: 'PROJECT_FORCE_ENDED', entity: 'ProjectLifecycle', entityId: String(rec._id), project: s.project, reason: input.reason }).catch(() => undefined);
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'ACTIVITY', title: 'Project session ended by Operations', body: `Recce Operations ended your session on ${project?.code ?? 'the project'}. Reason: ${input.reason}`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), actorId: actor.id, dedupe: () => `force-end:${String(s._id)}` });

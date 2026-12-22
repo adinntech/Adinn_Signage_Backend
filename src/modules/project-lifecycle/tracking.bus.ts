@@ -1,4 +1,5 @@
 import type { Namespace } from 'socket.io';
+import { env } from '../../config/env';
 
 /**
  * Outgoing side of the `/tracking` Socket.IO namespace, kept apart from the socket handlers so services can emit without importing them.
@@ -23,6 +24,8 @@ export const EVENTS = {
   captureStatus: 'tracking:capture-status',
   /** server -> office: a GPS reading was STORED (never sent before the database write). */
   gpsPersisted: 'tracking:gps-persisted',
+  /** server -> office: a road-route request / outstanding segment changed state (PENDING / COMPLETED / FAILED), after the database write. */
+  routeState: 'tracking:route-state',
 } as const;
 
 export function emitToDevice(userId: string, deviceId: string | null, event: string, payload: unknown) {
@@ -36,11 +39,40 @@ export function dropGrantSockets(grantIds: string[]) {
   for (const g of grantIds) nsp?.in(grantRoom(g)).disconnectSockets(true);
 }
 
-export type PersistedFix = { eventId: string; projectId: string; sessionIds: string[]; userId: string; source: string; capturedAt: Date; lat: number; lng: number; accuracy: number; quality: string | null; late: boolean };
-/** Versioned payload: only what the map needs (no device id, token or account data). */
+/**
+ * Display class of a reading's reported accuracy (approved thresholds): <= GPS_QUALITY_ACCEPTABLE_M (50 m) VALID, <= ROUTE_MAX_ACCURACY_M
+ * (200 m) LOW_ACCURACY, above it UNTRUSTED_FOR_ROUTE. A label for the map only; storage and route rules are unchanged.
+ */
+export function accuracyClassOf(accuracy: number): 'VALID' | 'LOW_ACCURACY' | 'UNTRUSTED_FOR_ROUTE' {
+  return accuracy <= env.GPS_QUALITY_ACCEPTABLE_M ? 'VALID' : accuracy <= env.ROUTE_MAX_ACCURACY_M ? 'LOW_ACCURACY' : 'UNTRUSTED_FOR_ROUTE';
+}
+
+export type PersistedFix = { eventId: string; projectId: string; sessionIds: string[]; userId: string; source: string; capturedAt: Date; lat: number; lng: number; accuracy: number; quality: string | null; late: boolean; receivedAt?: Date; motionState?: string | null };
+/**
+ * Versioned payload: only what the map needs (no device id, token or account data). `receivedAt`, `motionState` and `accuracyClass` are
+ * additive (v stays 1; older listeners ignore them). Callers emit only after the database write and only with sessions the reading
+ * really belongs to (device binding is applied before this is called).
+ */
 export function emitPersisted(f: PersistedFix) {
   emitToProject(f.projectId, EVENTS.gpsPersisted, {
     v: 1, eventId: f.eventId, projectId: f.projectId, sessionIds: f.sessionIds, person: { id: f.userId }, source: f.source,
     capturedAt: f.capturedAt, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: f.quality, sync: f.late ? 'DELAYED' : 'ON_TIME',
+    receivedAt: f.receivedAt ?? null, motionState: f.motionState ?? null, accuracyClass: accuracyClassOf(f.accuracy),
   });
+}
+
+export type RouteStatePayload = {
+  requestId: string; projectId: string; sessionId: string; personId: string; trigger: string; scope: string; status: string;
+  fromAt: Date | null; toAt: Date | null; inputPoints: number; retryCount: number; roadSegments: number; pendingSegments: number; failedSegments: number;
+  failureReason: string | null; resolvedBy: string | null; at: Date;
+  /** Additive (Phase 2.1): a batch of late (offline) readings inside an already batched range. */
+  late?: boolean;
+};
+/**
+ * Route state of one session (versioned). Ids, times, counts and a failure code only: no coordinates, no road geometry, no device id, no
+ * key. Sent to the project room only (joined after the REST project-scope check), so another project's screen never receives it; the
+ * screen keeps it only for a session it shows. `requestId` + `status` identify the event (dedupe); `at` orders events of one request.
+ */
+export function emitRouteState(p: RouteStatePayload) {
+  emitToProject(p.projectId, EVENTS.routeState, { v: 1, ...p });
 }
