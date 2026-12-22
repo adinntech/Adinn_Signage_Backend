@@ -68,17 +68,28 @@ async function load(projectId: Types.ObjectId) {
 }
 
 /** 2026-12-22: board units per shop: total, approved by the team (Operations / CS, unit status) and approved by the client. */
+type BoardCount = { total: number; team: number; client: number; rework: number; review: number };
+/**
+ * 2026-12-22: board-level buckets of one shop (a shop can be pending AND rework when its boards differ). Completed = every board
+ * approved; rework = any board in rework / rejected; pending = any board not decided yet. No boards yet: the shop status decides.
+ */
+export function shopBuckets(st: TrackStatus, b: BoardCount | undefined) {
+  if (!b?.total) { const k = bucketOf(st); return { completed: k === 'completed', pending: k === 'pending', rejected: k === 'rejected' }; }
+  return { completed: b.team === b.total, pending: b.total - b.team - b.rework > 0, rejected: b.rework > 0 };
+}
+
 async function boardCounts(projectId: Types.ObjectId) {
   const [subs, client] = await Promise.all([
     RecceSubmission.find({ project: projectId }).select('site mediaItems.units.status').lean<Row[]>().exec(),
     ClientBoardDecision.aggregate<{ _id: Types.ObjectId; n: number }>([{ $match: { project: projectId, status: 'APPROVED' } }, { $group: { _id: '$site', n: { $sum: 1 } } }]),
   ]);
-  const out = new Map<string, { total: number; team: number; client: number }>();
+  const out = new Map<string, BoardCount>();
   for (const s of subs) {
     const units = (s.mediaItems ?? []).flatMap((m: Row) => m.units ?? []);
-    out.set(String(s.site), { total: units.length, team: units.filter((u: Row) => u.status === 'APPROVED').length, client: 0 });
+    const n = (list: string[]) => units.filter((u: Row) => list.includes(u.status)).length;
+    out.set(String(s.site), { total: units.length, team: n(['APPROVED']), client: 0, rework: n(['REWORK', 'REJECTED']), review: n(['SUBMITTED', 'UNDER_REVIEW']) });
   }
-  for (const c of client) { const x = out.get(String(c._id)) ?? { total: 0, team: 0, client: 0 }; x.client = c.n; out.set(String(c._id), x); }
+  for (const c of client) { const x = out.get(String(c._id)) ?? { total: 0, team: 0, client: 0, rework: 0, review: 0 }; x.client = c.n; out.set(String(c._id), x); }
   return out;
 }
 
@@ -89,12 +100,15 @@ export async function trackingOverview(actor: Actor, projectId: string, view: 'a
   const { sites, subBy } = await load(project._id);
   // 2026-12-22: Approval view: the mind map (vendors / staff / branches) shows only shops with a board approved by the team or the client.
   // The summary cards (counts) stay on every shop of the project.
-  const boards = view === 'all' ? null : await boardCounts(project._id);
-  const shown = boards ? sites.filter((s) => (boards.get(String(s._id))?.[view as 'team' | 'client'] ?? 0) > 0) : sites;
+  const boards = await boardCounts(project._id);
+  const shown = view !== 'all' ? sites.filter((s) => (boards.get(String(s._id))?.[view as 'team' | 'client'] ?? 0) > 0) : sites;
   const status = new Map(sites.map((s) => [String(s._id), trackStatus(s, subBy.get(String(s._id)))]));
-  const tally = (list: Row[]) => {
+  const tally = (list: Row[], byBoard = true) => {
     const b = { completed: 0, pending: 0, rejected: 0 };
-    for (const s of list) b[bucketOf(status.get(String(s._id))!)]++;
+    // Board-level (mind map members / branches): a shop counts in every bucket one of its boards is in (see shopBuckets).
+    // The project summary cards (byBoard = false) keep one bucket per shop, so their percentages add up.
+    if (!byBoard) { for (const s of list) b[bucketOf(status.get(String(s._id))!)]++; return { assigned: list.length, ...b, percent: pct(b.completed, list.length) }; }
+    for (const s of list) { const x = shopBuckets(status.get(String(s._id))!, boards.get(String(s._id))); if (x.completed) b.completed++; if (x.pending) b.pending++; if (x.rejected) b.rejected++; }
     return { assigned: list.length, ...b, percent: pct(b.completed, list.length) };
   };
 
@@ -120,7 +134,7 @@ export async function trackingOverview(actor: Actor, projectId: string, view: 'a
 
   const vendors = members('VENDOR');
   const staff = members('IN_HOUSE');
-  const all = tally(sites);
+  const all = tally(sites, false);
   const vendorSites = sites.filter((s) => s.channel === 'VENDOR');
   const inhouseSites = sites.filter((s) => s.channel === 'IN_HOUSE');
   const lastSubmit = [...subBy.values()].reduce((m: number, s: Row) => Math.max(m, s.submittedAt ? new Date(s.submittedAt).getTime() : 0), 0);
@@ -221,7 +235,7 @@ export async function trackingShops(actor: Actor, projectId: string, q: z.infer<
       // Additive: the latest refusal is approved, so the recce status (`status` kept unchanged for older consumers) is not the shop's state.
       refusalApproved: ref?.status === 'APPROVED',
       // 2026-12-22: board units: total / team approved / client approved.
-      boards: boards.get(String(s._id)) ?? { total: 0, team: 0, client: 0 },
+      boards: boards.get(String(s._id)) ?? { total: 0, team: 0, client: 0, rework: 0, review: 0 },
     };
   });
   const districts = [...new Set(sites.map((s) => s.district).filter(Boolean).map(String))].sort();
