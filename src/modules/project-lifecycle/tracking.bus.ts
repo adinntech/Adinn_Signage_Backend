@@ -65,6 +65,8 @@ export type RouteStatePayload = {
   requestId: string; projectId: string; sessionId: string; personId: string; trigger: string; scope: string; status: string;
   fromAt: Date | null; toAt: Date | null; inputPoints: number; retryCount: number; roadSegments: number; pendingSegments: number; failedSegments: number;
   failureReason: string | null; resolvedBy: string | null; at: Date;
+  /** Additive (Phase 2.1): a batch of late (offline) readings inside an already batched range. */
+  late?: boolean;
 };
 /**
  * Route state of one session (versioned). Ids, times, counts and a failure code only: no coordinates, no road geometry, no device id, no

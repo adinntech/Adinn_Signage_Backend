@@ -19,7 +19,7 @@ import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
 import { trustedFixes, trustedLast, type TrustSession } from './trusted';
 import { buildRoadRoute, planSummary, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
-import { onSessionEndedRoute, routeStateOf, trackedRoadBuild } from './road-route.state';
+import { eligibleRoutePoints, onSessionEndedRoute, routeStateOf, trackedRoadBuild } from './road-route.state';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
 
@@ -228,9 +228,9 @@ const roadOff = () => env.TRACKING_ROAD_ROUTE === 'OFF' || !env.GOOGLE_MAPS_API_
 
 /** Recorded points and routing rule of ONE session (always the whole session: a day scope is applied later, pair by pair). Reads only. */
 async function roadInputs(s: Awaited<ReturnType<typeof sessionOf>>) {
-  const fixes = trustedFixes(s, await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt deviceId verification source eventId').sort({ capturedAt: 1 }).lean()).fixes;
-  // The cleaned path (stationary jitter collapsed to one place, single outliers left out): no request is spent on GPS noise.
-  const pts = timelineOf(routeOf(fixes).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
+  // Same eligibility as the batch trigger (`eligibleRoutePoints`: owner rule + route rules), then the cleaned path (stationary jitter
+  // collapsed to one place, single outliers left out): no request is spent on GPS noise.
+  const pts = timelineOf((await eligibleRoutePoints(s)).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
   const first = pts[0], last = pts[pts.length - 1];
   const grace = 5 * 60_000;
   const journeys = first && last
@@ -298,7 +298,7 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
     ...base,
     // Additive: a deterministic segment id (session + recorded pair times) and its display state (CONFIRMED / PENDING / FAILED / UNAVAILABLE / STATIONARY).
     segments: r.segments.map((x) => ({ ...x, segmentId: `${sid}:${+x.fromAt}:${+x.toAt}` })), gaps: r.gaps,
-    routeState: { requestId: t.requestId, status: t.status, failureReason: r.issueCode, retryCount: r.retries, coveredTo: last?.capturedAt ?? null },
+    routeState: { requestId: t.requestId, status: t.status, failureReason: r.issueCode, retryCount: r.retries, coveredTo: last?.capturedAt ?? null, builtAt: t.builtAt },
     roadDistanceM: r.segments.reduce((n, x) => n + (x.kind === 'ROAD' ? x.roadM ?? 0 : 0), 0),
     coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), notBike, roadByBasis: { JOURNEY: byBasis('JOURNEY'), DECLARED_MODE: byBasis('DECLARED_MODE'), ASSUMED: byBasis('ASSUMED'), PUBLIC_TRANSPORT_ESTIMATE: byBasis('PUBLIC_TRANSPORT_ESTIMATE') },
       // Routed share of the MOVING intervals; unrouted distance is the straight sampled distance of unresolved pairs (kept out of the road total).

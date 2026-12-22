@@ -40,6 +40,8 @@ const roadRouteRequestSchema = new Schema(
     failedSegments: { type: Number, default: 0 },
     /** A code only (QUOTA_EXCEEDED, TIMEOUT, NETWORK, SERVICE_UNAVAILABLE, SERVICE_REJECTED, DAILY_BUDGET_REACHED, SERVICE_FAILED, INTERRUPTED). */
     failureReason: { type: String, default: null },
+    /** BATCH opened by readings that arrived after their range was already batched (offline upload). */
+    late: { type: Boolean, default: false },
     /** BATCH / SESSION_END: the VIEW build that settled it. */
     resolvedBy: { type: String, default: null },
     createdAt: { type: Date, default: Date.now },

@@ -1,6 +1,8 @@
 import { Types } from 'mongoose';
 import { env } from '../../config/env';
 import { LocationFix, ProjectWorkSession } from './lifecycle.model';
+import { routeOf } from './tracking.service';
+import { trustedFixes } from './trusted';
 import { segmentState, type RoadBuild } from './road-route';
 import { RoadRouteRequest, type RouteRequestStatus, type RouteRequestTrigger } from './road-route.model';
 import { emitRouteState } from './tracking.bus';
@@ -17,7 +19,7 @@ export const VIEW_STALE_MS = 5 * 60_000;
 type Doc = {
   requestId: string; project: unknown; session: unknown; person: unknown; trigger: string; scope: string; status: string;
   fromAt?: Date | null; toAt?: Date | null; inputPoints?: number; retryCount?: number; roadSegments?: number; pendingSegments?: number; failedSegments?: number;
-  failureReason?: string | null; resolvedBy?: string | null; createdAt: Date; completedAt?: Date | null; requests?: number; windows?: number;
+  failureReason?: string | null; resolvedBy?: string | null; createdAt: Date; completedAt?: Date | null; requests?: number; windows?: number; late?: boolean;
 };
 
 /** Public view of a record (REST and socket share it). A VIEW record left PENDING by a restart reads as FAILED / INTERRUPTED. */
@@ -28,18 +30,18 @@ export function viewOf(d: Doc, now = new Date()) {
     status: stale ? 'FAILED' : d.status, fromAt: d.fromAt ?? null, toAt: d.toAt ?? null, inputPoints: d.inputPoints ?? 0, retryCount: d.retryCount ?? 0,
     roadSegments: d.roadSegments ?? 0, pendingSegments: d.pendingSegments ?? 0, failedSegments: d.failedSegments ?? 0,
     failureReason: stale ? 'INTERRUPTED' : (d.failureReason ?? null), resolvedBy: d.resolvedBy ?? null,
-    createdAt: d.createdAt, completedAt: d.completedAt ?? null, at: d.completedAt ?? d.createdAt,
+    createdAt: d.createdAt, completedAt: d.completedAt ?? null, at: d.completedAt ?? d.createdAt, late: !!d.late,
   };
 }
 const emit = (d: Doc) => {
   const v = viewOf(d);
-  emitRouteState({ requestId: v.requestId, projectId: v.projectId, sessionId: v.sessionId, personId: v.personId, trigger: v.trigger, scope: v.scope, status: v.status, fromAt: v.fromAt, toAt: v.toAt, inputPoints: v.inputPoints, retryCount: v.retryCount, roadSegments: v.roadSegments, pendingSegments: v.pendingSegments, failedSegments: v.failedSegments, failureReason: v.failureReason, resolvedBy: v.resolvedBy, at: v.at });
+  emitRouteState({ requestId: v.requestId, projectId: v.projectId, sessionId: v.sessionId, personId: v.personId, trigger: v.trigger, scope: v.scope, status: v.status, fromAt: v.fromAt, toAt: v.toAt, inputPoints: v.inputPoints, retryCount: v.retryCount, roadSegments: v.roadSegments, pendingSegments: v.pendingSegments, failedSegments: v.failedSegments, failureReason: v.failureReason, resolvedBy: v.resolvedBy, late: v.late, at: v.at });
 };
 
 /* ------------------------------------------------ VIEW builds (authorised retrieval) ------------------------------------------------ */
 
 export type ViewMeta = { projectId: string; sessionId: string; personId: string; scope: string; fromAt: Date | null; toAt: Date | null; inputPoints: number };
-const tracked = new Map<string, Promise<{ build: RoadBuild; requestId: string; status: RouteRequestStatus }>>();
+const tracked = new Map<string, Promise<{ build: RoadBuild; requestId: string; status: RouteRequestStatus; builtAt: Date }>>();
 const counts = (b: RoadBuild) => {
   const st = b.segments.map((x) => x.state ?? segmentState(x));
   return { roadSegments: st.filter((x) => x === 'CONFIRMED').length, pendingSegments: st.filter((x) => x === 'PENDING').length, failedSegments: st.filter((x) => x === 'FAILED').length };
@@ -68,8 +70,9 @@ export function trackedRoadBuild(key: string, meta: ViewMeta, run: () => Promise
     }
     const status = buildStatus(build);
     await finish(requestId, status, { windows: build.windows, requests: build.requests, retryCount: build.retries, failureReason: build.issueCode, ...counts(build) });
+    const builtAt = new Date();
     await settleBatches(meta, build, status, requestId);
-    return { build, requestId, status };
+    return { build, requestId, status, builtAt };
   })().finally(() => tracked.delete(key));
   tracked.set(key, job);
   return job;
@@ -97,38 +100,62 @@ async function settleBatches(meta: ViewMeta, build: RoadBuild, status: RouteRequ
 
 /* ------------------------------------------------ outstanding batches ------------------------------------------------ */
 
-/** Trusted, session-owned readings (ON_DEMAND and other-phone readings excluded) after `fromAt`. */
-const trustedAfter = (sessionId: Types.ObjectId, fromAt: Date) => ({ sessions: sessionId, source: { $ne: 'ON_DEMAND' }, verification: { $ne: 'OTHER_DEVICE' }, capturedAt: { $gt: fromAt } }) as unknown as Parameters<typeof LocationFix.countDocuments>[0];
+type TrustSess = { _id: Types.ObjectId; deviceId?: string | null; tracking?: { boundDeviceId?: string | null } | null };
+/**
+ * The ONE eligibility rule for route input (Phase 2.1): readings attached to the session (ON_DEMAND excluded), then the Phase 1 owner rule
+ * (`trustedFixes`: bound phone > Start phone > START-fix phone; OTHER_DEVICE / another phone = raw history only; unknown owner = only
+ * OTHER_DEVICE dropped), then the route rules (`routeOf`: accuracy, repeats, jumps). The road route (`roadInputs`), the sessions list
+ * distance, the route / overall views and the batch trigger all start from exactly this, so they never disagree about a reading.
+ */
+export async function eligibleRoutePoints(s: TrustSess) {
+  const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } })
+    .select('lat lng accuracy capturedAt receivedAt deviceId verification source eventId').sort({ capturedAt: 1 }).lean();
+  const trust = trustedFixes(s, raw);
+  return { points: routeOf(trust.fixes).points, trust };
+}
 
 /**
- * Called after trusted readings of these sessions were stored (ingest), or with `final` when a session ended. Opens ONE outstanding batch
- * per session once TRACKING_ROAD_ROUTE_BATCH_POINTS new readings exist (any count > 0 at the end). Never calls the road service.
- * Idempotent: the batch id is derived from its start, so two concurrent ingests create one record. Never throws (tracking must not fail).
+ * Called after trusted readings of these sessions were stored (ingest), or with `final` when a session ended. Never calls the road service,
+ * never throws (tracking must not fail). Counts only `eligibleRoutePoints`:
+ *  - NEW readings after the newest batch end: ONE outstanding batch once TRACKING_ROAD_ROUTE_BATCH_POINTS exist (any count > 0 at the end).
+ *    Id = `rb_<session>_<fromAt>`: two concurrent ingests create one record.
+ *  - LATE readings (offline upload): captured at or before that batch end but received after the newest batch record was written. They
+ *    open one LATE batch over their own capture range (id from the newest receive time), so the screen fetches one fresh route that
+ *    includes them. Nothing is fabricated or re-dated: the readings keep their capture time and are ordered by it.
  */
 export async function noteTrustedPoints(sessionIds: string[], opts: { final?: boolean } = {}) {
   if (!roadRouteOn()) return [] as string[];
   const opened: string[] = [];
+  const open = async (s: { _id: Types.ObjectId; project: Types.ObjectId; assignee: Types.ObjectId }, requestId: string, trigger: RouteRequestTrigger, fromAt: Date, toAt: Date, n: number, late: boolean) => {
+    const now = new Date();
+    try {
+      const doc = await RoadRouteRequest.create({ requestId, project: s.project, session: s._id, person: s.assignee, trigger, scope: 'ALL', status: 'PENDING', fromAt, toAt, inputPoints: n, late, createdAt: now, transitions: [{ at: now, status: 'PENDING' }] });
+      emit(doc.toObject() as Doc);
+      opened.push(requestId);
+    } catch (e) {
+      if ((e as { code?: number }).code !== 11000) throw e; // the same batch was opened by a concurrent ingest: nothing more to do
+    }
+  };
   for (const sid of new Set(sessionIds)) {
     try {
-      const s = await ProjectWorkSession.findById(sid).select('project assignee startedAt endedAt').lean();
+      const s = await ProjectWorkSession.findById(sid).select('project assignee startedAt endedAt deviceId tracking.boundDeviceId').lean();
       if (!s) continue;
-      const prev = await RoadRouteRequest.findOne({ session: s._id, trigger: { $in: ['BATCH', 'SESSION_END'] } }).sort({ toAt: -1 }).select('toAt').lean();
-      const fromAt = prev?.toAt ?? new Date(+s.startedAt - 1);
-      const q = trustedAfter(s._id, fromAt);
-      const n = await LocationFix.countDocuments(q);
-      if (!n || (n < env.TRACKING_ROAD_ROUTE_BATCH_POINTS && !opts.final)) continue;
-      const newest = (await LocationFix.findOne(q).sort({ capturedAt: -1 }).select('capturedAt').lean()) as { capturedAt: Date } | null;
-      if (!newest) continue;
-      const trigger: RouteRequestTrigger = opts.final ? 'SESSION_END' : 'BATCH';
-      const requestId = `rb_${String(s._id)}_${+fromAt}`;
-      const now = new Date();
-      try {
-        const doc = await RoadRouteRequest.create({ requestId, project: s.project, session: s._id, person: s.assignee, trigger, scope: 'ALL', status: 'PENDING', fromAt, toAt: newest.capturedAt, inputPoints: n, createdAt: now, transitions: [{ at: now, status: 'PENDING' }] });
-        emit(doc.toObject() as Doc);
-        opened.push(requestId);
-      } catch (e) {
-        if ((e as { code?: number }).code !== 11000) throw e; // the same batch was opened by a concurrent ingest: nothing more to do
+      const batches = { session: s._id, trigger: { $in: ['BATCH', 'SESSION_END'] as RouteRequestTrigger[] } };
+      const last = (await RoadRouteRequest.findOne(batches).sort({ toAt: -1 }).select('toAt').lean()) as { toAt?: Date | null } | null;
+      const newestRec = (await RoadRouteRequest.findOne(batches).sort({ createdAt: -1 }).select('createdAt').lean()) as { createdAt: Date } | null;
+      const { points } = await eligibleRoutePoints(s as unknown as TrustSess);
+      const fromAt = last?.toAt ?? new Date(+s.startedAt - 1);
+      // Late readings first (they belong before the new range).
+      if (last?.toAt && newestRec) {
+        const late = points.filter((p) => +p.capturedAt <= +last.toAt! && +(p as { receivedAt?: Date }).receivedAt! > +newestRec.createdAt);
+        if (late.length) {
+          const recv = Math.max(...late.map((p) => +(p as { receivedAt?: Date }).receivedAt!));
+          await open(s as never, `rb_${String(s._id)}_late_${recv}`, 'BATCH', new Date(+late[0]!.capturedAt - 1), late[late.length - 1]!.capturedAt, late.length, true);
+        }
       }
+      const fresh = points.filter((p) => +p.capturedAt > +fromAt);
+      if (!fresh.length || (fresh.length < env.TRACKING_ROAD_ROUTE_BATCH_POINTS && !opts.final)) continue;
+      await open(s as never, `rb_${String(s._id)}_${+fromAt}`, opts.final ? 'SESSION_END' : 'BATCH', fromAt, fresh[fresh.length - 1]!.capturedAt, fresh.length, false);
     } catch {
       // Route state is secondary: a failure here never fails the GPS upload or the session end.
     }

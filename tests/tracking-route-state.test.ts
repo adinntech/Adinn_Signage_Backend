@@ -152,7 +152,7 @@ describe('road-route state (mocked road service, fake socket)', () => {
     const rec = await RoadRouteRequest.findOne({ requestId: d.routeState.requestId }).lean();
     expect(rec!.status).toBe('COMPLETED');
     expect(rec!.transitions.map((t) => t.status)).toEqual(['PENDING', 'COMPLETED']);
-    expect(JSON.stringify(rec)).not.toMatch(/path|polyline|lat|lng/); // metadata only: no geometry, no coordinates
+    expect(JSON.stringify(rec)).not.toMatch(/"(path|polyline|encodedPolyline|lat|lng|deviceId)"/); // metadata only: no geometry, no coordinates
     // Gap: never a segment and never inside a request window; the two runs are separate windows in time order.
     expect(d.gaps).toHaveLength(1);
     for (const w of inputs) for (let i = 1; i < w.length; i++) expect(+w[i]!.capturedAt - +w[i - 1]!.capturedAt).toBeLessThanOrEqual(30 * 60_000);
@@ -272,7 +272,7 @@ describe('road-route state (mocked road service, fake socket)', () => {
     const { projectId, sid } = await session();
     const { ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
     const s = await ProjectWorkSession.findById(sid).lean();
-    const fx = Array.from({ length: 6 }, (_, i) => ({ eventId: `ing-${sid}-${i}`, capturedAt: new Date(+s!.startedAt + (i + 1) * 1000).toISOString(), lat: 9.91 + i * 0.0054, lng: 78.1, accuracy: 12, source: 'PERIODIC', sessionIds: [sid] }));
+    const fx = Array.from({ length: 6 }, (_, i) => ({ eventId: `ing-${sid}-${i}`, capturedAt: new Date(+s!.startedAt + (i + 1) * 10 * 60_000).toISOString(), lat: 9.91 + i * 0.0054, lng: 78.1, accuracy: 12, source: 'PERIODIC', sessionIds: [sid] }));
     const r = await api().post('/api/v1/recce/tracking/fixes').set(as('EXEC')).send({ deviceId: 'phone-EXEC', fixes: fx, faults: [] });
     expect(r.status).toBe(200);
     expect(r.body.data.accepted).toHaveLength(6);
@@ -295,5 +295,100 @@ describe('road-route state (mocked road service, fake socket)', () => {
     expect((await state('EXEC', projectId, sid)).status).toBe(403);
     expect((await state('FIN', projectId, sid)).status).toBe(403);
     expect((await api().get(`${base(projectId, sid)}/road-route/state`)).status).toBe(401);
+  });
+});
+
+describe('Phase 2.1: one trusted eligibility rule for batches, road input, route and distance', () => {
+  const routeView = (p: string, s: string) => api().get(`${base(p, s)}/route`).set(as('OPS'));
+  async function shape(sid: string, set: Record<string, unknown>, unset: Record<string, 1> = {}) {
+    const { ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
+    await ProjectWorkSession.updateOne({ _id: sid }, { ...(Object.keys(set).length ? { $set: set } : {}), ...(Object.keys(unset).length ? { $unset: unset } : {}) });
+  }
+  const batchOf = async (sid: string) => (await import('../src/modules/project-lifecycle/road-route.model')).RoadRouteRequest.findOne({ session: sid, trigger: { $in: ['BATCH', 'SESSION_END'] } }).sort({ createdAt: -1 }).lean();
+
+  it('legacy unbound: batch count = route total points = road input; other phone excluded everywhere', async () => {
+    on();
+    const { projectId, sid } = await session();
+    await shape(sid, {}, { deviceId: 1 });
+    await fixes(sid, projectId, 'EXEC', [10, 20, 30, 40, 50, 60]);
+    await fixes(sid, projectId, 'EXEC', [12, 22, 32, 42], { deviceId: 'second-phone', verification: 'ACCEPTED' }, 12.5);
+    const [id] = await st.noteTrustedPoints([sid]);
+    expect(id).toBeTruthy();
+    const b = await batchOf(sid);
+    const r = (await routeView(projectId, sid)).body.data;
+    expect(b!.inputPoints).toBe(r.totalPoints); // START + 6 own readings, the same set the route counts
+    expect(r.totalPoints).toBe(7);
+    expect(r.otherDevicePoints).toBe(4);
+    await road('OPS', projectId, sid);
+    expect(inputs.flat().some((p) => p.lat >= 12)).toBe(false);
+  });
+
+  it('bound session: only the bound phone counts (the Start phone id on the session does not override the binding)', async () => {
+    on();
+    const { projectId, sid } = await session();
+    await shape(sid, { 'tracking.boundDeviceId': 'bound-phone' });
+    await fixes(sid, projectId, 'EXEC', [10, 20, 30, 40, 50, 60]); // phone-EXEC, not the bound phone
+    await fixes(sid, projectId, 'EXEC', [15, 25], { deviceId: 'bound-phone' }, 11.0);
+    expect(await st.noteTrustedPoints([sid])).toEqual([]); // 2 bound readings < 6
+    const r = (await routeView(projectId, sid)).body.data;
+    expect(r.totalPoints).toBe(2);
+  });
+
+  it('unknown owner (no phone id anywhere): only OTHER_DEVICE is dropped, ownership flagged for review, batch and route agree', async () => {
+    on();
+    const { projectId, sid } = await session();
+    await shape(sid, {}, { deviceId: 1 });
+    const { LocationFix } = await import('../src/modules/project-lifecycle/lifecycle.model');
+    await LocationFix.updateOne({ eventId: `lifecycle:${sid}:START` }, { $set: { deviceId: null } });
+    await fixes(sid, projectId, 'EXEC', [10, 20, 30], { deviceId: 'phone-a' });
+    await fixes(sid, projectId, 'EXEC', [40, 50], { deviceId: 'phone-b' }, 9.92);
+    await fixes(sid, projectId, 'EXEC', [45], { deviceId: 'phone-c', verification: 'OTHER_DEVICE' }, 13.0);
+    const [id] = await st.noteTrustedPoints([sid]);
+    expect(id).toBeTruthy();
+    const r = (await routeView(projectId, sid)).body.data;
+    expect(r.ownershipReview).toBe(true);
+    expect((await batchOf(sid))!.inputPoints).toBe(r.totalPoints);
+    expect(r.totalPoints).toBe(6);
+  });
+
+  it('ON_DEMAND and low-accuracy readings never count toward a batch (same route rules)', async () => {
+    on();
+    const { projectId, sid } = await session();
+    await fixes(sid, projectId, 'EXEC', [10, 20, 30, 40]);
+    await fixes(sid, projectId, 'EXEC', [15, 25], { source: 'ON_DEMAND' }, 12.0);
+    await fixes(sid, projectId, 'EXEC', [35], { accuracy: 900 }, 9.98);
+    expect(await st.noteTrustedPoints([sid])).toEqual([]); // START + 4 = 5 < 6
+  });
+
+  it('late offline reading: real ingest -> one LATE batch (no duplicate), one fresh route in capture order, late batch settled', async () => {
+    on();
+    const { projectId, sid, t0 } = await session();
+    await fixes(sid, projectId, 'EXEC', [10, 20, 30, 40, 50]);
+    const [first] = await st.noteTrustedPoints([sid]);
+    expect(first).toBeTruthy(); // START + 5
+    events.length = 0;
+    // A valid reading captured at minute 25 (inside the batched range) arrives now from the owning phone.
+    const late = { eventId: `late-${sid}`, capturedAt: new Date(t0 + 25 * 60_000).toISOString(), lat: 9.9125, lng: 78.1003, accuracy: 12, source: 'PERIODIC', sessionIds: [sid] };
+    const up = await api().post('/api/v1/recce/tracking/fixes').set(as('EXEC')).send({ deviceId: 'phone-EXEC', fixes: [late], faults: [] });
+    expect(up.body.data.accepted).toEqual([late.eventId]);
+    const { RoadRouteRequest } = await import('../src/modules/project-lifecycle/road-route.model');
+    const lateRecs = await RoadRouteRequest.find({ session: sid, late: true }).lean();
+    expect(lateRecs).toHaveLength(1);
+    expect(+lateRecs[0]!.toAt!).toBe(t0 + 25 * 60_000);
+    const ev = routeEvents().find((e) => e.p.late === true);
+    expect(ev?.p.status).toBe('PENDING');
+    // Phone retry of the same reading and a second trigger: no second late batch.
+    await api().post('/api/v1/recce/tracking/fixes').set(as('EXEC')).send({ deviceId: 'phone-EXEC', fixes: [late], faults: [] });
+    await st.noteTrustedPoints([sid]);
+    expect(await RoadRouteRequest.countDocuments({ session: sid, late: true })).toBe(1);
+    // Two screens refresh at once: one build, one provider call set; the late point is inside, in capture order.
+    behaviour = () => 'slow';
+    const [x, y] = await Promise.all([road('OPS', projectId, sid), road('OPS', projectId, sid)]);
+    expect(x.body.data.routeState.requestId).toBe(y.body.data.routeState.requestId);
+    expect(x.body.data.routeState.builtAt).toBeTruthy();
+    const sent = inputs.flat();
+    expect(sent.some((p) => +p.capturedAt === t0 + 25 * 60_000)).toBe(true);
+    for (const w of inputs) for (let i = 1; i < w.length; i++) expect(+w[i]!.capturedAt).toBeGreaterThan(+w[i - 1]!.capturedAt);
+    expect((await RoadRouteRequest.findOne({ session: sid, late: true }).lean())!.status).toBe('COMPLETED');
   });
 });
