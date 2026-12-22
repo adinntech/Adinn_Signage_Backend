@@ -15,3 +15,6 @@ Signage_Backend\signage-recce-backend\src\Vendor_Recce_Excel
 # cPanel signage mail API secrets
 src/Signage_Emails/signage_email_api/config.local.php
 src/Signage_Emails/signage_email_api/error_log
+
+# Local Claude Code project notes
+/CLAUDE.md
