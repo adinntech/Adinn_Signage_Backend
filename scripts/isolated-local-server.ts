@@ -130,6 +130,12 @@ async function main() {
   // Loopback only: no LAN exposure. A phone reaches it through `adb reverse tcp:4000 tcp:4000`.
   const server = createApp().listen(env.PORT, LOCAL_HOST, () => console.log(`[isolated] API listening on ${LOCAL_HOST}:${env.PORT} only (no background workers)`));
   initTrackingSocket(initConnectSocket(server));
+  // Opt-in (Phase 3e local validation): the route-job worker only (metadata; it never calls the road service). Needs TRACKING_ROUTE_JOBS=true.
+  if (process.env.ISOLATED_ROUTE_JOBS === '1') {
+    if (env.TRACKING_ROAD_ROUTE !== 'OFF') fail('route jobs in isolated mode need TRACKING_ROAD_ROUTE=OFF');
+    const { startRouteJobs } = await import('../src/modules/project-lifecycle/road-route.jobs');
+    console.log(`[isolated] route-job worker ${startRouteJobs() ? 'started (metadata only, no road service)' : 'not started (TRACKING_ROUTE_JOBS is not true)'}`);
+  }
 
   const stop = async () => {
     server.close();
