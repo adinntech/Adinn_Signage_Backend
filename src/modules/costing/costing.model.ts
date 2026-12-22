@@ -45,6 +45,8 @@ const legSchema = new Schema(
     tripEnd: String,
     /** True when the area is a group of nearby shops made by the smart plan (shops carry it as Site.planArea), not a whole district. */
     clustered: { type: Boolean, default: false },
+    /** 2026-12-20: the shop Slot this area belongs to (unset = Slot 1). Slot 2+ areas are always grouped by planArea. */
+    slot: Number,
     /** The channel and vendor were chosen by the smart plan and not changed by a person since. */
     autoSelected: { type: Boolean, default: false },
     clientsShared: { type: Number, default: 1 },
@@ -93,6 +95,8 @@ const planSchema = new Schema(
     status: { type: String, enum: PLAN_STATUSES, default: 'DRAFT' },
     /** HEAD: sent through the Operation Head / CMD approval (CostPlanVersion). Unset: an older plan with the Finance special approval. */
     approvalFlow: { type: String, enum: ['HEAD'] },
+    /** 2026-12-21: Operations added / changed areas of a new shop slot only (not in the sent version): the sent lines stay open for the Head until the slot is sent. */
+    newSlotPending: Boolean,
     justification: String,
     requestedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     requestedAt: Date,

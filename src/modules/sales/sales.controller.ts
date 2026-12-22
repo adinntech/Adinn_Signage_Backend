@@ -134,7 +134,11 @@ export const shops = asyncHandler(async (req, res) => {
   ok(res, items, meta);
 });
 export const uploadShops = asyncHandler(async (req, res) => ok(res, await handover.uploadShopList(id(req), uploaded(req)[0], actorOf(req), shopUploadBody.parse(req.body ?? {})), undefined, 201));
+/** 2026-12-20: Slot 2, 3... extra shops after the order went to Operations. */
+export const uploadShopSlot = asyncHandler(async (req, res) => ok(res, await handover.uploadShopSlot(id(req), uploaded(req)[0], actorOf(req), shopUploadBody.parse(req.body ?? {})), undefined, 201));
 export const removeShops = asyncHandler(async (req, res) => ok(res, await handover.removeShopList(id(req), actorOf(req))));
+// 2026-12-22: Clear All of the open extra slot.
+export const clearShopSlot = asyncHandler(async (req, res) => ok(res, await handover.clearShopSlot(id(req), actorOf(req))));
 export const exportShops = asyncHandler(async (req, res) => {
   // ?format=pdf: the same table as a PDF (Download PDF).
   const pdf = req.query.format === 'pdf';

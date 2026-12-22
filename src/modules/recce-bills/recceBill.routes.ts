@@ -50,6 +50,8 @@ recceBillRouter.get('/cost/recce-bills/:id/files/:fileId', ...ops, asyncHandler(
 // 2026-12-16: approve = verify; verified bills go to the Operation Head together.
 recceBillRouter.post('/cost/recce-bills/verify-bulk', ...ops, asyncHandler(async (req, res) => ok(res, await svc.verifyBulk(actorOf(req), svc.verifyBulkBody.parse(req.body ?? {})))));
 recceBillRouter.post('/cost/recce-bills/move-to-head', ...ops, asyncHandler(async (req, res) => ok(res, await svc.moveToHead(actorOf(req), svc.moveBody.parse(req.body ?? {})))));
+// 2026-12-21: release the CMD-approved overflow above the allocation of one person: CMD only, from the CMD Recce Bills page.
+recceBillRouter.post('/cost/recce-bills/overflow/release', authenticate, requirePermission('inhouse:approve-cmd'), asyncHandler(async (req, res) => ok(res, await svc.releaseOverflowOf(actorOf(req), svc.overflowReleaseBody.parse(req.body ?? {})))));
 recceBillRouter.post('/cost/recce-bills/:id/unverify', ...ops, asyncHandler(async (req, res) => ok(res, await svc.unverifyBill(actorOf(req), reviewParam.parse(req.params).id))));
 recceBillRouter.post('/cost/recce-bills/:id/approve', ...ops, asyncHandler(async (req, res) => ok(res, await svc.approveBill(actorOf(req), reviewParam.parse(req.params).id, svc.reviewBody.parse(req.body)))));
 recceBillRouter.post('/cost/recce-bills/:id/reject', ...ops, asyncHandler(async (req, res) => ok(res, await svc.rejectBill(actorOf(req), reviewParam.parse(req.params).id, svc.rejectBody.parse(req.body)))));

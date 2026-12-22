@@ -213,6 +213,8 @@ export const shopRowsQuery = z.object({
   page: z.coerce.number().int().min(1).default(1),
   limit: z.coerce.number().int().min(1).max(200).default(50),
   state: z.enum(['VALID', 'WARNING', 'ERROR']).optional().or(z.literal('').transform(() => undefined)),
+  /** 2026-12-20: one Slot only (1 = the first shop list). */
+  slot: z.coerce.number().int().min(1).max(999).optional().or(z.literal('').transform(() => undefined)),
 });
 export const boardQuery = z.object({
   q: z.string().trim().max(100).optional(),

@@ -144,6 +144,8 @@ const handoverDocSchema = new Schema({
   shopType: String,
   /** Added after the order was handed over (shown as "added later" to Client Servicing). */
   afterHandover: { type: Boolean, default: false },
+  /** 2026-12-20: extra shops sent after the order went to Operations: Slot 2, 3... (unset = Slot 1). */
+  slot: Number,
   uploadedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
   role: String,
   createdAt: { type: Date, default: Date.now },
@@ -223,6 +225,8 @@ const handoverShopSchema = new Schema(
     quantity: Number,
     remarks: String,
     clientSiteCode: String,
+    /** 2026-12-20: the Slot the row came in (unset = Slot 1, the first shop list). */
+    slot: Number,
     /** Columns that did not match a known field, kept as-is (tables from before imported columns). */
     extra: { type: Schema.Types.Mixed, default: undefined },
     /** The row as imported / edited: column id (order.shopColumns) -> cell text exactly as shown in Excel. */

@@ -66,6 +66,8 @@ const siteSchema = new Schema(
     vendorImages: { type: [storedFileSchema], default: undefined },
     importBatch: { type: Schema.Types.ObjectId, ref: 'ImportBatch' },
     sourceRow: Number,
+    /** 2026-12-20: the Slot the shop came in (unset = Slot 1): extra shops Client Servicing sent after the first list. */
+    slot: { type: Number, index: true },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
     updatedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     deletedAt: Date,
@@ -87,6 +89,8 @@ const batchSchema = new Schema(
     fileSize: Number,
     /** The project file this was extracted from (empty for a plain upload), so extracting the same file again keeps the edits. */
     sourceFileId: { type: String, index: true },
+    /** 2026-12-20: Slot of the handover shop list this batch was extracted from (unset = Slot 1). */
+    slot: Number,
     sheetName: String,
     headers: [String],
     mapping: { type: Schema.Types.Mixed, default: {} },

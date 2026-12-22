@@ -17,6 +17,7 @@ import { User } from '../users/user.model';
 import { projectMoney, settleFromBill, toPaise, toRupees } from '../suspense/suspense.service';
 import { Suspense } from '../suspense/suspense.model';
 import { RecceBill, type BillStage, type RecceBillStatus } from './recceBill.model';
+import { overflowMoney, overflowOf, overflowPayouts, pendingReleases, releaseOverflow, splitOf, stateOf } from './recceBill.overflow';
 
 /* ------------------------------------------------------------------ input rules */
 
@@ -165,8 +166,12 @@ function present(b: BillLean, names: Map<string, { name: string; role: string }>
 }
 
 async function presentAll(bills: BillLean[]) {
-  const names = await namesOf(bills.flatMap((b) => [b.user, b.rejectedBy, b.approvedBy, (b as { opsApprovedBy?: Types.ObjectId }).opsApprovedBy, (b as { headApprovedBy?: Types.ObjectId }).headApprovedBy, ...b.events.map((e) => e.by)]));
-  return bills.map((b) => present(b, names));
+  const [names, over] = await Promise.all([
+    namesOf(bills.flatMap((b) => [b.user, b.rejectedBy, b.approvedBy, (b as { opsApprovedBy?: Types.ObjectId }).opsApprovedBy, (b as { headApprovedBy?: Types.ObjectId }).headApprovedBy, ...b.events.map((e) => e.by)])),
+    overflowOf(bills),
+  ]);
+  // 2026-12-19: overflow part of the bill (null = fully inside the released cash).
+  return bills.map((b) => ({ ...present(b, names), overflow: over.get(String(b._id)) ?? null }));
 }
 
 /** Counts and amounts per status (latest version of each bill, each bill once). */
@@ -377,14 +382,30 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery
   // 2026-12-16: the person list is every person with a bill on the project, whoever is picked in the filter.
   const everyone = await RecceBill.distinct('user', { project: q.projectId });
   const people = await namesOf(everyone.map((id) => new Types.ObjectId(String(id))));
+  const releases = await pendingReleases(q.projectId, q.userId);
+  const payouts = await overflowPayouts(q.projectId, q.userId);
+  const releaseNames = await namesOf([...releases, ...payouts].map((r) => new Types.ObjectId(r.userId)));
   return {
     projectId: q.projectId,
     summary: overview(all as never),
     // Issued / outstanding suspense of this project (the chosen person only when filtered); read from the suspense ledger.
     suspense: await projectMoney(q.projectId, q.userId),
+    // 2026-12-19: allocation, pending release, overflow totals and the "Release pending amount" rows.
+    money: await overflowMoney(q.projectId, q.userId),
+    releases: releases.map((r) => ({ ...r, name: releaseNames.get(r.userId)?.name ?? null })),
+    // 2026-12-20: CMD-approved overflow above the allocation waiting for Operations to release it.
+    payouts: payouts.map((r) => ({ ...r, name: releaseNames.get(r.userId)?.name ?? null })),
     people: [...people.entries()].map(([id, p]) => ({ id, name: p.name })),
     bills: await presentAll(shown as never),
   };
+}
+
+export const overflowReleaseBody = z.object({ projectId: objectId, userId: objectId });
+/** 2026-12-20: "Release overflow amount" (Operations): marks the CMD-approved overflow above the allocation of one person paid. */
+export async function releaseOverflowOf(actor: Actor, body: z.infer<typeof overflowReleaseBody>) {
+  // 2026-12-21: CMD releases (no Operations project scope); the project must exist.
+  if (!(await Project.exists({ _id: body.projectId }))) throw AppError.notFound('Project not found');
+  return releaseOverflow(body.projectId, body.userId, actor);
 }
 
 async function reviewerBill(actor: Actor, billId: string) {
@@ -508,8 +529,11 @@ async function settleBill(actor: Actor, b: InstanceType<typeof RecceBill>, body:
   if (!lock.modifiedCount) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
   const ref = `${b.billNo}-v${b.currentVersion}`;
   let parts: { suspense: Types.ObjectId; paise: number }[];
+  // 2026-12-19: only the part inside the released cash is settled now; the rest is overflow (adjust from the pending release, or pay).
+  let split = { within: b.amountPaise, adjust: 0, pay: 0 };
   try {
-    parts = await settleFromBill({ userId: String(b.user), projectId: String(b.project), paise: b.amountPaise, ref, actor });
+    split = splitOf(b.amountPaise, await stateOf(String(b.user), String(b.project)));
+    parts = split.within > 0 ? await settleFromBill({ userId: String(b.user), projectId: String(b.project), paise: split.within, ref, actor }) : [];
   } catch (e) {
     await RecceBill.updateOne({ _id: b._id, status: 'SETTLING' }, { $set: { status: 'PENDING' }, $inc: { rev: 1 } });
     throw e;
@@ -518,16 +542,20 @@ async function settleBill(actor: Actor, b: InstanceType<typeof RecceBill>, body:
   await RecceBill.updateOne(
     { _id: b._id, status: 'SETTLING' },
     {
-      $set: { status: 'SETTLED', approvedBy: actor.id, approvedAt: now, approvedVersion: b.currentVersion, settledAt: now, settlementRef: ref, settlement: parts },
+      $set: {
+        status: 'SETTLED', approvedBy: actor.id, approvedAt: now, approvedVersion: b.currentVersion, settledAt: now, settlementRef: ref, settlement: parts,
+        ...(split.adjust ? { adjustPaise: split.adjust } : {}), ...(split.pay ? { payPaise: split.pay } : {}),
+      },
       $inc: { rev: 1 },
       $push: { events: { at: now, by: actor.id, action: 'SETTLED', version: b.currentVersion, amountPaise: b.amountPaise } },
     },
   );
-  await recordAudit({ actor, action: 'RECCE_BILL_APPROVE', entity: 'RecceBill', entityId: b._id, project: String(b.project), reason: `${ref} ₹${toRupees(b.amountPaise)} settled` });
+  const extra = [split.adjust ? `overflow ₹${toRupees(split.adjust)} from the pending release` : '', split.pay ? `overflow ₹${toRupees(split.pay)} above the allocation, to be released by Operations` : ''].filter(Boolean).join(', ');
+  await recordAudit({ actor, action: 'RECCE_BILL_APPROVE', entity: 'RecceBill', entityId: b._id, project: String(b.project), reason: `${ref} ₹${toRupees(b.amountPaise)} settled${extra ? ` (${extra})` : ''}` });
   const p = await Project.findById(b.project).select('code').lean();
   void notify({
     recipients: [String(b.user)], kind: 'COST_APPROVAL', title: 'Bill approved',
-    body: `${b.billNo} (₹${toRupees(b.amountPaise)}) was approved and settled.`, project: p ? { _id: p._id, code: p.code } : undefined, actorId: actor.id,
+    body: `${b.billNo} (₹${toRupees(b.amountPaise)}) was approved and settled${extra ? ` (${extra})` : ''}.`, project: p ? { _id: p._id, code: p.code } : undefined, actorId: actor.id,
     dedupe: (r) => `recce-bill-settled:${b._id}:${r}`,
   });
   return reviewOne(b._id);
@@ -614,11 +642,23 @@ export async function approverProject(projectId: string) {
   }
   const users = await User.find({ _id: { $in: [...by.keys()] } }).select('name employeeId').lean();
   const uname = new Map(users.map((u) => [String(u._id), u]));
+  // 2026-12-19: overflow per person (waiting / adjusted from the pending release / paid).
+  const money = new Map(await Promise.all([...by.keys()].map(async (id) => [id, await overflowMoney(projectId, id)] as const)));
+  // 2026-12-21: CMD-approved overflow waiting for CMD's release, person by person.
+  const payouts = await overflowPayouts(projectId);
+  // 2026-12-21: the Operations page figures per person (submitted / approved / rejected bills, overflow amount), same functions.
+  const allBills = await RecceBill.find({ project: projectId, user: { $in: [...by.keys()] } }).lean();
+  const billsOf = (id: string) => allBills.filter((b) => String(b.user) === id);
+  const excess = new Map(await Promise.all([...by.keys()].map(async (id) => [id, (await projectMoney(projectId, id)).excess] as const)));
   return {
+    payouts: payouts.map((r) => ({ ...r, name: uname.get(r.userId)?.name ?? null })),
     id: String(p._id), code: p.code, name: p.name, client: (await clientNameOf(p as never)) ?? null,
     people: [...by.entries()].map(([id, x]) => ({
       id, name: uname.get(id)?.name ?? null, employeeId: (uname.get(id) as { employeeId?: string } | undefined)?.employeeId ?? null,
       approved: toRupees(x.amount), issued: toRupees(x.issued), settled: toRupees(x.settled), returned: toRupees(x.returned), outstanding: toRupees(x.issued - x.settled - x.returned),
+      pendingRelease: money.get(id)?.pendingRelease ?? 0, overflow: money.get(id)?.overflow ?? null,
+      summary: (({ submittedBillsCount, submittedBillsAmount, approved, rejected }) => ({ submittedBillsCount, submittedBillsAmount, approved, rejected }))(overview(billsOf(id) as never)),
+      excessAmount: (excess.get(id) as { excessAmount?: number } | null | undefined)?.excessAmount ?? null,
     })),
   };
 }

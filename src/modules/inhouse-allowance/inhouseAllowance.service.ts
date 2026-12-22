@@ -19,6 +19,8 @@ import { CostPlan } from '../costing/costing.model';
 import { PlanVersion, type PlanItem } from '../costing/planVersion.model';
 import { notify } from '../notifications/notification.service';
 import { Suspense } from '../suspense/suspense.model';
+import { pendingReleases, settleAdjustments } from '../recce-bills/recceBill.overflow';
+import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
 
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const text = (min: number, max: number, what: string) => z.string().trim().min(min, `Enter ${what}`).max(max, `${what} is too long`);
@@ -260,11 +262,20 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
   const subject = defaultSubject(project.code).slice(0, 200);
   const shopCount = people.reduce((n, p) => n + (p.shops ?? 0), 0) || null;
-  const who = people.map((p) => escapeHtml(p.name)).join(', ');
+  // 2026-12-21: one block per person in the mail (same person on several lines, e.g. Slot 1 + Slot 4: rows and totals added).
+  const groups = [...people.reduce((m, p) => {
+    const g = m.get(String(p.userId));
+    if (g) { g.rows.push(...p.rows); g.total = r2(g.total + p.total); g.shops = (g.shops ?? 0) + (p.shops ?? 0); }
+    else m.set(String(p.userId), { ...p, rows: [...p.rows] });
+    return m;
+  }, new Map<string, (typeof people)[number]>()).values()];
+  const who = groups.map((p) => escapeHtml(p.name)).join(', ');
   // 2026-12-15: an added share. Add-on (2026-12-16): only the added shops; merged: the parts.
   const notes = people.flatMap((p) => {
     const i = p.item;
     // 2026-12-16: an add-on is a separate mail: only these shops, their amount and the first release; never the earlier line.
+    // 2026-12-20: Slot 2+ (extra shops sent after the first list): this mail is only these shops and their amount; earlier slots are not paid again.
+    if (i.slot && i.slot > 1) return [`<li><strong>${escapeHtml(p.name)}</strong>: Slot ${i.slot} · added ${i.shops} shops · amount ${rupees(i.amount)}${i.releaseAmount != null && i.releaseAmount < i.amount ? ` · <strong>1st release now ${rupees(i.releaseAmount)}</strong>` : ""} (added to the earlier allocation of this project)</li>`];
     if (i.addOnTo) return [`<li><strong>${escapeHtml(p.name)}</strong>: added ${i.shops} shops${i.addOnFromName ? ` (of ${escapeHtml(i.addOnFromName)})` : ""} · amount ${rupees(i.amount)}${i.releaseAmount != null && i.releaseAmount < i.amount ? ` · <strong>1st release now ${rupees(i.releaseAmount)}</strong>` : ""}</li>`];
     if (i.parts?.length) return [`<li><strong>${escapeHtml(p.name)}</strong>: ${i.parts.map((x) => `${x.kind === 'EXTRA' ? `added ${x.shops} shops${x.fromName ? ` of ${escapeHtml(x.fromName)}` : ''}` : `own ${x.shops} shops`} ${rupees(x.amount)}`).join(' + ')} = ${rupees(i.amount)} (${i.shops} shops)</li>`];
     return [];
@@ -274,7 +285,9 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const body = `<p>Dear Sir/Madam,</p><p>CMD (${escapeHtml(cmdName)}) has approved the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>: <strong>${who}</strong>${shopCount ? ` = <strong>${shopCount} shop${shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(grand)}</strong>.</p><p>The allowance lines and the account details are given below.</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}${notes.length ? `<p>Added shops:</p><ul>${notes.join('')}</ul>` : ''}${releases.length ? `<p>Released in two parts:</p><ul>${releases.join('')}</ul>` : ''}`;
   const dataOf = (p: (typeof people)[number]) => mailData({ rows: p.rows, total: p.total, account: p.account, projectCode: project.code, projectName: project.name, shopCount: p.shops, employee: p.name, employeeId: p.employeeId, requestedBy: cmdName });
   // One person: the usual layout. Several: `people` (the PHP template draws a block per person and the grand total).
-  const allowance = people.length === 1 ? dataOf(people[0]!) : { project: dataOf(people[0]!).project, requestedBy: cmdName, total: rupees(grand), people: people.map(dataOf) };
+  // Project block: every line's shops and the whole recce period (not the first person's only).
+  const projectBlock = mailData({ rows: people.flatMap((p) => p.rows), total: grand, account: {}, projectCode: project.code, projectName: project.name, shopCount, employee: '', employeeId: null, requestedBy: cmdName }).project;
+  const allowance = groups.length === 1 ? { ...dataOf(groups[0]!), project: projectBlock } : { project: projectBlock, requestedBy: cmdName, total: rupees(grand), people: groups.map(dataOf) };
   const record = (p: (typeof people)[number], n: number, status: 'SENT' | 'FAILED', error?: string) => ({
     requestId: people.length === 1 ? requestId : `${requestId}-${n + 1}`, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name,
     ...(p.shops != null ? { shopCount: p.shops } : {}), user: p.userId, userName: p.name, ...(p.employeeId ? { employeeId: p.employeeId } : {}),
@@ -309,7 +322,8 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
 
 /** In-house suspense released in part: approved total, released, used by approved bills / returns, and whether it is clear. */
 export async function balanceReleases() {
-  const rows = await Suspense.find({ auto: true, status: 'ISSUED', $expr: { $lt: ['$issuedPaise', '$amountPaise'] } }).sort({ createdAt: -1 }).limit(500).lean();
+  // 2026-12-19: a first release fully used by bills may be marked SETTLED by older code; it still has a balance to release.
+  const rows = await Suspense.find({ auto: true, status: { $in: ['ISSUED', 'SETTLED'] }, $expr: { $lt: ['$issuedPaise', '$amountPaise'] } }).sort({ createdAt: -1 }).limit(500).lean();
   const [users, projects] = await Promise.all([
     User.find({ _id: { $in: rows.map((r) => r.user) } }).select('name employeeId').lean(),
     Project.find({ _id: { $in: rows.map((r) => r.project) } }).select('code name').lean(),
@@ -328,28 +342,44 @@ export async function balanceReleases() {
   });
 }
 
-/** Releases the balance of one in-house suspense (only once the first release is cleared) and mails Accounts. */
+/**
+ * Releases the balance of one in-house suspense (only once the first release is cleared and no bill of the person is waiting) and
+ * mails Accounts. 2026-12-19: approved overflow above the first release is taken off: the person gets the balance less it.
+ */
 export async function releaseBalance(id: string, actor: Actor) {
   const r = await Suspense.findById(id);
-  if (!r || !r.auto || r.status !== 'ISSUED') throw AppError.notFound('That suspense is not open');
+  if (!r || !r.auto || !['ISSUED', 'SETTLED'].includes(r.status)) throw AppError.notFound('That suspense is not open');
   if (r.issuedPaise >= r.amountPaise) throw AppError.conflict('The whole amount is already released');
-  const used = r.settledPaise + r.returnedPaise;
-  if (used < r.issuedPaise) throw AppError.conflict(`The first release is not cleared yet: approved bills and returns ₹${used / 100} of ₹${r.issuedPaise / 100}`);
+  // 2026-12-21: this location on its own: its first release must be cleared by approved bills / returns (other locations do not block it).
+  const cash = r.issuedPaise - (r.settledPaise ?? 0) - (r.returnedPaise ?? 0);
+  if (cash > 0) throw AppError.conflict(`The first release of ${r.legName ?? 'this area'} is not cleared yet: ₹${cash / 100} still needs approved bills or returns`);
+  const waiting = await RecceBill.countDocuments({ user: r.user, project: r.project, status: { $in: OPEN_BILL_STATUSES } });
+  if (waiting) throw AppError.conflict(`${waiting} bill(s) of this person are still waiting for Operations / Operation Head / CMD. Release after they are decided`);
   const first = r.issuedPaise;
   const bal = r.amountPaise - r.issuedPaise;
+  const info = (await pendingReleases(String(r.project), String(r.user))).find((x) => x.id === String(r._id));
+  const adjust = Math.round((info?.adjust ?? 0) * 100);
   const done = await Suspense.findOneAndUpdate(
-    { _id: r._id, issuedPaise: first, status: 'ISSUED' },
-    { $set: { issuedPaise: r.amountPaise, balanceReleasedAt: new Date(), balanceReleasedBy: actor.id }, $push: { history: { by: actor.id, action: 'BALANCE_RELEASED', note: `Balance ₹${bal / 100} released (first ₹${first / 100} cleared)` } } },
+    { _id: r._id, issuedPaise: first, status: r.status },
+    { $set: { issuedPaise: r.amountPaise, status: 'ISSUED', balanceReleasedAt: new Date(), balanceReleasedBy: actor.id }, $push: { history: { by: actor.id, action: 'BALANCE_RELEASED', note: `Balance ₹${bal / 100} released (first ₹${first / 100} cleared)${adjust ? `, overflow ₹${adjust / 100} taken off: ₹${(bal - adjust) / 100} to pay` : ''}` } } },
     { returnDocument: 'after' },
   );
   if (!done) throw AppError.conflict('This balance was just released');
-  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}` });
-  const mail = await mailBalance(done, first / 100, bal / 100, actor).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }));
-  return { released: bal / 100, mail };
+  // The overflow already spent is settled against the released balance; the person's free cash is the rest.
+  let adjusted = adjust ? await settleAdjustments(String(r.user), String(r.project), adjust, actor) : 0;
+  // 2026-12-20: one retry (a bill changed meanwhile); the person is never paid for overflow already spent, so net = balance - adjust.
+  if (adjusted < adjust) adjusted += await settleAdjustments(String(r.user), String(r.project), adjust - adjusted, actor);
+  if (adjusted < adjust) console.error('overflow adjustment left over after release', { suspense: String(r._id), left: adjust - adjusted });
+  const net = bal - adjust;
+  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}${adjust ? ` (overflow ₹${adjust / 100} taken off, ₹${net / 100} to pay)${adjusted < adjust ? `; ₹${(adjust - adjusted) / 100} of it still to settle against the bills` : ''}` : ''}` });
+  const mail = net > 0
+    ? await mailBalance(done, first / 100, net / 100, actor, adjust / 100).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }))
+    : { sent: 0 };
+  return { released: net / 100, balance: bal / 100, adjusted: adjust / 100, mail };
 }
 
 /** The 2nd allowance mail: only the balance, with the approved total and the first release shown. */
-async function mailBalance(s: { _id: unknown; project: unknown; user: import('mongoose').Types.ObjectId; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor) {
+async function mailBalance(s: { _id: unknown; project: unknown; user: import('mongoose').Types.ObjectId; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor, adjusted = 0) {
   const key = `bal:${String(s._id)}`;
   if (await InhouseAllowanceRequest.exists({ idempotencyKey: key })) return { sent: 0 };
   const [project, user, profile, by, routing] = await Promise.all([
@@ -361,10 +391,10 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: import('mo
   const total = s.amountPaise / 100;
   const account = (profile?.bank?.accountNumber ? profile.bank : {}) as Record<string, string | undefined>;
   const today = todayIst();
-  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared)`, days: 1, perDay: bal, amount: bal }];
+  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared${adjusted ? `, overflow ${rupees(adjusted)} already spent taken off` : ''})`, days: 1, perDay: bal, amount: bal }];
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
   const subject = `${defaultSubject(project.code)} · balance`.slice(0, 200);
-  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li><li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
+  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li>${adjusted ? `<li>Overflow already spent above the 1st release (approved by CMD), taken off: ${rupees(adjusted)}</li>` : ''}<li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)}${adjusted ? ` + overflow ${rupees(adjusted)}` : ''} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
   const allowance = mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' });
   const base = {
     requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, user: s.user, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}),

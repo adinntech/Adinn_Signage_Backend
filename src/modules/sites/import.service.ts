@@ -3,6 +3,7 @@ import type { z } from 'zod';
 import { fileContent, readStoredFile } from '../files/file.service';
 import type { StoredFile } from '../files/storedFile.schema';
 import { SalesOrder } from '../sales/sales.model';
+import { exportShops } from '../sales/handover.service';
 import { AppError } from '../../common/errors';
 import { nextSeqBlock } from '../../common/counter.model';
 import { pageMeta, type Actor } from '../../common/query';
@@ -36,7 +37,7 @@ export async function defaultScenario(projectId: string): Promise<Scenario> {
 }
 
 // ---- 1. upload & parse ----
-export async function uploadSheet(projectId: string, file: { buffer: Buffer; originalname: string; size: number }, actor: Actor, sourceFileId?: string) {
+export async function uploadSheet(projectId: string, file: { buffer: Buffer; originalname: string; size: number }, actor: Actor, sourceFileId?: string, slot?: number) {
   await requireProject(projectId);
   await assertNotCancelled(projectId);
   const parsed = await parseWorkbook(file.buffer, file.originalname);
@@ -44,7 +45,7 @@ export async function uploadSheet(projectId: string, file: { buffer: Buffer; ori
   const mapping = refineByContent(autoMap(parsed.headers), parsed.headers, parsed.rows.map((r) => r.raw));
   const batch = await ImportBatch.create({
     project: projectId, fileName: file.originalname.slice(0, 200), fileSize: file.size, sheetName: parsed.sheetName,
-    headers: parsed.headers, mapping, scenario, totalRows: parsed.rows.length, createdBy: actor.id, sourceFileId,
+    headers: parsed.headers, mapping, scenario, totalRows: parsed.rows.length, createdBy: actor.id, sourceFileId, ...(slot && slot > 1 ? { slot } : {}),
   });
   // Extracting the same project file again starts from what was already corrected, not from the untouched sheet.
   const carried = sourceFileId ? await previousEdits(projectId, sourceFileId, String(batch._id)) : new Map<number, { overrides: unknown; edits: unknown[] }>();
@@ -75,7 +76,7 @@ async function previousEdits(projectId: string, sourceFileId: string, exceptBatc
 /** A file the BD / Client Servicing attached to the sales order (handover documents, shop lists, chat files) of this project. */
 async function uploadFromHandoverFile(projectId: string, fileId: string, actor: Actor) {
   const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('salesOrder').lean();
-  const order = project?.salesOrder ? await SalesOrder.findOne({ _id: project.salesOrder, deletedAt: null }).select('handoverDocumentsArray.file handoverMessagesArray.attachments salesprofile.attachments').lean() : null;
+  const order = project?.salesOrder ? await SalesOrder.findOne({ _id: project.salesOrder, deletedAt: null }).select('handoverDocumentsArray.file handoverDocumentsArray.slot handoverMessagesArray.attachments salesprofile.attachments').lean() : null;
   // Every place the Attachments panel lists files from: uploaded handover documents, chat files and the files of the project code request mails.
   const all: (StoredFile | null | undefined)[] = [
     ...(order?.handoverDocumentsArray ?? []).map((d) => d.file as StoredFile | undefined),
@@ -86,7 +87,14 @@ async function uploadFromHandoverFile(projectId: string, fileId: string, actor: 
   if (!file) throw AppError.notFound('That file is not an attachment of this project');
   const { name, content } = await readStoredFile(file);
   if (!/.(xlsx|csv)$/i.test(name)) throw AppError.badRequest('Only Excel (.xlsx) or CSV files can be extracted');
-  return uploadSheet(projectId, { buffer: content, originalname: name, size: content.length }, actor, fileId);
+  // 2026-12-20: a Slot 2, 3... shop list: its shops are tagged with the slot when committed.
+  const slot = (order?.handoverDocumentsArray ?? []).find((d) => String((d.file as StoredFile | undefined)?.fileId) === fileId)?.slot ?? undefined;
+  // 2026-12-21: a Slot 2+ list is read from the shop table (Client Servicing may edit it until it is extracted), not the raw upload.
+  if (slot && slot > 1 && project?.salesOrder) {
+    const t = await exportShops(String(project.salesOrder), slot);
+    return uploadSheet(projectId, { buffer: t.buffer, originalname: name.replace(/\.(xlsx|csv)$/i, '') + '.xlsx', size: t.buffer.length }, actor, fileId, slot);
+  }
+  return uploadSheet(projectId, { buffer: content, originalname: name, size: content.length }, actor, fileId, slot ?? undefined);
 }
 
 export async function uploadFromProjectFile(projectId: string, fileId: string, actor: Actor) {
@@ -341,7 +349,7 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
           return {
             ...v, extra, project: projectId, scenario, seq, siteCode: `${project.code}-S${String(seq).padStart(3, '0')}`,
             sqft: sqftOf(v.width, v.height, v.unit ?? 'ft', v.quantity ?? 1), dupKey: r.dupKey,
-            importBatch: batchId, sourceRow: r.rowNumber, createdBy: actor.id, updatedBy: actor.id,
+            importBatch: batchId, sourceRow: r.rowNumber, createdBy: actor.id, updatedBy: actor.id, ...(locked.slot ? { slot: locked.slot } : {}),
           };
         });
         const res = await Site.insertMany(docs, { ordered: false });

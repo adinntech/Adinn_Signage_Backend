@@ -13,6 +13,7 @@ import { Client } from '../clients/client.model';
 import { clientNameOf, type ClientDetails } from '../clients/clientDetails';
 import { CommunicationMessage } from '../communications/communication.model';
 import { Site } from '../sites/site.model';
+import { SalesOrder } from '../sales/sales.model';
 import { removeProjectConnectData } from '../connect/connect.service';
 import { removeProjectWorkspaceData } from '../workspace/workspace.service';
 import { User } from '../users/user.model';
@@ -172,6 +173,32 @@ export async function getProject(id: string) {
 const LIVE = ['RECCE_ASSIGNED', 'PLANNING', 'IN_PROGRESS', 'CLIENT_APPROVAL'];
 const overdueFilter = (): Record<string, unknown> => ({ targetDate: { $lt: new Date(new Date().toISOString().slice(0, 10)) }, status: { $in: LIVE } });
 
+/**
+ * 2026-12-22: extra shop slots (Slot 2+) Client Servicing sent with no shop of that slot extracted yet, per project (from the
+ * order's shop rows and the project's Sites; a cleared slot has no rows, so it is never pending).
+ */
+export async function pendingSlots(projectIds?: Types.ObjectId[]) {
+  const out = new Map<string, { slot: number; shops: number }[]>();
+  const rows = await SalesOrder.aggregate<{ _id: { p: Types.ObjectId; s: number }; n: number }>([
+    { $match: { deletedAt: null, 'recce.project': projectIds ? { $in: projectIds } : { $ne: null } } },
+    { $unwind: '$handoverShopsArray' },
+    { $match: { 'handoverShopsArray.slot': { $gt: 1 } } },
+    { $group: { _id: { p: '$recce.project', s: '$handoverShopsArray.slot' }, n: { $sum: 1 } } },
+  ]);
+  if (!rows.length) return out;
+  const done = await Site.aggregate<{ _id: { p: Types.ObjectId; s: number } }>([
+    { $match: { deletedAt: null, project: { $in: [...new Set(rows.map((r) => String(r._id.p)))].map((x) => new Types.ObjectId(x)) }, slot: { $gt: 1 } } },
+    { $group: { _id: { p: '$project', s: '$slot' } } },
+  ]);
+  const extracted = new Set(done.map((d) => `${String(d._id.p)}:${d._id.s}`));
+  for (const r of rows) {
+    if (extracted.has(`${String(r._id.p)}:${r._id.s}`)) continue;
+    const k = String(r._id.p);
+    out.set(k, [...(out.get(k) ?? []), { slot: r._id.s, shops: r.n }].sort((a, b) => a.slot - b.slot));
+  }
+  return out;
+}
+
 export async function listProjects(q: z.infer<typeof projectListQuery>, actor: Actor) {
   const filter: Record<string, unknown> = { deletedAt: null };
   for (const [k, f] of [['status', 'status'], ['priority', 'priority'], ['clientId', 'client'], ['ownerId', 'owner'], ['assigneeId', 'assignedTo'], ['requirementType', 'requirementType']] as const) {
@@ -181,6 +208,7 @@ export async function listProjects(q: z.infer<typeof projectListQuery>, actor: A
   if (q.assigned === 'true') filter.assignedTo = { $ne: null };
   if (q.assigned === 'false') filter.assignedTo = null;
   if (q.overdue) Object.assign(filter, overdueFilter());
+  if (q.newSlots) filter._id = { $in: [...(await pendingSlots()).keys()].map((x) => new Types.ObjectId(x)) };
   // ANDed with everything above, so no query parameter (assigned, assigneeId) can widen what an Operations user may see.
   const scope = await projectScope(actor);
   if (Object.keys(scope).length) filter.$and = [scope];
@@ -199,7 +227,9 @@ export async function listProjects(q: z.infer<typeof projectListQuery>, actor: A
       .lean(),
     Project.countDocuments(filter),
   ]);
-  return { items, meta: pageMeta(q.page, q.limit, total) };
+  // 2026-12-22: the New Slot badge of each listed project.
+  const pending = items.length ? await pendingSlots(items.map((p) => p._id as Types.ObjectId)) : new Map();
+  return { items: items.map((p) => ({ ...p, newSlots: pending.get(String(p._id)) ?? [] })), meta: pageMeta(q.page, q.limit, total) };
 }
 
 export async function projectSummary(actor: Actor) {
@@ -210,7 +240,10 @@ export async function projectSummary(actor: Actor) {
   const byStatus = Object.fromEntries(PROJECT_STATUSES.map((s) => [s, 0])) as Record<string, number>;
   for (const r of rows) byStatus[r._id] = r.n;
   const overdue = await Project.countDocuments({ deletedAt: null, ...(await projectScope(actor)), ...overdueFilter() } as Record<string, unknown>);
-  return { total: Object.values(byStatus).reduce((a, b) => a + b, 0), newRequests: byStatus.NEW ?? 0, overdue, byStatus };
+  // 2026-12-22: unique assigned projects (in scope) with a pending extra slot.
+  const pendingIds = [...(await pendingSlots()).keys()].map((x) => new Types.ObjectId(x));
+  const newSlots = pendingIds.length ? await Project.countDocuments({ _id: { $in: pendingIds }, deletedAt: null, assignedTo: { $ne: null }, ...(await projectScope(actor)) } as Record<string, unknown>) : 0;
+  return { total: Object.values(byStatus).reduce((a, b) => a + b, 0), newRequests: byStatus.NEW ?? 0, overdue, byStatus, newSlots };
 }
 
 export async function updateProject(id: string, patch: z.infer<typeof projectPatch>, actor: Actor) {
