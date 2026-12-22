@@ -614,3 +614,131 @@ describe('Session Capture Period View: API (overall route + session route)', () 
     expect((await api().get(`${base(p)}/overall-route`).set(as('FIN'))).status).toBe(403);
   });
 });
+
+describe('GPS recovery: a service heartbeat is not proof that GPS works (approved rule)', () => {
+  const base = (p: string) => `/api/v1/recce-review/tracking/projects/${p}`;
+  const live = async (p: string) => (await api().get(`${base(p)}/live`).set(as('OPS'))).body.data.persons as any[];
+  const overall = async (p: string) => (await api().get(`${base(p)}/overall-route`).set(as('OPS'))).body.data.sessions as any[];
+  const route = async (p: string, s: string) => (await api().get(`${base(p)}/sessions/${s}/route`).set(as('OPS'))).body.data;
+  const ago = (m: number) => new Date(Date.now() - m * 60_000).toISOString();
+
+  it('the upload answer announces gpsAt support; an older body without gpsAt is accepted exactly as before', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-gr0');
+    const s = await sid('EXEC', p);
+    const t = await grantOf('EXEC', 'phone-gr0');
+    const r = await dev(t, { heartbeats: [hb(1, [s])] });
+    expect(r.status).toBe(200);
+    expect(r.body.data.heartbeatGps).toBe(true);
+    const d = await sessionDoc(s);
+    expect(d.tracking?.heartbeatGps ?? null).toBeNull(); // older phone: still the old heartbeat rule
+    expect(d.tracking?.health).toBe('TRACKING');
+    // gpsAt carries no coordinate either: a heartbeat with lat / lng is still refused.
+    expect((await dev(t, { heartbeats: [hb(1, [s], { gpsAt: ago(1), lat: 9.9 })] })).status).toBe(422);
+  });
+
+  it('Karthi scenario: fresh heartbeats with a stale gpsAt still alert (MONITORING_STALLED) and never show "Stationary"', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-gr1');
+    const s = await sid('EXEC', p); // last fix one hour ago
+    const { sweepTracking, monitoringStalled } = await import('../src/modules/project-lifecycle/tracking.service');
+    const { TrackingAlert, TrackingHeartbeat, LocationFix } = await models();
+    const fixesBefore = await LocationFix.countDocuments({ sessions: s });
+    const t = await grantOf('EXEC', 'phone-gr1');
+    // Service alive every 5 min, but the last usable GPS reading was 40 minutes ago.
+    const r = await dev(t, { heartbeats: [hb(11, [s], { gpsAt: ago(40) }), hb(6, [s], { gpsAt: ago(40) }), hb(1, [s], { gpsAt: ago(40) })] });
+    expect(r.body.data.heartbeats.accepted).toHaveLength(3);
+    const d = await sessionDoc(s);
+    expect(d.tracking?.heartbeatGps).toBe(true);
+    expect(d.tracking?.lastHeartbeatAt).toBeTruthy();
+    expect(+d.tracking!.lastGpsAt!).toBeLessThan(Date.now() - 39 * 60_000);
+    expect(monitoringStalled(d as any, new Date())).toBe(true);
+    await sweepTracking(new Date());
+    expect((await sessionDoc(s)).tracking?.health).toBe('INTERRUPTED');
+    const alert = await TrackingAlert.findOne({ session: s, type: 'TRACKING_INTERRUPTED', resolvedAt: null }).lean();
+    expect(alert?.reason).toBe('MONITORING_STALLED');
+    // More fresh heartbeats with the same stale gpsAt never close the alert.
+    await dev(t, { heartbeats: [hb(0, [s], { gpsAt: ago(40) })] });
+    expect(await TrackingAlert.countDocuments({ session: s, type: 'TRACKING_INTERRUPTED', resolvedAt: null })).toBe(1);
+    // Views: not "Current location — Stationary"; the stall and the separate signals are visible.
+    const person = (await live(p)).find((x) => x.sessionId === s);
+    expect(person.lastLocation).toMatchObject({ stale: true, stationary: false });
+    expect(person.tracking.monitoringStalled).toBe(true);
+    expect(person.tracking.lastHeartbeatAt).toBeTruthy();
+    const o = (await overall(p)).find((x) => x.id === s);
+    expect(o.tracking).toMatchObject({ monitoringStalled: true });
+    expect(o.tracking.lastGpsAt).toBeTruthy();
+    const rt = await route(p, s);
+    expect(rt.tracking).toMatchObject({ stale: true, monitoringStalled: true });
+    // Nothing was invented: no GPS point, heartbeats stored with their gpsAt only.
+    expect(await LocationFix.countDocuments({ sessions: s })).toBe(fixesBefore);
+    const stored = await TrackingHeartbeat.findOne({ sessions: s }).lean();
+    expect(stored?.gpsAt).toBeTruthy();
+    expect(Object.keys(stored!).some((k) => ['lat', 'lng', 'accuracy'].includes(k))).toBe(false);
+  });
+
+  it('a fresh gpsAt is GPS evidence: resolves the alert, shows stationary, and the next sweep keeps TRACKING', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-gr2');
+    const s = await sid('EXEC', p);
+    const { sweepTracking } = await import('../src/modules/project-lifecycle/tracking.service');
+    const { TrackingAlert } = await models();
+    await sweepTracking(new Date());
+    expect(await TrackingAlert.countDocuments({ session: s, type: 'TRACKING_INTERRUPTED', resolvedAt: null })).toBe(1);
+    const t = await grantOf('EXEC', 'phone-gr2');
+    await dev(t, { heartbeats: [hb(1, [s], { gpsAt: ago(2) })] });
+    expect(await TrackingAlert.countDocuments({ session: s, type: 'TRACKING_INTERRUPTED', resolvedAt: null })).toBe(0);
+    await sweepTracking(new Date());
+    expect((await sessionDoc(s)).tracking?.health).toBe('TRACKING');
+    const person = (await live(p)).find((x) => x.sessionId === s);
+    expect(person.lastLocation).toMatchObject({ stale: false, stationary: true, label: 'Current location — Stationary' });
+    expect(person.tracking.monitoringStalled).toBe(false);
+  });
+
+  it('gpsAt null (no usable reading yet) or later than its heartbeat never counts; an old gpsAt never moves lastGpsAt back', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-gr3');
+    const s = await sid('EXEC', p);
+    const t = await grantOf('EXEC', 'phone-gr3');
+    await dev(t, { heartbeats: [hb(3, [s], { gpsAt: null }), hb(2, [s], { gpsAt: ago(-30) })] });
+    let d = await sessionDoc(s);
+    expect(d.tracking?.heartbeatGps).toBe(true);
+    expect(d.tracking?.lastGpsAt ?? null).toBeNull();
+    await dev(t, { heartbeats: [hb(1, [s], { gpsAt: ago(2) })] });
+    const first = +(await sessionDoc(s)).tracking!.lastGpsAt!;
+    await dev(t, { heartbeats: [hb(0.5, [s], { gpsAt: ago(30) })] }); // an older reading reported later
+    d = await sessionDoc(s);
+    expect(+d.tracking!.lastGpsAt!).toBe(first);
+  });
+
+  it('Period View: heartbeats during a GPS stall are not state evidence (Unknown after the gap), notes with fresh GPS still are', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-gr4');
+    const s = await sid('EXEC', p); // started one hour ago
+    const t = await grantOf('EXEC', 'phone-gr4');
+    const sn = (minsAgo: number, state: string, gpsAt: string | null) => ({ ...hb(minsAgo, [s], { motionState: state, gpsAt }), eventId: `phone-st-${Date.now()}-${++hbn}` });
+    // Stationary confirmed 55 min ago with fresh GPS, then the GPS stalled: heartbeats keep saying STATIONARY with an old gpsAt.
+    await dev(t, { heartbeats: [sn(55, 'STATIONARY', ago(55)), ...[50, 45, 40, 35, 30, 25, 20, 15, 10, 5, 1].map((m) => hb(m, [s], { gpsAt: ago(55) }))] });
+    const o = (await overall(p)).find((x) => x.id === s);
+    expect(o.periodBasis).toBe('MOTION_STATE');
+    const last = o.periods[o.periods.length - 1];
+    expect(last.kind).toBe('UNKNOWN'); // not "Stationary for an hour" while GPS was silent
+    expect(o.periods.some((x: any) => x.kind === 'STATIONARY')).toBe(true);
+  });
+
+  it('older phones (no gpsAt): the earlier heartbeat rule is unchanged for liveness and stale', async () => {
+    const { gpsLivenessAt, trackingEvidenceAt, monitoringStalled } = await import('../src/modules/project-lifecycle/tracking.service');
+    const started = new Date('2026-12-01T00:00:00Z');
+    const hbAt = new Date('2026-12-01T02:00:00Z');
+    const gps = new Date('2026-12-01T01:30:00Z');
+    expect(+gpsLivenessAt({ lastHeartbeatAt: hbAt })!).toBe(+hbAt);
+    expect(+trackingEvidenceAt({ startedAt: started, tracking: { lastHeartbeatAt: hbAt } })).toBe(+hbAt);
+    // Newer phone: the heartbeat time is ignored, the GPS time counts.
+    expect(+gpsLivenessAt({ lastHeartbeatAt: hbAt, lastGpsAt: gps, heartbeatGps: true })!).toBe(+gps);
+    expect(+trackingEvidenceAt({ startedAt: started, tracking: { lastHeartbeatAt: hbAt, lastGpsAt: gps, heartbeatGps: true } })).toBe(+gps);
+    expect(gpsLivenessAt({ lastHeartbeatAt: hbAt, heartbeatGps: true })).toBeNull();
+    expect(monitoringStalled({ startedAt: started, tracking: { lastHeartbeatAt: hbAt } }, new Date('2026-12-01T02:05:00Z'))).toBe(false);
+    expect(monitoringStalled({ startedAt: started, tracking: { lastHeartbeatAt: hbAt, lastGpsAt: gps, heartbeatGps: true } }, new Date('2026-12-01T02:05:00Z'))).toBe(true);
+    expect(monitoringStalled({ startedAt: started, endedAt: hbAt, tracking: { lastHeartbeatAt: hbAt, lastGpsAt: gps, heartbeatGps: true } }, new Date('2026-12-01T02:05:00Z'))).toBe(false);
+  });
+});

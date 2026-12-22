@@ -104,6 +104,13 @@ const sessionSchema = new Schema(
            * proves the service is alive while no point is stored (the person stays in one place); it counts for tracking health only.
            */
           lastHeartbeatAt: Date,
+          /**
+           * GPS recovery phase: newest usable GPS reading time the phone reported with a heartbeat (`gpsAt`, time only, never a
+           * coordinate). Separate from `lastHeartbeatAt` (service alive) on purpose: a running service with a stuck GPS is a stall.
+           * `heartbeatGps` = this session got heartbeats that carry `gpsAt`, so the heartbeat time is no longer GPS evidence for it.
+           */
+          lastGpsAt: Date,
+          heartbeatGps: Boolean,
           motionState: String,
           captureMode: String,
           /**
@@ -223,6 +230,8 @@ const heartbeatSchema = new Schema(
     at: { type: Date, required: true },
     receivedAt: { type: Date, default: Date.now },
     motionState: { type: String, default: null },
+    /** Newest usable GPS reading the phone had when it sent this heartbeat (time only). Undefined = older phone (field not sent). */
+    gpsAt: { type: Date, default: undefined },
     sessions: { type: [Schema.Types.ObjectId], default: [] },
     projects: { type: [Schema.Types.ObjectId], default: [] },
     expireAt: { type: Date, default: () => new Date(Date.now() + 30 * 24 * 3600_000) },

@@ -39,6 +39,11 @@ projectLifecycleRouter.post('/recce/shops/:siteId/upload-intents', ...field, asy
 
 // Recce Operations / Coordinator / Client Servicing / Super Admin (same roles as Recce Tracking). Read only.
 const review = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR', 'CLIENT_SERVICING')];
+// Assignment Follow-up + automatic End history (cross project, read only): Recce Operations / Coordinator only (approved), inside the
+// existing project scope. SUPER_ADMIN passes requireRole as everywhere.
+const followUp = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
+projectLifecycleRouter.get('/recce-review/tracking/assignment-follow-up', ...followUp, asyncHandler(async (req, res) => ok(res, await auto.assignmentFollowUp(A(req), auto.followUpQuery.parse(req.query)))));
+projectLifecycleRouter.get('/recce-review/tracking/auto-end-history', ...followUp, asyncHandler(async (req, res) => ok(res, await auto.autoEndHistory(A(req), auto.autoEndHistoryQuery.parse(req.query)))));
 projectLifecycleRouter.get('/recce-review/tracking/projects/:projectId/lifecycle', ...review, asyncHandler(async (req, res) => ok(res, await svc.reviewLifecycles(A(req), svc.projectParam.parse(req.params).projectId))));
 
 // Periodic GPS fixes from the phone (one device service for every active project).

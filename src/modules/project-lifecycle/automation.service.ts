@@ -10,14 +10,18 @@ import { User } from '../users/user.model';
 import { evaluate } from './lifecycle.service';
 import { ProjectLifecycle, ProjectWorkSession, TrackingAlert } from './lifecycle.model';
 import { AutomationRun, StartReminder, type ReminderStage } from './automation.model';
+import { AuditLog } from '../audit/auditLog.model';
+import { emitSessionEnded } from './tracking.bus';
 
 /**
  * Daily automation, all driven by the server clock (Asia/Kolkata business day, UTC in the database):
  *  - 3 Start reminders to the person who has pending shops on a project and has not started it that day,
- *  - one escalation to Recce Operations at 09:31 when it is still not started,
- *  - the 21:30 automatic End of every active work session (a session End only: never a project completion).
- * Every stage re-reads the database, uses a unique key (no duplicate), and is skipped (never replayed in a burst) when it is processed
- * later than START_REMINDER_GRACE_MINUTES.
+ *  - one escalation to Recce Operations (default 10:15, after the 08:30 / 09:15 / 10:00 reminders) when it is still not started,
+ *  - the 21:30 automatic End of every active work session (a session End only: never a project completion), with an audit entry, a
+ *    project-room socket update and one Operations summary per project.
+ * Every stage re-reads the database and uses a unique key (no duplicate). A stage processed later than START_REMINDER_GRACE_MINUTES
+ * (backend down / asleep) is caught up once the same day: only the newest missed reminder is sent (older ones are recorded as skipped,
+ * never a burst) and a missed escalation is sent late. The automatic End keeps its own SESSION_AUTO_END_MAX_LATE_HOURS window.
  */
 const IST_MS = 330 * 60_000;
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -36,11 +40,14 @@ const COPY: Record<'REMINDER_1' | 'REMINDER_2' | 'REMINDER_3', (p: string) => { 
 /* ------------------------------------------------ run lock ------------------------------------------------ */
 
 type Job = 'REMINDER_1' | 'REMINDER_2' | 'REMINDER_3' | 'ESCALATION' | 'AUTO_END';
-/** Claims one stage for one date across restarts and instances. A RUNNING claim older than 5 minutes (crashed process) can be taken over; DONE is final. */
-async function claim(job: Job, date: string, scheduledAt: Date, now: Date, late: boolean) {
+/**
+ * Claims one stage for one date across restarts and instances. A RUNNING claim older than 5 minutes (crashed process) can be taken over;
+ * DONE / SKIPPED_LATE are final. `late` = record as skipped (never run); `catchUp` = run once after the grace window (marked on the run).
+ */
+async function claim(job: Job, date: string, scheduledAt: Date, now: Date, late: boolean, catchUp = false) {
   const key = `${job}:${date}`;
   try {
-    const r = await AutomationRun.create({ key, job, businessDate: date, status: late ? 'SKIPPED_LATE' : 'RUNNING', scheduledAt, startedAt: now, finishedAt: late ? now : null });
+    const r = await AutomationRun.create({ key, job, businessDate: date, status: late ? 'SKIPPED_LATE' : 'RUNNING', scheduledAt, startedAt: now, finishedAt: late ? now : null, catchUp: !late && catchUp });
     return late ? null : r;
   } catch (e) {
     if ((e as { code?: number }).code !== 11000) throw e;
@@ -89,7 +96,7 @@ export async function pendingStartTargets(date: string): Promise<StartTarget[]> 
 
 const rkey = (t: { project: unknown; user: unknown }, date: string, stage: ReminderStage) => `${String(t.project)}:${String(t.user)}:${date}:${stage}`;
 
-export async function runReminderStage(stage: 'REMINDER_1' | 'REMINDER_2' | 'REMINDER_3', date: string, now: Date) {
+export async function runReminderStage(stage: 'REMINDER_1' | 'REMINDER_2' | 'REMINDER_3', date: string, now: Date, catchUp = false) {
   const targets = await pendingStartTargets(date);
   const scheduledAt = istInstant(date, stageTimes()[stage]);
   let sent = 0, dup = 0;
@@ -100,13 +107,13 @@ export async function runReminderStage(stage: 'REMINDER_1' | 'REMINDER_2' | 'REM
     if (await startedOn(t.user, t.project, date)) continue;
     const c = COPY[stage](t.code);
     await notify({ recipients: [t.user], kind: 'START_REMINDER', title: c.title, body: c.body, project: { _id: t.project, code: t.code }, dedupe: () => `start-reminder:${key}` });
-    try { await StartReminder.create({ key, project: t.project, user: t.user, channel: t.channel, businessDate: date, stage, status: 'SUBMITTED', scheduledAt, processedAt: now, recipients: [t.user] }); sent++; } catch (e) { if ((e as { code?: number }).code !== 11000) throw e; dup++; }
+    try { await StartReminder.create({ key, project: t.project, user: t.user, channel: t.channel, businessDate: date, stage, status: 'SUBMITTED', reason: catchUp ? 'CATCH_UP' : null, scheduledAt, processedAt: now, recipients: [t.user] }); sent++; } catch (e) { if ((e as { code?: number }).code !== 11000) throw e; dup++; }
   }
   return { targets: targets.length, sent, duplicates: dup };
 }
 
 /** Operations are told once per (person, project, date) when the person is STILL not started after the reminders. */
-export async function runEscalation(date: string, now: Date) {
+export async function runEscalation(date: string, now: Date, catchUp = false) {
   const targets = await pendingStartTargets(date);
   const scheduledAt = istInstant(date, stageTimes().ESCALATION);
   let sent = 0, dup = 0, noRecipient = 0;
@@ -118,7 +125,7 @@ export async function runEscalation(date: string, now: Date) {
     const ops = recipients.length ? await User.find({ _id: { $in: recipients }, isActive: true, deletedAt: null }).select('_id').lean() : [];
     if (!ops.length) { noRecipient++; await StartReminder.create({ key, project: t.project, user: t.user, channel: t.channel, businessDate: date, stage: 'ESCALATION', status: 'SKIPPED', reason: 'NO_OPERATIONS_RECIPIENT', scheduledAt, processedAt: now }).catch(() => undefined); continue; }
     await notify({ recipients: ops.map((o) => o._id), kind: 'START_ESCALATION', title: 'Recce Project Not Started', body: `${t.userName} has not started the assigned project ${t.name} (${t.code}) after the scheduled morning reminders.`, project: { _id: t.project, code: t.code }, dedupe: () => `start-escalation:${key}` });
-    try { await StartReminder.create({ key, project: t.project, user: t.user, channel: t.channel, businessDate: date, stage: 'ESCALATION', status: 'SUBMITTED', scheduledAt, processedAt: now, recipients: ops.map((o) => o._id) }); sent++; } catch (e) { if ((e as { code?: number }).code !== 11000) throw e; dup++; }
+    try { await StartReminder.create({ key, project: t.project, user: t.user, channel: t.channel, businessDate: date, stage: 'ESCALATION', status: 'SUBMITTED', reason: catchUp ? 'CATCH_UP' : null, scheduledAt, processedAt: now, recipients: ops.map((o) => o._id) }); sent++; } catch (e) { if ((e as { code?: number }).code !== 11000) throw e; dup++; }
   }
   return { targets: targets.length, sent, duplicates: dup, noRecipient };
 }
@@ -149,6 +156,12 @@ export async function autoEndSession(sessionId: Types.ObjectId, cutoff: Date, no
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
   await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence invented)
   await onSessionEndedRoute(String(s._id)); // last outstanding road-route batch (metadata only)
+  // Audit (system action): who was affected, why, which run. Written directly (no generic activity broadcast; Operations get the
+  // specific summary below). `user` = the person whose session was closed, `role` SYSTEM, `meta.actor` SYSTEM.
+  const late = +now - +cutoff > env.START_REMINDER_GRACE_MINUTES * 60_000;
+  await AuditLog.create({ user: s.assignee, role: 'SYSTEM', action: 'SESSION_AUTO_ENDED', entity: 'ProjectWorkSession', entityId: s._id, project: s.project, reason: `Daily cutoff ${env.SESSION_AUTO_END_TIME} IST`, meta: { actor: 'SYSTEM', businessDate: date, executionId, effectiveEndAt: effective, processedAt: now, late, channel: s.channel } }).catch((e) => console.error('auto-end audit failed', e));
+  // Live update for office screens of this project (authorized project room only), after the write.
+  emitSessionEnded({ projectId: String(s.project), sessionId: String(s._id), personId: String(s.assignee), endKind: 'AUTO_END', endedAt: effective, processedAt: now });
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'SESSION_AUTO_ENDED', title: 'Project session ended automatically', body: `Your session on ${project?.code ?? 'the project'} ended automatically at ${env.SESSION_AUTO_END_TIME} IST. Your saved recce progress is preserved.`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), dedupe: () => `auto-end:${String(s._id)}` });
   return 'ENDED' as const;
@@ -163,11 +176,40 @@ export function latestCutoff(now: Date) {
   return { date, cutoff: c };
 }
 
+/**
+ * Every session still active at the cutoff is ended, on any project (also a cancelled / completed one: its project status is never
+ * touched). Offline GPS readings captured before the cutoff are still accepted later (the session window ends at `endedAt`).
+ */
 export async function runAutoEnd(date: string, cutoff: Date, now: Date, executionId: string) {
   const active = await ProjectWorkSession.find({ endedAt: null, startedAt: { $lt: cutoff } }).select('_id').lean();
   let ended = 0, skipped = 0;
   for (const a of active) { const r = await autoEndSession(a._id, cutoff, now, executionId, date).catch(() => 'ALREADY_ENDED' as const); if (r === 'ENDED') ended++; else skipped++; }
-  return { active: active.length, ended, skipped };
+  const opsNotified = await notifyOperationsOfAutoEnd(date, executionId);
+  return { active: active.length, ended, skipped, opsNotified };
+}
+
+/**
+ * Recce Operations get ONE summary per project for the run (who was ended at the cutoff). Built from the database (every session this
+ * run closed, also after a crash and takeover of the same run), deduplicated per business date + project + recipient.
+ */
+async function notifyOperationsOfAutoEnd(date: string, executionId: string) {
+  const ended = await ProjectWorkSession.find({ endKind: 'AUTO_END', 'autoEnd.executionId': executionId }).select('project assignee').lean();
+  if (!ended.length) return 0;
+  const byProject = new Map<string, Types.ObjectId[]>();
+  for (const s of ended) byProject.set(String(s.project), [...(byProject.get(String(s.project)) ?? []), s.assignee as Types.ObjectId]);
+  const names = new Map((await User.find({ _id: { $in: ended.map((s) => s.assignee) } }).select('name').lean()).map((u) => [String(u._id), u.name]));
+  const codes = new Map((await Project.find({ _id: { $in: [...byProject.keys()].map(oid) } }).select('code').lean()).map((p) => [String(p._id), p.code]));
+  let notified = 0;
+  for (const [pid, people] of byProject) {
+    const recipients = await stageRecipients('OPS', oid(pid));
+    const ops = recipients.length ? await User.find({ _id: { $in: recipients }, isActive: true, deletedAt: null }).select('_id').lean() : [];
+    if (!ops.length) continue;
+    const code = codes.get(pid) ?? '';
+    const who = [...new Set(people.map((u) => names.get(String(u)) ?? 'A recce person'))];
+    await notify({ recipients: ops.map((o) => o._id), kind: 'ACTIVITY', title: 'Recce sessions ended automatically', body: `${who.length} active recce session(s) on ${code} were ended automatically at ${env.SESSION_AUTO_END_TIME} IST (${who.join(', ')}). Saved recce progress is preserved; the project status is unchanged.`, project: { _id: oid(pid), code }, path: `/recce-tracking?project=${pid}`, dedupe: (r) => `auto-end-ops:${date}:${pid}:${r}` });
+    notified++;
+  }
+  return notified;
 }
 
 /* ------------------------------------------------ scheduler tick ------------------------------------------------ */
@@ -178,12 +220,21 @@ export async function automationTick(now: Date = new Date()) {
   const graceMs = env.START_REMINDER_GRACE_MINUTES * 60_000;
   if (env.START_REMINDER_ENABLED === 'true') {
     const date = businessDate(now);
-    for (const stage of ['REMINDER_1', 'REMINDER_2', 'REMINDER_3', 'ESCALATION'] as const) {
+    // Catch-up after downtime (approved): a stage past its grace window still runs ONCE, within START_REMINDER_CATCHUP_MINUTES of its
+    // time and before the automatic End time. Of the reminders, only the newest one already due is caught up (older missed ones are
+    // recorded SKIPPED_LATE: never a burst). Per-person keys keep every stage idempotent.
+    const dayEnd = istInstant(date, env.SESSION_AUTO_END_TIME);
+    const catchUpMs = env.START_REMINDER_CATCHUP_MINUTES * 60_000;
+    const reminders = ['REMINDER_1', 'REMINDER_2', 'REMINDER_3'] as const;
+    const newestDue = [...reminders].reverse().find((r) => +now >= +istInstant(date, stageTimes()[r]));
+    for (const stage of [...reminders, 'ESCALATION'] as const) {
       const at = istInstant(date, stageTimes()[stage]);
       if (+now < +at) continue;
-      const run = await claim(stage, date, at, now, +now - +at > graceMs);
+      const late = +now - +at > graceMs;
+      const catchUp = late && +now - +at <= catchUpMs && +now < +dayEnd && (stage === 'ESCALATION' || stage === newestDue);
+      const run = await claim(stage, date, at, now, late && !catchUp, catchUp);
       if (!run) continue;
-      const counts = stage === 'ESCALATION' ? await runEscalation(date, now) : await runReminderStage(stage, date, now);
+      const counts = stage === 'ESCALATION' ? await runEscalation(date, now, catchUp) : await runReminderStage(stage, date, now, catchUp);
       await finish(run._id, counts);
       done.push(stage);
     }
@@ -209,7 +260,8 @@ export function startAutomation() {
 /* ------------------------------------------------ Recce Tracking monitor (read only) ------------------------------------------------ */
 
 import { z } from 'zod';
-import { assertProjectAccess } from '../../common/project-access';
+import { assertProjectAccess, projectScope } from '../../common/project-access';
+import { AppError } from '../../common/errors';
 import type { Actor } from '../../common/query';
 import { Vendor } from '../vendors/vendor.model';
 import { onSessionEndedRoute } from './road-route.state';
@@ -222,8 +274,21 @@ export async function startMonitor(actor: Actor, projectId: string, q: z.infer<t
   const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('code name').lean();
   if (!project) return null;
   const date = q.date ?? businessDate(new Date());
+  const rows = await monitorRows(oid(projectId), date);
+  const n = (st: string) => rows.filter((r) => r.status === st).length;
+  return {
+    project: { id: projectId, code: project.code, name: project.name }, date, timezone: 'Asia/Kolkata',
+    schedule: scheduleInfo(),
+    summary: { assigned: rows.length, started: rows.filter((r) => r.startedAt).length, notStarted: rows.filter((r) => !r.startedAt).length, operationsAlerts: rows.filter((r) => r.escalation?.status === 'SUBMITTED').length, manuallyEnded: n('MANUALLY_ENDED') + n('COMPLETED'), autoEnded: n('AUTO_ENDED'), inProgress: n('IN_PROGRESS') },
+    rows,
+  };
+}
+
+const scheduleInfo = () => ({ ...stageTimes(), autoEnd: env.SESSION_AUTO_END_TIME, remindersEnabled: env.START_REMINDER_ENABLED === 'true', autoEndEnabled: env.SESSION_AUTO_END_ENABLED === 'true' });
+
+/** One row per assigned field person of a project for a business date (shared by the project monitor and the cross-project follow-up). */
+async function monitorRows(pid: Types.ObjectId, date: string) {
   const from = dayStartIST(date), to = new Date(+from + 24 * 3600_000);
-  const pid = oid(projectId);
   const people = (await Site.distinct('assignedTo', { project: pid, deletedAt: null, assignedTo: { $ne: null } })) as Types.ObjectId[];
   const users = await User.find({ _id: { $in: people }, role: { $in: ['VENDOR', 'RECCE_EXECUTIVE'] } }).select('name role vendorId').lean();
   const vendors = new Map((await Vendor.find({ _id: { $in: users.map((u) => u.vendorId).filter(Boolean) } }).select('name').lean()).map((v) => [String(v._id), v.name]));
@@ -246,11 +311,96 @@ export async function startMonitor(actor: Actor, projectId: string, q: z.infer<t
       lastSessionEnded: last?.endedAt ?? null, status,
     };
   }).sort((a, b) => a.person.name.localeCompare(b.person.name));
+  return rows;
+}
+
+/* ------------------------------------------------ Assignment Follow-up (cross project, read only) ------------------------------------------------ */
+
+const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/).refine((d) => !Number.isNaN(Date.parse(d)), 'Invalid date');
+const FOLLOW_STATUSES = ['NOT_STARTED', 'REMINDER_1_SENT', 'REMINDER_2_SENT', 'REMINDER_3_SENT', 'OPERATIONS_ALERT_SENT', 'IN_PROGRESS', 'MANUALLY_ENDED', 'COMPLETED', 'FORCE_ENDED', 'AUTO_ENDED'] as const;
+export const followUpQuery = z.object({
+  date: ymd.optional(),
+  projectId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
+  personId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
+  type: z.enum(['IN_HOUSE', 'VENDOR']).optional(),
+  started: z.enum(['true', 'false']).optional(),
+  status: z.enum(FOLLOW_STATUSES).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+}).strict();
+
+/**
+ * Assignment Follow-up: every assigned field person on every open project the caller may see (existing project scope), with the
+ * assignment time, today's Start, reminders, the Operations escalation and how the day's session ended. Read only; no GPS data.
+ */
+export async function assignmentFollowUp(actor: Actor, q: z.infer<typeof followUpQuery>) {
+  const date = q.date ?? businessDate(new Date());
+  if (q.projectId) await assertProjectAccess(actor, q.projectId);
+  const pf: Record<string, unknown> = { deletedAt: null, status: { $nin: CLOSED_PROJECT }, ...(q.projectId ? { _id: oid(q.projectId) } : {}), ...(await projectScope(actor)) };
+  const projects = await Project.find(pf as never).select('code name').sort({ code: 1 }).lean();
+  // Assignment facts per project + person (shop count, first / latest assignment time), one aggregate for all projects.
+  const assigned = await Site.aggregate<{ _id: { p: Types.ObjectId; u: Types.ObjectId }; shops: number; firstAt: Date | null; lastAt: Date | null }>([
+    { $match: { project: { $in: projects.map((p) => p._id) }, deletedAt: null, assignedTo: { $ne: null }, ...(q.personId ? { assignedTo: oid(q.personId) } : {}) } },
+    { $group: { _id: { p: '$project', u: '$assignedTo' }, shops: { $sum: 1 }, firstAt: { $min: '$assignedToAt' }, lastAt: { $max: '$assignedToAt' } } },
+  ]);
+  const facts = new Map(assigned.map((a) => [`${String(a._id.p)}:${String(a._id.u)}`, a]));
+  const withPeople = projects.filter((p) => assigned.some((a) => String(a._id.p) === String(p._id)));
+  const all = [];
+  for (const p of withPeople) {
+    for (const r of await monitorRows(p._id, date)) {
+      const f = facts.get(`${String(p._id)}:${r.person.id}`);
+      if (!f) continue; // person filter
+      all.push({ project: { id: String(p._id), code: p.code, name: p.name }, assignedShops: f.shops, assignedAt: f.firstAt ?? null, lastAssignedAt: f.lastAt ?? null, ...r });
+    }
+  }
+  const rows = all.filter((r) => (!q.type || r.person.type === q.type) && (!q.started || (q.started === 'true') === !!r.startedAt) && (!q.status || r.status === q.status));
   const n = (st: string) => rows.filter((r) => r.status === st).length;
+  const start = (q.page - 1) * q.limit;
   return {
-    project: { id: projectId, code: project.code, name: project.name }, date, timezone: 'Asia/Kolkata',
-    schedule: { ...stageTimes(), autoEnd: env.SESSION_AUTO_END_TIME, remindersEnabled: env.START_REMINDER_ENABLED === 'true', autoEndEnabled: env.SESSION_AUTO_END_ENABLED === 'true' },
+    date, timezone: 'Asia/Kolkata', schedule: scheduleInfo(),
     summary: { assigned: rows.length, started: rows.filter((r) => r.startedAt).length, notStarted: rows.filter((r) => !r.startedAt).length, operationsAlerts: rows.filter((r) => r.escalation?.status === 'SUBMITTED').length, manuallyEnded: n('MANUALLY_ENDED') + n('COMPLETED'), autoEnded: n('AUTO_ENDED'), inProgress: n('IN_PROGRESS') },
-    rows,
+    // filter choices come from the caller's own scope only
+    projects: withPeople.map((p) => ({ id: String(p._id), code: p.code, name: p.name })),
+    people: [...new Map(all.map((r) => [r.person.id, r.person])).values()].sort((a, b) => a.name.localeCompare(b.name)),
+    rows: rows.slice(start, start + q.limit),
+    meta: { page: q.page, limit: q.limit, total: rows.length },
+  };
+}
+
+export const autoEndHistoryQuery = z.object({
+  from: ymd.optional(),
+  to: ymd.optional(),
+  projectId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
+  personId: z.string().regex(/^[a-f\d]{24}$/i).optional(),
+  page: z.coerce.number().int().min(1).default(1),
+  limit: z.coerce.number().int().min(1).max(200).default(50),
+}).strict();
+
+/** Sessions the server ended automatically at the daily cutoff, newest first, within the caller's project scope. No location data. */
+export async function autoEndHistory(actor: Actor, q: z.infer<typeof autoEndHistoryQuery>) {
+  if (q.projectId) await assertProjectAccess(actor, q.projectId);
+  const to = q.to ?? businessDate(new Date());
+  const from = q.from ?? businessDate(new Date(+dayStartIST(to) - 6 * 24 * 3600_000));
+  if (from > to) throw AppError.badRequest('`from` must not be after `to`');
+  const scope = await projectScope(actor);
+  const pids = q.projectId ? [oid(q.projectId)] : Object.keys(scope).length ? (await Project.find({ deletedAt: null, ...scope }).select('_id').lean()).map((p) => p._id) : null;
+  const filter: Record<string, unknown> = { endKind: 'AUTO_END', 'autoEnd.businessDate': { $gte: from, $lte: to }, ...(pids ? { project: { $in: pids } } : {}), ...(q.personId ? { assignee: oid(q.personId) } : {}) };
+  const total = await ProjectWorkSession.countDocuments(filter);
+  const list = await ProjectWorkSession.find(filter).sort({ endedAt: -1, _id: -1 }).skip((q.page - 1) * q.limit).limit(q.limit).select('project assignee channel startedAt endedAt endProcessedAt autoEnd').lean();
+  const users = new Map((await User.find({ _id: { $in: list.map((s) => s.assignee) } }).select('name role vendorId').lean()).map((u) => [String(u._id), u]));
+  const vendors = new Map((await Vendor.find({ _id: { $in: [...users.values()].map((u) => u.vendorId).filter(Boolean) } }).select('name').lean()).map((v) => [String(v._id), v.name]));
+  const projects = new Map((await Project.find({ _id: { $in: list.map((s) => s.project) } }).select('code name status').lean()).map((p) => [String(p._id), p]));
+  return {
+    from, to, timezone: 'Asia/Kolkata', autoEndTime: env.SESSION_AUTO_END_TIME, autoEndEnabled: env.SESSION_AUTO_END_ENABLED === 'true',
+    rows: list.map((s) => {
+      const u = users.get(String(s.assignee)); const p = projects.get(String(s.project));
+      return {
+        sessionId: String(s._id), businessDate: s.autoEnd?.businessDate ?? null,
+        project: { id: String(s.project), code: p?.code ?? '', name: p?.name ?? '', status: p?.status ?? null },
+        person: { id: String(s.assignee), name: u?.name ?? 'Unknown', type: u?.role === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE', vendorName: u?.vendorId ? (vendors.get(String(u.vendorId)) ?? null) : null },
+        startedAt: s.startedAt, effectiveEndAt: s.endedAt, processedAt: s.endProcessedAt ?? null, late: !!s.autoEnd?.late, reason: s.autoEnd?.reason ?? 'DAILY_CUTOFF',
+      };
+    }),
+    meta: { page: q.page, limit: q.limit, total },
   };
 }

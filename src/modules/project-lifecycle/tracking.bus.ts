@@ -28,7 +28,18 @@ export const EVENTS = {
   routeState: 'tracking:route-state',
   /** server -> office: a route JOB changed (ids + job status + seq only); the screen re-reads `/road-route/state` for the counts. */
   routeJob: 'tracking:route-job',
+  /** server -> office: a work session was closed by the server (ids, end kind and times only; never a location). */
+  sessionEnded: 'tracking:session-ended',
 } as const;
+
+/**
+ * A session the SERVER closed (today: the automatic daily End). Sent after the database write, to the project room only (joined after the
+ * REST project-scope check), so only office users who may see this project get it. The screen re-reads REST; the payload has no location,
+ * device id or account data.
+ */
+export function emitSessionEnded(p: { projectId: string; sessionId: string; personId: string; endKind: string; endedAt: Date; processedAt: Date }) {
+  emitToProject(p.projectId, EVENTS.sessionEnded, { v: 1, projectId: p.projectId, sessionId: p.sessionId, person: { id: p.personId }, endKind: p.endKind, endedAt: p.endedAt, processedAt: p.processedAt });
+}
 
 export function emitToDevice(userId: string, deviceId: string | null, event: string, payload: unknown) {
   nsp?.to(deviceRoom(userId, deviceId)).emit(event, payload);

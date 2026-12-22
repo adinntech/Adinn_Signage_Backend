@@ -204,11 +204,18 @@ const schema = z
     /** Daily Start reminders + Operations escalation + 9:30 PM automatic session End (all times Asia/Kolkata, "HH:MM"). Off until enabled. */
     START_REMINDER_ENABLED: z.enum(['true', 'false']).default('false'),
     START_REMINDER_TIME_1: z.string().regex(/^\d{2}:\d{2}$/).default('08:30'),
-    START_REMINDER_TIME_2: z.string().regex(/^\d{2}:\d{2}$/).default('09:00'),
-    START_REMINDER_TIME_3: z.string().regex(/^\d{2}:\d{2}$/).default('09:30'),
-    START_ESCALATION_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('09:31'),
-    /** A stage that is processed later than this many minutes after its scheduled time is skipped (never a burst of missed reminders). */
+    // Approved schedule (2026-12-22): 08:30 / 09:15 / 10:00 reminders, Recce Operations escalation at 10:15.
+    START_REMINDER_TIME_2: z.string().regex(/^\d{2}:\d{2}$/).default('09:15'),
+    START_REMINDER_TIME_3: z.string().regex(/^\d{2}:\d{2}$/).default('10:00'),
+    START_ESCALATION_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('10:15'),
+    /** A stage processed within this many minutes of its time is a normal run; later it is a catch-up (below) or skipped. */
     START_REMINDER_GRACE_MINUTES: z.coerce.number().int().min(1).max(120).default(10),
+    /**
+     * Catch-up after downtime: a stage missed by more than the grace, but processed within this many minutes of its time (same day, before
+     * the automatic End), runs ONCE late: only the newest missed reminder (older missed ones are recorded as skipped, never a burst) and
+     * a missed escalation. 0 = no catch-up (the older behaviour: missed stages are skipped).
+     */
+    START_REMINDER_CATCHUP_MINUTES: z.coerce.number().int().min(0).max(720).default(180),
     SESSION_AUTO_END_ENABLED: z.enum(['true', 'false']).default('false'),
     SESSION_AUTO_END_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('21:30'),
     /** A cutoff older than this many hours is not processed retroactively (the next cutoff ends the session instead). */

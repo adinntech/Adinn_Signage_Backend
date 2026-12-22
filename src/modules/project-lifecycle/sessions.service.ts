@@ -16,7 +16,7 @@ import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert, TrackingHeartbeat } from './lifecycle.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
-import { metres, routeOf, stationaryOf, trackingEvidenceAt } from './tracking.service';
+import { alertMs, gpsLivenessAt, metres, monitoringStalled, routeOf, stationaryOf, trackingEvidenceAt } from './tracking.service';
 import { isStateNote, sessionPeriods } from './periods';
 import { trustedFixes, trustedLast, type TrustSession } from './trusted';
 
@@ -35,20 +35,33 @@ function periodsFor(
   trusted: { capturedAt: Date }[],
   accepted: { capturedAt: Date }[],
   intervals: Parameters<typeof sessionPeriods>[0]['intervals'],
-  notes: { at: Date; motionState?: string | null; eventId?: string | null }[],
+  allNotes: { at: Date; motionState?: string | null; eventId?: string | null; gpsAt?: Date | null }[],
   now: Date,
 ) {
+  // GPS recovery rule: a heartbeat that reports its last usable GPS reading is state evidence only while that reading is recent; during
+  // a GPS stall it proves the service ran, not where the person was, so the gap rule shows Unknown. Older phones (no gpsAt) unchanged.
+  const notes = allNotes.filter((h) => h.gpsAt === undefined || (!!h.gpsAt && +h.at - +h.gpsAt <= alertMs()));
   // GPS points prove tracking was alive (state null); the phone's state comes from its notes and stationary heartbeats only.
   const evidence = [...trusted.map((f) => ({ at: f.capturedAt, state: null })), ...notes.map((h) => ({ at: h.at, state: h.motionState ?? null }))];
   const p = sessionPeriods({ startedAt: s.startedAt, endedAt: s.endedAt ?? null, now, evidence, points: accepted, intervals, hasStateNotes: notes.some((h) => isStateNote(h.eventId)) });
   return { periodBasis: p.basis, periods: p.periods };
 }
 
-export function positionFreshness(fixAt: Date | null | undefined, lastHeartbeatAt: Date | null | undefined, now: Date) {
+/**
+ * `liveAt` = the MOTION liveness time ([gpsLivenessAt]): the last usable GPS reading for phones that report it, the last heartbeat
+ * for older phones. A running service with a stuck GPS therefore shows "Not recent", never "Current location — Stationary".
+ */
+export function positionFreshness(fixAt: Date | null | undefined, liveAt: Date | null | undefined, now: Date) {
   const windowMs = env.TRACKING_ALERT_MINUTES * 60_000;
   const fixStale = !fixAt || +now - +fixAt > windowMs;
-  const heartbeatFresh = !!lastHeartbeatAt && +now - +lastHeartbeatAt <= windowMs && +lastHeartbeatAt <= +now + 60_000;
+  const heartbeatFresh = !!liveAt && +now - +liveAt <= windowMs && +liveAt <= +now + 60_000;
   return { stale: fixStale && !heartbeatFresh, stationary: fixStale && heartbeatFresh };
+}
+
+/** Additive tracking-health facts kept apart (GPS recovery phase): last usable GPS reading and a GPS monitoring stall. */
+function gpsHealth(s: { startedAt: Date; endedAt?: Date | null; tracking?: unknown }, now: Date) {
+  const t = s.tracking as { lastGpsAt?: Date | null; heartbeatGps?: boolean | null } | null | undefined;
+  return { lastGpsAt: t?.lastGpsAt ?? null, monitoringStalled: monitoringStalled(s as Parameters<typeof monitoringStalled>[0], now) };
 }
 import { buildRoadRoute, planSummary, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
 import { eligibleRoutePoints, onSessionEndedRoute, roadRouteOn, routeJobsOn, routeStateOf, trackedRoadBuild } from './road-route.state';
@@ -241,7 +254,7 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
   const r = routeOf(trust.fixes);
   const now = new Date();
   const timeline = timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null });
-  const notes = await TrackingHeartbeat.find({ sessions: s._id }).select('at motionState eventId').sort({ at: 1 }).lean();
+  const notes = await TrackingHeartbeat.find({ sessions: s._id }).select('at motionState eventId gpsAt').sort({ at: 1 }).lean();
   return {
     // Additive (Session Capture Period View): Stationary / Movement / Unknown periods with accepted-point counts (derived, never stored).
     ...periodsFor(s, trust.fixes, r.points, timeline.intervals, notes, now),
@@ -257,7 +270,7 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
     // Additive, derived (never stored): stationary episodes, travel / stationary / unknown intervals and the cleaned path to draw.
     analysis: analysisOf(timeline, MAX_ROUTE_POINTS),
     distanceNote: `Estimated from GPS samples (straight lines between accepted points), not road distance. Points less accurate than ${r.rules.maxAccuracyM} m, repeated readings and jumps faster than ${r.rules.maxSpeedKmh} km/h are left out; missing intervals are not filled in.`,
-    tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, lastFix: s.tracking?.lastFix ?? null, failure: s.tracking?.failure ?? null, nextCaptureAt: s.endedAt || !s.tracking?.lastFixAt ? null : new Date(+s.tracking.lastFixAt + 10 * 60_000), stale: !s.endedAt && +now - +trackingEvidenceAt(s) > env.TRACKING_ALERT_MINUTES * 60_000, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null },
+    tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: s.tracking?.lastFixAt ?? null, lastSyncAt: s.tracking?.lastSyncAt ?? null, lastFix: s.tracking?.lastFix ?? null, failure: s.tracking?.failure ?? null, nextCaptureAt: s.endedAt || !s.tracking?.lastFixAt ? null : new Date(+s.tracking.lastFixAt + 10 * 60_000), stale: !s.endedAt && +now - +trackingEvidenceAt(s) > env.TRACKING_ALERT_MINUTES * 60_000, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null, ...gpsHealth(s, now) },
   };
 }
 
@@ -471,7 +484,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
     const fixed = trustedLast(s.tracking?.lastFixAt, all, trust.fixes);
     const last = fixed === undefined ? s.tracking?.lastFix : fixed;
     const at = fixed === undefined ? (s.tracking?.lastFixAt ?? null) : (fixed?.at ?? null);
-    const fresh = positionFreshness(at, s.endedAt ? null : s.tracking?.lastHeartbeatAt, now);
+    const fresh = positionFreshness(at, s.endedAt ? null : gpsLivenessAt(s.tracking), now);
     const stale = fresh.stale;
     const route = routeOf(trust.fixes);
     const st = stationaryOf(route.points, { now, active: !s.endedAt });
@@ -480,7 +493,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
     return {
       person: { id: String(s.assignee), name: who.get(String(s.assignee))?.name ?? 'Unknown', type: s.channel, vendorName: who.get(String(s.assignee))?.vendorName ?? null },
       sessionId: String(s._id), status: s.endedAt ? 'ENDED' : 'ACTIVE', startedAt: s.startedAt, endedAt: s.endedAt ?? null, durationMs: fullMs(s, now),
-      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: at, lastSyncAt: s.tracking?.lastSyncAt ?? null, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },
+      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: at, lastSyncAt: s.tracking?.lastSyncAt ?? null, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null, ...gpsHealth(s, now) },
       lastLocation: last?.lat != null ? { lat: last.lat, lng: last.lng, accuracy: last.accuracy, at, stale, live: !stale && !s.endedAt, label, stationary: fresh.stationary && !s.endedAt } : null,
       locationAvailable: last?.lat != null,
       distanceTravelledM: Math.round(route.distanceM),
@@ -568,7 +581,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
   const bySession = new Map<string, typeof fixes>();
   for (const f of fixes) for (const sid of f.sessions) { const k = String(sid); if (!bySession.has(k)) bySession.set(k, []); bySession.get(k)!.push(f); }
   // Status-only state notes / heartbeats (no coordinate) for the Period View; one query for the picked sessions.
-  const notes = ids.length ? await TrackingHeartbeat.find({ sessions: { $in: ids } }).select('at motionState sessions eventId').sort({ at: 1 }).lean() : [];
+  const notes = ids.length ? await TrackingHeartbeat.find({ sessions: { $in: ids } }).select('at motionState sessions eventId gpsAt').sort({ at: 1 }).lean() : [];
   const alerts = ids.length ? await TrackingAlert.find({ session: { $in: ids } }).select('session type reason openedAt resolvedAt').lean() : [];
   // Additive (Phase 3d): route-job counts per session in ONE aggregate (metadata only; null when route jobs are off).
   const jobsOn = routeJobsOn();
@@ -591,7 +604,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
     const fixed = trustedLast(s.tracking?.lastFixAt, mine, trust.fixes);
     const lastFix = fixed === undefined ? s.tracking?.lastFix : fixed;
     const lastAt = fixed === undefined ? (s.tracking?.lastFixAt ?? null) : (fixed?.at ?? null);
-    const fresh = positionFreshness(lastAt, s.endedAt ? null : s.tracking?.lastHeartbeatAt, now);
+    const fresh = positionFreshness(lastAt, s.endedAt ? null : gpsLivenessAt(s.tracking), now);
     const stale = !s.endedAt && fresh.stale;
     return {
       id: String(s._id), number: number.get(String(s._id)) ?? null,
@@ -615,7 +628,9 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
         // Additive (Phase 3d): server-side facts only (never the phone's own queue, which the server cannot see).
         lastSyncAt: s.tracking?.lastSyncAt ?? null, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null, captureMode: s.tracking?.captureMode ?? null, motionState: s.tracking?.motionState ?? null,
         // Additive (Phase 3e): mode of the tracking grant that fed this session (null = legacy grant / app upload path).
-        grantCaptureMode: (s.tracking as { grantCaptureMode?: string | null } | undefined)?.grantCaptureMode ?? null },
+        grantCaptureMode: (s.tracking as { grantCaptureMode?: string | null } | undefined)?.grantCaptureMode ?? null,
+        // Additive (GPS recovery): last usable GPS reading the phone reported, and a stall (service alive, GPS silent).
+        ...gpsHealth(s, now) },
       routeJobs: jobsOf(String(s._id)),
       alerts: alerts.filter((a) => String(a.session) === String(s._id)).map((a) => ({ type: a.type, reason: a.reason, openedAt: a.openedAt, resolvedAt: a.resolvedAt ?? null, status: a.resolvedAt ? 'RESOLVED' : 'OPEN' })),
     };
