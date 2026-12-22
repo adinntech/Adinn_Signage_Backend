@@ -11,7 +11,7 @@ import { Site } from '../sites/site.model';
 import { acceptOnDemand } from './capture.service';
 import { emitPersisted } from './tracking.bus';
 import { noteTrustedPoints } from './road-route.state';
-import { FAULT_REASONS, LocationFix, MOTION_STATES, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert } from './lifecycle.model';
+import { CAPTURE_MODES, FAULT_REASONS, LocationFix, MOTION_STATES, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert, TrackingHeartbeat } from './lifecycle.model';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const MIN = 60_000;
@@ -51,11 +51,14 @@ export const fixesBody = z.object({
     // ON_DEMAND: sent by the phone with its Current Location reading (additive; older values unchanged).
     captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED', 'ON_DEMAND']).optional(),
     motionState: z.enum(MOTION_STATES).optional(), // additive, informational
+    captureMode: z.enum(CAPTURE_MODES).optional(), // additive (Phase 3): which capture mode produced the reading
 
   }).strict()).max(100).default([]),
   faults: z.array(z.object({ eventId, at: z.coerce.date(), reason: z.enum(FAULT_REASONS), sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(50).default([]),
   /** Shop screen opened / closed in the app (interaction time, not physical arrival). */
   shopEvents: z.array(z.object({ eventId, at: z.coerce.date(), kind: z.enum(SHOP_EVENT_KINDS), reason: z.enum(SHOP_EVENT_REASONS), siteId: objectId, sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(100).default([]),
+  /** MOTION stationary heartbeats (additive): status only, no coordinate fields exist in this shape on purpose. */
+  heartbeats: z.array(z.object({ eventId, at: z.coerce.date(), motionState: z.enum(MOTION_STATES), sessionIds: z.array(objectId).min(1).max(20) }).strict()).max(50).default([]),
 }).strict();
 
 /** Quality label from horizontal accuracy (metres). Not an eligibility rule: a Low reading is stored as evidence and labelled. */
@@ -178,7 +181,7 @@ export async function recordLifecycleFix(userId: string, session: { _id: Types.O
 
 export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>, opts: { via?: 'APP' | 'NATIVE' } = {}) {
   const now = new Date();
-  const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds)])];
+  const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds), ...input.heartbeats.flatMap((f) => f.sessionIds)])];
   // Client ids are candidates only: a session counts when it belongs to THIS login.
   const candidates = ids.length ? ((await ProjectWorkSession.find({ _id: { $in: ids.map(oid) }, assignee: oid(actor.id) }).select('project startedAt endedAt deviceId tracking.boundDeviceId').lean()) as unknown as Sess[]) : [];
   // A session of a deleted project takes nothing more.
@@ -228,7 +231,7 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
     const verification = !sessions.length ? 'OTHER_DEVICE' : suspect ? 'CLOCK_SUSPECT' : other ? 'OTHER_DEVICE' : +now - +at > LATE_MS ? 'ACCEPTED_LATE' : 'ACCEPTED';
     const r = await LocationFix.updateOne(
       { user: oid(actor.id), eventId: f.eventId },
-      { $setOnInsert: { user: oid(actor.id), eventId: f.eventId, deviceId: input.deviceId ?? null, capturedAt: at, receivedAt: now, lat: f.lat, lng: f.lng, accuracy: f.accuracy, provider: f.provider ?? null, source: 'PERIODIC', sessions: sessions.map((s) => s._id), projects: [...new Set(named.map((s) => String(s.project)))].map(oid), ...(refused.length ? { otherDeviceSessions: refused.map((s) => s._id) } : {}), verification, elapsedMs: f.elapsedMs ?? null, batchId: input.batchId ?? null, speed: f.speed ?? null, bearing: f.bearing ?? null, mock: f.mock ?? null, fixAgeMs: f.fixAgeMs ?? null, quality: qualityOf(f.accuracy), captureReason: f.captureReason ?? null, motionState: f.motionState ?? null, via: opts.via ?? 'APP' } },
+      { $setOnInsert: { user: oid(actor.id), eventId: f.eventId, deviceId: input.deviceId ?? null, capturedAt: at, receivedAt: now, lat: f.lat, lng: f.lng, accuracy: f.accuracy, provider: f.provider ?? null, source: 'PERIODIC', sessions: sessions.map((s) => s._id), projects: [...new Set(named.map((s) => String(s.project)))].map(oid), ...(refused.length ? { otherDeviceSessions: refused.map((s) => s._id) } : {}), verification, elapsedMs: f.elapsedMs ?? null, batchId: input.batchId ?? null, speed: f.speed ?? null, bearing: f.bearing ?? null, mock: f.mock ?? null, fixAgeMs: f.fixAgeMs ?? null, quality: qualityOf(f.accuracy), captureReason: f.captureReason ?? null, motionState: f.motionState ?? null, captureMode: f.captureMode ?? null, via: opts.via ?? 'APP' } },
       { upsert: true },
     );
     if (!r.upsertedCount) { duplicate.push(f.eventId); continue; }
@@ -249,6 +252,9 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   }
 
   for (const [sid, t] of touched) await touchSession(sid, t.newest, t.eventId, t.fix, t.n, now);
+  // Diagnostics: the capture mode the phone reports for this session (newest batch wins; absent = older app, not written).
+  const modes = new Set(sorted.filter((f) => f.source !== 'ON_DEMAND' && f.captureMode).map((f) => f.captureMode!));
+  if (modes.size === 1 && touched.size) await ProjectWorkSession.updateMany({ _id: { $in: [...touched.keys()].map(oid) }, endedAt: null }, { $set: { 'tracking.captureMode': [...modes][0] } });
   // Phase 2: new trusted readings may open an outstanding road-route batch (metadata only; never calls the road service, never throws).
   if (touched.size) await noteTrustedPoints([...touched.keys()]);
 
@@ -262,11 +268,48 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   }
 
   const shop = await ingestShopEvents(actor, input.shopEvents, byId, now);
+  const heartbeats = await ingestHeartbeats(actor, input.heartbeats, byId, input.deviceId, now);
 
   const all = await ProjectWorkSession.find({ _id: { $in: ids.filter((i) => Types.ObjectId.isValid(i)).map(oid) }, assignee: oid(actor.id) }).select('project endedAt tracking.boundDeviceId').lean();
   // `otherDevice` (additive): the session is bound to another phone, so this phone's readings stay raw history for it.
   const live = new Map(all.map((s) => [String(s._id), { id: String(s._id), projectId: String(s.project), active: !s.endedAt && alive.has(String(s.project)), otherDevice: !deviceMayFeed(s as unknown as Sess, input.deviceId) }]));
-  return { accepted, duplicate, rejected, otherDevice, shopEvents: shop, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false, otherDevice: false }) };
+  return { accepted, duplicate, rejected, otherDevice, shopEvents: shop, heartbeats, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false, otherDevice: false }) };
+}
+
+/**
+ * MOTION stationary heartbeats: stored once per (user, eventId) and noted on every session this phone may feed (same owner rule as a
+ * live location: device binding, and an unbound session started on another phone is not touched). They move `lastHeartbeatAt` only
+ * forward, never `lastFix`, the route, the fix count or the live map. A heartbeat never resolves an alert by itself older than the window.
+ */
+async function ingestHeartbeats(actor: Actor, list: z.infer<typeof fixesBody>['heartbeats'], byId: Map<string, Sess>, deviceId: string | undefined, now: Date) {
+  const accepted: string[] = [];
+  const duplicate: string[] = [];
+  const rejected: { eventId: string; reason: string }[] = [];
+  for (const h of [...list].sort((a, b) => +a.at - +b.at)) {
+    if (+h.at > +now + FUTURE_TOLERANCE_MS || +now - +h.at > MAX_AGE_MS) { rejected.push({ eventId: h.eventId, reason: 'BAD_TIMESTAMP' }); continue; }
+    const sessions = h.sessionIds.map((id) => byId.get(id))
+      .filter((s): s is Sess => !!s && !s.endedAt && insideWindow(s, h.at, now) && deviceMayFeed(s, deviceId) && !(deviceId && s.deviceId && s.deviceId !== deviceId));
+    if (!sessions.length) { rejected.push({ eventId: h.eventId, reason: 'NO_VALID_SESSION' }); continue; }
+    const r = await TrackingHeartbeat.updateOne(
+      { user: oid(actor.id), eventId: h.eventId },
+      { $setOnInsert: { user: oid(actor.id), eventId: h.eventId, deviceId: deviceId ?? null, at: h.at, receivedAt: now, motionState: h.motionState, sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map(oid) } },
+      { upsert: true },
+    );
+    if (!r.upsertedCount) { duplicate.push(h.eventId); continue; }
+    accepted.push(h.eventId);
+    for (const s of sessions) {
+      const won = await ProjectWorkSession.updateOne(
+        { _id: s._id, endedAt: null, $or: [{ 'tracking.lastHeartbeatAt': null }, { 'tracking.lastHeartbeatAt': { $lt: h.at } }] },
+        { $set: { 'tracking.lastHeartbeatAt': h.at, 'tracking.motionState': h.motionState, 'tracking.captureMode': 'MOTION', 'tracking.lastSyncAt': now } },
+      );
+      // A recent heartbeat proves the service runs again: same rule as a recent fix (an old offline heartbeat never resolves it).
+      if (won.modifiedCount && +now - +h.at <= alertMs()) {
+        await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { 'tracking.health': 'TRACKING' } });
+        await TrackingAlert.updateMany({ session: s._id, type: 'TRACKING_INTERRUPTED', resolvedAt: null }, { $set: { resolvedAt: now } });
+      }
+    }
+  }
+  return { accepted, duplicate, rejected };
 }
 
 /**
@@ -323,6 +366,17 @@ async function officeRecipients(projectId: Types.ObjectId) {
   return [...(await stageRecipients('OPS', projectId)), ...(await stageRecipients('CS', projectId))];
 }
 
+/**
+ * Newest proof that tracking works: the newest accepted fix or (MOTION) stationary heartbeat; the session start when neither exists.
+ * Without heartbeats this is exactly the old `lastFixAt ?? startedAt`.
+ */
+export function trackingEvidenceAt(s: { startedAt: Date; tracking?: { lastFixAt?: Date | null; lastHeartbeatAt?: Date | null } | null }) {
+  const fix = s.tracking?.lastFixAt ? +s.tracking.lastFixAt : 0;
+  const hb = s.tracking?.lastHeartbeatAt ? +s.tracking.lastHeartbeatAt : 0;
+  const best = Math.max(fix, hb);
+  return best > 0 ? new Date(best) : s.startedAt;
+}
+
 /** Every few minutes: marks stale active sessions, opens ONE alert per interruption episode, warns about long sessions. */
 export async function sweepTracking(now = new Date()) {
   const all = await ProjectWorkSession.find({ endedAt: null }).select('project assignee channel startedAt tracking').lean();
@@ -331,7 +385,7 @@ export async function sweepTracking(now = new Date()) {
   const opened = new Map<string, { project: Types.ObjectId; code: string; alertId: Types.ObjectId; reason: string }[]>();
   const codes = new Map((await Project.find({ _id: { $in: [...new Set(active.map((s) => String(s.project)))].map(oid) } }).select('code').lean()).map((p) => [String(p._id), p.code]));
   for (const s of active) {
-    const ref = s.tracking?.lastFixAt ?? s.startedAt;
+    const ref = trackingEvidenceAt(s);
     const gap = +now - +ref;
     const health = gap > alertMs() ? 'INTERRUPTED' : gap > alertMs() * 0.8 ? 'DELAYED' : 'TRACKING';
     if (s.tracking?.health !== health) await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { 'tracking.health': health } });

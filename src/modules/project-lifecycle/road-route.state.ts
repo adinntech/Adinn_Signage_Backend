@@ -12,6 +12,8 @@ import { emitRouteState } from './tracking.bus';
  * and a COMPLETED event only after the road service really answered. No Google content is stored or emitted here.
  */
 export const roadRouteOn = () => env.TRACKING_ROAD_ROUTE !== 'OFF' && !!env.GOOGLE_MAPS_API_KEY;
+/** Batch metadata is recorded when the road service is on, or when the route-job queue is switched on by itself (no provider calls). */
+export const routeJobsOn = () => roadRouteOn() || env.TRACKING_ROUTE_JOBS === 'true';
 const oid = (id: string) => new Types.ObjectId(id);
 /** A VIEW build still PENDING after this long was interrupted (process restart): shown as FAILED / INTERRUPTED, never as running. */
 export const VIEW_STALE_MS = 5 * 60_000;
@@ -20,6 +22,7 @@ type Doc = {
   requestId: string; project: unknown; session: unknown; person: unknown; trigger: string; scope: string; status: string;
   fromAt?: Date | null; toAt?: Date | null; inputPoints?: number; retryCount?: number; roadSegments?: number; pendingSegments?: number; failedSegments?: number;
   failureReason?: string | null; resolvedBy?: string | null; createdAt: Date; completedAt?: Date | null; requests?: number; windows?: number; late?: boolean;
+  job?: { status?: string; attempts?: number; pointCount?: number | null; estimatedRequests?: number | null; processedAt?: Date | null; lastRequestAt?: Date | null; failureCode?: string | null; batchSequence?: number | null } | null;
 };
 
 /** Public view of a record (REST and socket share it). A VIEW record left PENDING by a restart reads as FAILED / INTERRUPTED. */
@@ -31,12 +34,15 @@ export function viewOf(d: Doc, now = new Date()) {
     roadSegments: d.roadSegments ?? 0, pendingSegments: d.pendingSegments ?? 0, failedSegments: d.failedSegments ?? 0,
     failureReason: stale ? 'INTERRUPTED' : (d.failureReason ?? null), resolvedBy: d.resolvedBy ?? null,
     createdAt: d.createdAt, completedAt: d.completedAt ?? null, at: d.completedAt ?? d.createdAt, late: !!d.late,
+    // Additive (Phase 3c): processing metadata of a batch; null for VIEW records.
+    job: d.job ? { status: d.job.status ?? 'PENDING', attempts: d.job.attempts ?? 0, pointCount: d.job.pointCount ?? null, estimatedRequests: d.job.estimatedRequests ?? null, processedAt: d.job.processedAt ?? null, lastRequestAt: d.job.lastRequestAt ?? null, failureCode: d.job.failureCode ?? null, batchSequence: d.job.batchSequence ?? null } : null,
   };
 }
 const emit = (d: Doc) => {
   const v = viewOf(d);
-  emitRouteState({ requestId: v.requestId, projectId: v.projectId, sessionId: v.sessionId, personId: v.personId, trigger: v.trigger, scope: v.scope, status: v.status, fromAt: v.fromAt, toAt: v.toAt, inputPoints: v.inputPoints, retryCount: v.retryCount, roadSegments: v.roadSegments, pendingSegments: v.pendingSegments, failedSegments: v.failedSegments, failureReason: v.failureReason, resolvedBy: v.resolvedBy, late: v.late, at: v.at });
+  emitRouteState({ requestId: v.requestId, projectId: v.projectId, sessionId: v.sessionId, personId: v.personId, trigger: v.trigger, scope: v.scope, status: v.status, fromAt: v.fromAt, toAt: v.toAt, inputPoints: v.inputPoints, retryCount: v.retryCount, roadSegments: v.roadSegments, pendingSegments: v.pendingSegments, failedSegments: v.failedSegments, failureReason: v.failureReason, resolvedBy: v.resolvedBy, late: v.late, at: v.at, jobStatus: v.job?.status ?? null });
 };
+export const emitRouteDoc = (d: unknown) => emit(d as Doc);
 
 /* ------------------------------------------------ VIEW builds (authorised retrieval) ------------------------------------------------ */
 
@@ -95,6 +101,10 @@ async function settleBatches(meta: ViewMeta, build: RoadBuild, status: RouteRequ
   }
   const open = await RoadRouteRequest.find(filter).select('requestId').lean();
   const c = counts(build);
+  // Request metadata on the covered batches (time only; the geometry itself went to the screen and was not kept).
+  const covered: Record<string, unknown> = { ...filter };
+  delete covered.status;
+  await RoadRouteRequest.updateMany({ ...covered, job: { $ne: null } }, { $set: { 'job.lastRequestAt': new Date() } });
   for (const o of open) await finish(o.requestId, status, { resolvedBy: requestId, retryCount: build.retries, failureReason: build.issueCode, ...c });
 }
 
@@ -124,12 +134,14 @@ export async function eligibleRoutePoints(s: TrustSess) {
  *    includes them. Nothing is fabricated or re-dated: the readings keep their capture time and are ordered by it.
  */
 export async function noteTrustedPoints(sessionIds: string[], opts: { final?: boolean } = {}) {
-  if (!roadRouteOn()) return [] as string[];
+  if (!routeJobsOn()) return [] as string[];
   const opened: string[] = [];
   const open = async (s: { _id: Types.ObjectId; project: Types.ObjectId; assignee: Types.ObjectId }, requestId: string, trigger: RouteRequestTrigger, fromAt: Date, toAt: Date, n: number, late: boolean) => {
     const now = new Date();
     try {
-      const doc = await RoadRouteRequest.create({ requestId, project: s.project, session: s._id, person: s.assignee, trigger, scope: 'ALL', status: 'PENDING', fromAt, toAt, inputPoints: n, late, createdAt: now, transitions: [{ at: now, status: 'PENDING' }] });
+      const seq = (await RoadRouteRequest.countDocuments({ session: s._id, trigger: { $in: ['BATCH', 'SESSION_END'] } })) + 1;
+      const deviceId = (s as { tracking?: { boundDeviceId?: string | null } | null; deviceId?: string | null }).tracking?.boundDeviceId ?? (s as { deviceId?: string | null }).deviceId ?? null;
+      const doc = await RoadRouteRequest.create({ requestId, project: s.project, session: s._id, person: s.assignee, trigger, scope: 'ALL', status: 'PENDING', fromAt, toAt, inputPoints: n, late, createdAt: now, transitions: [{ at: now, status: 'PENDING' }], job: { status: 'PENDING', attempts: 0, nextRetryAt: now, batchSequence: seq, deviceId } });
       emit(doc.toObject() as Doc);
       opened.push(requestId);
     } catch (e) {
@@ -163,8 +175,25 @@ export async function noteTrustedPoints(sessionIds: string[], opts: { final?: bo
   return opened;
 }
 
-/** Session ended (End, Complete & End, Force End, automatic End): the remaining readings become the last outstanding batch. */
-export const onSessionEndedRoute = (sessionId: string) => noteTrustedPoints([sessionId], { final: true }).catch(() => [] as string[]);
+/**
+ * Session ended (End, Complete & End, Force End, automatic End): the remaining readings become the last outstanding batch, and batches
+ * already prepared are marked FINALIZED (metadata only; no road-service call, no claim that a road route exists).
+ */
+export const onSessionEndedRoute = async (sessionId: string) => {
+  const opened = await noteTrustedPoints([sessionId], { final: true }).catch(() => [] as string[]);
+  await finalizeReadyJobs(sessionId).catch(() => undefined);
+  return opened;
+};
+
+/** READY batches of an ended session become FINALIZED (unprocessed ones become FINALIZED when the worker prepares them). */
+export async function finalizeReadyJobs(sessionId: string) {
+  const now = new Date();
+  const rows = await RoadRouteRequest.find({ session: oid(sessionId), 'job.status': 'READY' }).select('requestId').lean();
+  for (const r of rows) {
+    const d = await RoadRouteRequest.findOneAndUpdate({ requestId: r.requestId, 'job.status': 'READY' }, { $set: { 'job.status': 'FINALIZED', 'job.finalizedAt': now } }, { new: true }).lean();
+    if (d) emit(d as unknown as Doc);
+  }
+}
 
 /* ------------------------------------------------ REST recovery ------------------------------------------------ */
 
@@ -175,8 +204,22 @@ export async function routeStateOf(sessionId: string) {
   const list = rows.map((r) => viewOf(r, now));
   const views = list.filter((r) => r.trigger === 'VIEW');
   const lastCompleted = views.find((r) => r.status === 'COMPLETED') ?? null;
+  // Job counters over ALL batches of the session (not just the 20 newest records).
+  const agg = await RoadRouteRequest.aggregate<{ _id: string; n: number; lastProcessedAt: Date | null; lastRequestAt: Date | null }>([
+    { $match: { session: oid(sessionId), job: { $ne: null } } },
+    { $group: { _id: '$job.status', n: { $sum: 1 }, lastProcessedAt: { $max: '$job.processedAt' }, lastRequestAt: { $max: '$job.lastRequestAt' } } },
+  ]);
+  const by = (k: string) => agg.find((a) => a._id === k)?.n ?? 0;
+  const maxOf = (k: 'lastProcessedAt' | 'lastRequestAt') => agg.reduce<Date | null>((m, a) => (a[k] && (!m || +a[k]! > +m) ? a[k]! : m), null);
+  const sess = await ProjectWorkSession.findById(sessionId).select('endedAt').lean();
+  const unfinished = by('PENDING') + by('PROCESSING') + by('RETRY_PENDING');
+  const jobs = {
+    pending: by('PENDING'), processing: by('PROCESSING'), ready: by('READY'), retryPending: by('RETRY_PENDING'), failed: by('FAILED'), finalized: by('FINALIZED'),
+    lastProcessedAt: maxOf('lastProcessedAt'), lastRequestAt: maxOf('lastRequestAt'),
+    finalization: !sess?.endedAt ? 'SESSION_ACTIVE' : unfinished ? 'FINALIZING' : 'FINALIZED',
+  };
   return {
-    sessionId, enabled: roadRouteOn(), generatedAt: now,
+    sessionId, enabled: roadRouteOn(), jobsEnabled: routeJobsOn(), generatedAt: now, jobs,
     latest: views[0] ?? null,
     lastCompletedAt: lastCompleted?.completedAt ?? null,
     outstanding: list.filter((r) => r.trigger !== 'VIEW' && r.status === 'PENDING'),

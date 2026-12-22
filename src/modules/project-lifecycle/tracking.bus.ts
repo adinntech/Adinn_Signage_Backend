@@ -67,6 +67,8 @@ export type RouteStatePayload = {
   failureReason: string | null; resolvedBy: string | null; at: Date;
   /** Additive (Phase 2.1): a batch of late (offline) readings inside an already batched range. */
   late?: boolean;
+  /** Additive (Phase 3c): processing state of a batch (PENDING | PROCESSING | READY | RETRY_PENDING | FAILED | FINALIZED); null for VIEW. */
+  jobStatus?: string | null;
 };
 /**
  * Route state of one session (versioned). Ids, times, counts and a failure code only: no coordinates, no road geometry, no device id, no

@@ -22,7 +22,17 @@ export async function issueGrant(actor: Actor, deviceId: string) {
   await TrackingGrant.updateMany({ user: new Types.ObjectId(actor.id), deviceId, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'REISSUED' } });
   dropGrantSockets(old.map((g) => String(g._id)));
   await TrackingGrant.create({ tokenHash: sha(token), user: new Types.ObjectId(actor.id), deviceId, expiresAt });
-  return { token, expiresAt };
+  // Additive: older apps ignore captureMode and keep the 10-minute capture.
+  return { token, expiresAt, captureMode: captureModeFor(actor.id) };
+}
+
+/**
+ * The capture mode a login's phone should use. MOTION only when the server switch says MOTION and (if an allow-list is set) the login is
+ * on it; everything else, including an unset switch, is INTERVAL (the existing behaviour). Never enabled for everyone by accident.
+ */
+export function captureModeFor(userId: string): 'INTERVAL' | 'MOTION' {
+  if (env.TRACKING_CAPTURE_MODE !== 'MOTION') return 'INTERVAL';
+  return env.trackingMotionUsers.size === 0 || env.trackingMotionUsers.has(userId) ? 'MOTION' : 'INTERVAL';
 }
 
 /** Sign out (and any other security event): every background-upload permission of the person stops at once. */

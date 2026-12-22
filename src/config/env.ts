@@ -61,6 +61,13 @@ const schema = z
      * Routes API requests and needs business approval first. The stored GPS points are never changed.
      */
     TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE']).default('OFF'),
+    /**
+     * Route-job metadata queue (Phase 3c, Option 1): batches of trusted readings are recorded and prepared in MongoDB even while the road
+     * service is OFF. Preparation never calls the road service and never stores geometry. 'false' (default) = only when TRACKING_ROAD_ROUTE is on.
+     */
+    TRACKING_ROUTE_JOBS: z.enum(['true', 'false']).default('false'),
+    TRACKING_ROUTE_JOB_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(3),
+    TRACKING_ROUTE_JOB_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(5),
     /** Upper bound of Routes API requests for one session route (each request covers up to 25 recorded points). */
     TRACKING_ROAD_ROUTE_MAX_REQUESTS: z.coerce.number().int().min(1).max(100).default(20),
     /** Routes API requests the server may send per UTC day (counter in memory; a restart resets it). Route geometry is never cached or stored. */
@@ -220,6 +227,15 @@ const schema = z
     GPS_QUALITY_ACCEPTABLE_M: z.coerce.number().min(1).max(5000).default(50),
     /** Lifetime of the Android background-upload permission (re-issued whenever the app opens with an active session). */
     TRACKING_GRANT_DAYS: z.coerce.number().int().min(1).max(30).default(7),
+    /**
+     * Phase 3 capture mode handed to the Android service with the tracking grant. INTERVAL (default) = the legacy 10-minute capture,
+     * unchanged. MOTION = 30 s moving / 60 s stationary monitoring with a point every >= 50 m and a 5-minute stationary heartbeat.
+     * TRACKING_MOTION_USER_IDS (comma list of user ids) limits MOTION to those logins (staged rollout); empty = every field login.
+     */
+    TRACKING_CAPTURE_MODE: z.enum(['INTERVAL', 'MOTION']).default('INTERVAL'),
+    TRACKING_MOTION_USER_IDS: z.string().default(''),
+    /** Upload requests per minute per login on the tracking ingest routes (30 s tracking needs ~2; offline sync sends 100 fixes per request). */
+    TRACKING_INGEST_RATE_PER_MIN: z.coerce.number().int().min(10).max(10000).default(120),
     ROUTE_MAX_SPEED_KMH: z.coerce.number().int().min(10).max(1000).default(150),
     /** When true, a plan the client accepted can no longer be edited (the original rule). Off for now so shops can be moved to another login. */
     PLAN_LOCK_AFTER_CLIENT_ACCEPT: z.enum(['true', 'false']).default('false'),
@@ -287,6 +303,7 @@ export const env = {
   shopContactVerification: parsed.data.SHOP_CONTACT_VERIFICATION !== 'false',
   projectLifecycle: parsed.data.PROJECT_LIFECYCLE !== 'false',
   trackingDeviceBound: parsed.data.TRACKING_DEVICE_BOUND === 'true',
+  trackingMotionUsers: new Set(parsed.data.TRACKING_MOTION_USER_IDS.split(',').map((x) => x.trim()).filter(Boolean)),
   /** Zoho keys are in the environment (whatever the switch says). */
   zohoConfigured: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
   /** CRM customers: keys present AND the switch on. */

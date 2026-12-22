@@ -99,6 +99,13 @@ const sessionSchema = new Schema(
           failure: new Schema({ reason: String, at: Date }, { _id: false }),
           fixCount: { type: Number, default: 0 },
           longRunningAlertedAt: Date,
+          /**
+           * MOTION capture: newest stationary heartbeat (status only, never a location) and the motion state it reported. A heartbeat
+           * proves the service is alive while no point is stored (the person stays in one place); it counts for tracking health only.
+           */
+          lastHeartbeatAt: Date,
+          motionState: String,
+          captureMode: String,
         },
         { _id: false },
       ),
@@ -181,6 +188,8 @@ const fixSchema = new Schema(
     /** Derived on the server from `accuracy` (GPS_QUALITY_PREFERRED_M / GPS_QUALITY_ACCEPTABLE_M). A label only, not an eligibility rule. */
     quality: { type: String, enum: ['PREFERRED', 'ACCEPTABLE', 'LOW', null], default: null },
     captureReason: { type: String, default: null },
+    /** Capture mode of the phone that took it (INTERVAL | MOTION; null = an older app that did not report it). Diagnostics only. */
+    captureMode: { type: String, default: null },
     /** Which part of the app sent it: the app screen ('APP') or the Android background service ('NATIVE'). */
     via: { type: String, enum: ['APP', 'NATIVE', null], default: null },
     /** ON_DEMAND only: the Operations request this reading answers. Never counted as a periodic fix. */
@@ -194,6 +203,31 @@ fixSchema.index({ user: 1, capturedAt: -1 });
 fixSchema.index({ source: 1, capturedAt: 1 });
 fixSchema.index({ projects: 1 });
 export const LocationFix = model('LocationFix', fixSchema);
+
+export const CAPTURE_MODES = ['INTERVAL', 'MOTION'] as const;
+
+/**
+ * A MOTION stationary heartbeat: "the tracking service is alive and the person is still in one place". It carries NO coordinate,
+ * is never a LocationFix and never part of a route. Unique per (user, eventId): a retry is a no-op. Kept 30 days (status history).
+ */
+const heartbeatSchema = new Schema(
+  {
+    eventId: { type: String, required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, default: null },
+    at: { type: Date, required: true },
+    receivedAt: { type: Date, default: Date.now },
+    motionState: { type: String, default: null },
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    projects: { type: [Schema.Types.ObjectId], default: [] },
+    expireAt: { type: Date, default: () => new Date(Date.now() + 30 * 24 * 3600_000) },
+  },
+  { timestamps: false },
+);
+heartbeatSchema.index({ user: 1, eventId: 1 }, { unique: true });
+heartbeatSchema.index({ sessions: 1, at: -1 });
+heartbeatSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
+export const TrackingHeartbeat = model('TrackingHeartbeat', heartbeatSchema);
 
 /** One tracking interruption (or long-running warning) of one session: opened once, resolved by a recent fix. */
 const alertSchema = new Schema(
