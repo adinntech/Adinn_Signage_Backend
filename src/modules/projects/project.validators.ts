@@ -140,6 +140,8 @@ export const projectListQuery = listQuery.extend({
   requirementType: z.enum(REQUIREMENT_TYPES).optional(),
   /** true = past the expected end date and not yet completed or cancelled. */
   overdue: z.enum(['true']).optional(),
+  /** 2026-12-22: true = only projects with an extra shop slot (Slot 2+) not extracted yet. */
+  newSlots: z.enum(['true']).optional(),
   limit: z.coerce.number().int().min(1).max(200).default(25),
 });
 

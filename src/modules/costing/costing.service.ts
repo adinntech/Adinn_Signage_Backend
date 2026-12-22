@@ -242,8 +242,23 @@ export async function getPlan(projectId: string) {
   const inHouse = legs
     .filter((l) => l.channel === 'IN_HOUSE')
     .reduce((a, l) => ({ food: a.food + l.calc.inHouse.food, stay: a.stay + l.calc.inHouse.stay, fuel: a.fuel + l.calc.inHouse.fuel, other: a.other + l.calc.inHouse.other, total: a.total + l.calc.inHouse.total }), { food: 0, stay: 0, fuel: 0, other: 0, total: 0 });
+  // 2026-12-22: slots whose areas are approved or waiting for approval (same rule as the engine apply guard): Pre-setup shows them read only.
+  const locked = await lockedLines(projectId);
+  const bySlot = new Map<number, { locked: number; approved: number; total: number }>();
+  for (const l of legs) {
+    const s = (l as { slot?: number | null }).slot ?? 1;
+    const x = bySlot.get(s) ?? { locked: 0, approved: 0, total: 0 };
+    x.total += 1;
+    const why = locked.get(l.key);
+    if (why) { x.locked += 1; if (why === 'already approved') x.approved += 1; }
+    bySlot.set(s, x);
+  }
+  const legKeys = new Set(legs.map((l) => l.key));
+  if ([...locked.keys()].some((k) => !legKeys.has(k))) { const x = bySlot.get(1) ?? { locked: 0, approved: 0, total: 0 }; x.locked += 1; bySlot.set(1, x); }
+  const lockedSlots = [...bySlot.entries()].filter(([, x]) => x.locked > 0).map(([slot, x]) => ({ slot, status: x.total > 0 && x.approved === x.total ? ('APPROVED' as const) : ('PENDING' as const) }));
   return {
     plan: { ...plan, legs },
+    lockedSlots,
     saved: !!saved,
     rates,
     policy,

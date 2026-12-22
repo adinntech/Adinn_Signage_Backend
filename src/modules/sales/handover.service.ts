@@ -1158,6 +1158,42 @@ export async function removeShopList(id: string, actor: Actor) {
   return getHandover(id);
 }
 
+/**
+ * 2026-12-22: Clear All of the open extra slot (Slot 2+, not extracted by Operations yet): only that slot's rows and its shop-list
+ * document go; Slot 1 and the other slots stay. The next Slot upload then lands in the same slot number (max slot + 1).
+ */
+export async function clearShopSlot(id: string, actor: Actor) {
+  const o = await liveOrder(id);
+  const slot = await editableSlot(o, actor);
+  if (!slot) throw AppError.conflict('Only an extra slot (Slot 2 or later) that Operations have not extracted yet can be cleared here.');
+  await handoverRoute(o);
+  const doc = await SalesOrder.findById(o._id).select('handoverShopsArray handoverDocumentsArray recce').lean();
+  const gone = (doc?.handoverShopsArray ?? []).filter((r) => slotOfRow(r as { slot?: number | null }) === slot);
+  if (!gone.length) throw AppError.conflict(`Slot ${slot} has no shops to clear.`);
+  const docs = ((doc as { handoverDocumentsArray?: { kind?: string; slot?: number | null; file?: StoredFile }[] } | null)?.handoverDocumentsArray ?? []).filter((d) => d.kind === 'SHOP_LIST' && d.slot === slot);
+  await baselineVersion(o, actor);
+  const r = await SalesOrder.updateOne(
+    { _id: o._id, handoverShopsArray: { $elemMatch: { slot } } },
+    {
+      $pull: { handoverShopsArray: { slot }, handoverDocumentsArray: { kind: 'SHOP_LIST', slot } },
+      $push: { handoverShopLogs: shopLog(actor, 'CLEAR', null, { note: `Slot ${slot}: ${gone.length} row${gone.length === 1 ? '' : 's'} cleared` }) },
+      $set: { updatedBy: actor.id },
+    },
+  );
+  if (!r.modifiedCount) throw AppError.conflict(`Slot ${slot} was just cleared.`);
+  // The same file may be uploaded again into this slot.
+  await SalesOrder.updateOne({ _id: o._id, shopList: { $type: 'object' } }, { $set: { 'shopList.fileHash': null } });
+  for (const f of gone.flatMap((x) => ((x as { attachments?: StoredFile[] }).attachments ?? []))) await eraseStoredFile(f, actor, ownerOf(o._id));
+  for (const d of docs) if (d.file) await eraseStoredFile(d.file, actor, ownerOf(o._id)).catch(() => undefined);
+  // The upload added these shops to the project's expected count: take them off again.
+  const project = (doc as { recce?: { project?: unknown } } | null)?.recce?.project;
+  if (project) await Project.updateOne({ _id: project, expectedShops: { $gte: gone.length } }, { $inc: { expectedShops: -gone.length } });
+  await syncShopSummary(o._id);
+  await saveVersion(o._id, actor, 'DELETE');
+  await recordAudit({ actor, action: 'DELETE', entity: 'SalesOrder', entityId: o._id, reason: `Slot ${slot} cleared: ${gone.length} shop${gone.length === 1 ? '' : 's'} removed (not extracted by Operations)` });
+  return getHandover(id);
+}
+
 /** Neutralise spreadsheet formula injection from typed text. */
 const cellSafe = (v: unknown) => (typeof v === 'string' && /^[=+\-@\t\r]/.test(v) ? `'${v}` : v);
 const istStamp = (d?: Date | null) => (d ? new Intl.DateTimeFormat('en-IN', { day: '2-digit', month: 'short', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true, timeZone: 'Asia/Kolkata' }).format(d).toUpperCase().replace(/(\d{4}),/, '$1,') : '');
