@@ -106,6 +106,11 @@ const sessionSchema = new Schema(
           lastHeartbeatAt: Date,
           motionState: String,
           captureMode: String,
+          /**
+           * Phase 3e: capture mode of the tracking grant that first fed this session (set once, never overwritten). `captureMode`
+           * above is what the phone itself reported; this one is what the server handed out (INTERVAL phones report nothing).
+           */
+          grantCaptureMode: String,
         },
         { _id: false },
       ),
@@ -288,6 +293,8 @@ const grantSchema = new Schema(
     revokedAt: { type: Date, default: null },
     revokedReason: { type: String, default: null },
     lastUsedAt: { type: Date, default: null },
+    /** Phase 3e: the capture mode handed out with THIS grant (fixed at issue; a later setting change never rewrites it). Null = legacy grant. */
+    captureMode: { type: String, enum: [...CAPTURE_MODES, null], default: null },
   },
   { timestamps: true },
 );

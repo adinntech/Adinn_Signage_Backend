@@ -179,7 +179,7 @@ export async function recordLifecycleFix(userId: string, session: { _id: Types.O
   return at;
 }
 
-export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>, opts: { via?: 'APP' | 'NATIVE' } = {}) {
+export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>, opts: { via?: 'APP' | 'NATIVE'; grantMode?: 'INTERVAL' | 'MOTION' | null } = {}) {
   const now = new Date();
   const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds), ...input.heartbeats.flatMap((f) => f.sessionIds)])];
   // Client ids are candidates only: a session counts when it belongs to THIS login.
@@ -265,6 +265,14 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
       if (!deviceMayFeed(s, input.deviceId)) continue; // another phone's GPS problem says nothing about the bound phone
       await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null, $or: [{ 'tracking.failure.at': null }, { 'tracking.failure.at': { $lt: f.at } }] }, { $set: { 'tracking.failure': { reason: f.reason, at: f.at } } });
     }
+  }
+
+  // Phase 3e: the grant's stored capture mode labels every active session this phone may feed, ONCE (never overwritten later, so a
+  // setting change never re-labels history). Same owner rule as a heartbeat. Older grants (null) and the app upload path write nothing.
+  // A batch with only manual (ON_DEMAND) readings never touches session tracking (Current Location stays separate).
+  if (opts.grantMode && (input.fixes.some((f) => f.source !== 'ON_DEMAND') || input.heartbeats.length > 0)) {
+    const fed = owned.filter((s) => !s.endedAt && deviceMayFeed(s, input.deviceId) && !(input.deviceId && s.deviceId && s.deviceId !== input.deviceId)).map((s) => s._id);
+    if (fed.length) await ProjectWorkSession.updateMany({ _id: { $in: fed }, endedAt: null, 'tracking.grantCaptureMode': null }, { $set: { 'tracking.grantCaptureMode': opts.grantMode } });
   }
 
   const shop = await ingestShopEvents(actor, input.shopEvents, byId, now);

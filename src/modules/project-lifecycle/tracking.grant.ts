@@ -21,9 +21,11 @@ export async function issueGrant(actor: Actor, deviceId: string) {
   const old = await TrackingGrant.find({ user: new Types.ObjectId(actor.id), deviceId, revokedAt: null }).select('_id').lean();
   await TrackingGrant.updateMany({ user: new Types.ObjectId(actor.id), deviceId, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'REISSUED' } });
   dropGrantSockets(old.map((g) => String(g._id)));
-  await TrackingGrant.create({ tokenHash: sha(token), user: new Types.ObjectId(actor.id), deviceId, expiresAt });
+  // The mode is decided ONCE here and stored with the grant (Phase 3e), so a later setting change never re-labels it.
+  const captureMode = captureModeFor(actor.id);
+  await TrackingGrant.create({ tokenHash: sha(token), user: new Types.ObjectId(actor.id), deviceId, expiresAt, captureMode });
   // Additive: older apps ignore captureMode and keep the 10-minute capture.
-  return { token, expiresAt, captureMode: captureModeFor(actor.id) };
+  return { token, expiresAt, captureMode };
 }
 
 /**
@@ -55,7 +57,9 @@ export async function verifyGrant(token: string) {
     throw new AppError(403, 'ACCOUNT_INACTIVE', 'This account can no longer send tracking data.');
   }
   void TrackingGrant.updateOne({ _id: g._id }, { $set: { lastUsedAt: new Date() } }).catch(() => undefined);
-  return { grantId: String(g._id), userId: String(g.user), role: u.role as Role, deviceId: g.deviceId as string };
+  // captureMode: stored mode of THIS grant; null for a grant issued before Phase 3e (never inferred from today's setting).
+  const captureMode = g.captureMode === 'MOTION' || g.captureMode === 'INTERVAL' ? g.captureMode : null;
+  return { grantId: String(g._id), userId: String(g.user), role: u.role as Role, deviceId: g.deviceId as string, captureMode };
 }
 
 /**
@@ -71,6 +75,7 @@ export async function authenticateGrant(req: Request, _res: Response, next: Next
     const g = await verifyGrant(token);
     req.auth = { sub: g.userId, role: g.role };
     (req as Request & { trackingDeviceId?: string }).trackingDeviceId = g.deviceId;
+    (req as Request & { trackingGrantMode?: 'INTERVAL' | 'MOTION' | null }).trackingGrantMode = g.captureMode;
     next();
   } catch (e) {
     next(e);

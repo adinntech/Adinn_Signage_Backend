@@ -261,3 +261,115 @@ describe('tracking health with MOTION heartbeats', () => {
     expect(+trackingEvidenceAt({ startedAt: started, tracking: { lastFixAt: new Date('2026-12-01T01:00:00Z'), lastHeartbeatAt: new Date('2026-12-01T02:00:00Z') } })).toBe(+new Date('2026-12-01T02:00:00Z'));
   });
 });
+
+describe('Phase 3e: capture mode stored with the grant and on the session it feeds', () => {
+  const grantDoc = async (u: string, deviceId: string) => (await models()).TrackingGrant.findOne({ user: new Types.ObjectId(uid[u]), deviceId, revokedAt: null }).lean();
+  const overall = (u: string, p: string) => api().get(`/api/v1/recce-review/tracking/projects/${p}/overall-route`).set(as(u));
+
+  it('each grant keeps the mode it was issued with; a renewal stores its own and revokes the old', async () => {
+    const g1 = await grantBody('EXEC', 'phone-g1');
+    expect(g1.captureMode).toBe('INTERVAL');
+    expect((await grantDoc('EXEC', 'phone-g1'))!.captureMode).toBe('INTERVAL');
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    envRef.trackingMotionUsers = new Set([uid.EXEC!]);
+    const g2 = await grantBody('EXEC', 'phone-g1'); // renewal on the same phone
+    expect(g2.captureMode).toBe('MOTION');
+    const docs = await (await models()).TrackingGrant.find({ user: new Types.ObjectId(uid.EXEC!), deviceId: 'phone-g1' }).sort({ createdAt: 1 }).lean();
+    expect(docs.map((d) => [d.captureMode, !!d.revokedAt])).toEqual([['INTERVAL', true], ['MOTION', false]]);
+    expect((await dev(g1.token, { fixes: [] })).status).toBe(401); // the old grant no longer works
+    // another phone of another login: its own mode, independent
+    expect((await grantBody('EXEC2', 'phone-g2')).captureMode).toBe('INTERVAL');
+  });
+
+  it('INTERVAL grant labels the session once (phone reports no mode); a later MOTION setting never re-labels it', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    expect((await startOn('EXEC', p, 'phone-g3')).status).toBe(200);
+    const s = await sid('EXEC', p);
+    const t = await grantOf('EXEC', 'phone-g3'); // INTERVAL
+    const f = fix(3, [s]);
+    expect((await dev(t, { fixes: [f] })).body.data.accepted).toEqual([f.eventId]);
+    let doc = await sessionDoc(s);
+    expect(doc.tracking!.grantCaptureMode).toBe('INTERVAL');
+    expect(doc.tracking!.captureMode ?? null).toBeNull(); // the INTERVAL phone itself reports nothing: kept apart
+    // configuration changes to MOTION and the phone gets a new grant: the stored session label stays INTERVAL
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const t2 = await grantOf('EXEC', 'phone-g3');
+    const m = fix(1, [s], { captureMode: 'MOTION', motionState: 'MOVING' });
+    expect((await dev(t2, { fixes: [m] })).body.data.accepted).toEqual([m.eventId]);
+    doc = await sessionDoc(s);
+    expect(doc.tracking!.grantCaptureMode).toBe('INTERVAL');
+    expect(doc.tracking!.captureMode).toBe('MOTION'); // what the phone now reports (existing behaviour)
+    // duplicate eventId: stored once, nothing changes
+    const dup = await dev(t2, { fixes: [m] });
+    expect(dup.body.data.duplicate).toEqual([m.eventId]);
+    expect((await (await models()).LocationFix.countDocuments({ eventId: m.eventId }))).toBe(1);
+    // overall-route exposes both (additive) to review roles only
+    const o = await overall('OPS', p);
+    expect(o.status).toBe(200);
+    const row = o.body.data.sessions.find((x: { id: string }) => x.id === s);
+    expect(row.tracking.grantCaptureMode).toBe('INTERVAL');
+    expect(row.tracking.captureMode).toBe('MOTION');
+    expect((await overall('FIN', p)).status).toBe(403);
+    expect((await overall('EXEC', p)).status).toBe(403);
+  });
+
+  it('MOTION grant: a heartbeat labels the session but never creates a GPS point', async () => {
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-g4');
+    const s = await sid('EXEC', p);
+    const t = await grantOf('EXEC', 'phone-g4');
+    const before = await (await models()).LocationFix.countDocuments({ sessions: new Types.ObjectId(s) });
+    const r = await dev(t, { heartbeats: [hb(1, [s])] });
+    expect(r.status).toBe(200);
+    expect(r.body.data.heartbeats.accepted.length).toBe(1);
+    expect(await (await models()).LocationFix.countDocuments({ sessions: new Types.ObjectId(s) })).toBe(before);
+    expect((await sessionDoc(s)).tracking!.grantCaptureMode).toBe('MOTION');
+  });
+
+  it('legacy grant (no stored mode), the app upload path and invalid payloads write no label; the old behaviour stays', async () => {
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-g5');
+    const s = await sid('EXEC', p);
+    const t = await grantOf('EXEC', 'phone-g5');
+    await (await models()).TrackingGrant.updateOne({ user: new Types.ObjectId(uid.EXEC!), deviceId: 'phone-g5', revokedAt: null }, { $set: { captureMode: null } }); // grant from before Phase 3e
+    const f = fix(2, [s]);
+    expect((await dev(t, { fixes: [f] })).body.data.accepted).toEqual([f.eventId]);
+    expect((await sessionDoc(s)).tracking!.grantCaptureMode ?? null).toBeNull(); // never guessed from today's setting
+    const a = fix(1, [s]);
+    expect((await post('EXEC', [a], { deviceId: 'phone-g5' })).body.data.accepted).toEqual([a.eventId]); // app path: no grant
+    expect((await sessionDoc(s)).tracking!.grantCaptureMode ?? null).toBeNull();
+    // invalid capture mode: whole batch refused (validation not weakened), nothing written
+    const g = await grantOf('EXEC', 'phone-g5');
+    const bad = fix(1, [s], { captureMode: 'FAST' });
+    expect((await dev(g, { fixes: [bad] })).status).toBe(422);
+    expect(await fixDoc('EXEC', bad.eventId)).toBeNull();
+    expect((await sessionDoc(s)).tracking!.grantCaptureMode ?? null).toBeNull();
+    // expired grant: refused, nothing written
+    await (await models()).TrackingGrant.updateOne({ user: new Types.ObjectId(uid.EXEC!), deviceId: 'phone-g5', revokedAt: null }, { $set: { expiresAt: new Date(Date.now() - 1000) } });
+    const late = fix(1, [s]);
+    expect((await dev(g, { fixes: [late] })).status).toBe(401);
+    expect(await fixDoc('EXEC', late.eventId)).toBeNull();
+  });
+
+  it('another phone of the same login never labels a session bound to the first phone; another login cannot touch it', async () => {
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-a6');
+    const s = await sid('EXEC', p);
+    const second = await grantOf('EXEC', 'phone-b6');
+    const f = fix(1, [s], { captureMode: 'MOTION' });
+    const r = await dev(second, { fixes: [f] });
+    expect(r.status).toBe(200);
+    expect(r.body.data.otherDevice).toEqual([f.eventId]);
+    expect((await sessionDoc(s)).tracking!.grantCaptureMode ?? null).toBeNull();
+    const stranger = await grantOf('EXEC2', 'phone-c6');
+    const x = fix(1, [s]);
+    const r2 = await dev(stranger, { fixes: [x] });
+    expect(r2.body.data.accepted).toEqual([]);
+    expect((await sessionDoc(s)).tracking!.grantCaptureMode ?? null).toBeNull();
+    const own = await grantOf('EXEC', 'phone-a6');
+    await dev(own, { fixes: [fix(0, [s], { captureMode: 'MOTION' })] });
+    expect((await sessionDoc(s)).tracking!.grantCaptureMode).toBe('MOTION');
+  });
+});

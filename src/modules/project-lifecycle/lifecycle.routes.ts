@@ -48,7 +48,8 @@ projectLifecycleRouter.post('/recce/tracking/fixes', ...field, ingestLimiter, as
 projectLifecycleRouter.post('/recce/tracking/grant', ...field, asyncHandler(async (req, res) => ok(res, await grant.issueGrant(A(req), grant.grantBody.parse(req.body).deviceId))));
 projectLifecycleRouter.post('/recce/tracking/device-fixes', grant.authenticateGrant, ingestLimiter, asyncHandler(async (req, res) => {
   const body = trk.fixesBody.parse(req.body);
-  ok(res, await trk.ingestFixes(A(req), { ...body, deviceId: (req as typeof req & { trackingDeviceId?: string }).trackingDeviceId }, { via: 'NATIVE' }));
+  const r = req as typeof req & { trackingDeviceId?: string; trackingGrantMode?: 'INTERVAL' | 'MOTION' | null };
+  ok(res, await trk.ingestFixes(A(req), { ...body, deviceId: r.trackingDeviceId }, { via: 'NATIVE', grantMode: r.trackingGrantMode ?? null }));
 }));
 
 // Operations asks the phone of an active session for an extra reading; the phone polls with its tracking grant and answers through the normal fix queue.

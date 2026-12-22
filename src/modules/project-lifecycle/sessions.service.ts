@@ -569,7 +569,9 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       otherDevicePoints: trust.excluded, ownershipReview: trust.ownershipReview,
       tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null,
         // Additive (Phase 3d): server-side facts only (never the phone's own queue, which the server cannot see).
-        lastSyncAt: s.tracking?.lastSyncAt ?? null, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null, captureMode: s.tracking?.captureMode ?? null, motionState: s.tracking?.motionState ?? null },
+        lastSyncAt: s.tracking?.lastSyncAt ?? null, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null, captureMode: s.tracking?.captureMode ?? null, motionState: s.tracking?.motionState ?? null,
+        // Additive (Phase 3e): mode of the tracking grant that fed this session (null = legacy grant / app upload path).
+        grantCaptureMode: (s.tracking as { grantCaptureMode?: string | null } | undefined)?.grantCaptureMode ?? null },
       routeJobs: jobsOf(String(s._id)),
       alerts: alerts.filter((a) => String(a.session) === String(s._id)).map((a) => ({ type: a.type, reason: a.reason, openedAt: a.openedAt, resolvedAt: a.resolvedAt ?? null, status: a.resolvedAt ? 'RESOLVED' : 'OPEN' })),
     };
