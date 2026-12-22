@@ -28,6 +28,8 @@ export const siteFilter = z.object({
   scenario: z.enum(SCENARIOS).optional(),
   missing: z.enum(['address', 'mobile', 'measurement', 'gst', 'district']).optional(),
   importBatchId: objectId.optional(),
+  /** 2026-12-21: shops of one slot (1 = the first list, also shops without a slot). */
+  slot: z.coerce.number().int().min(1).max(999).optional(),
 });
 export const siteListQuery = listQuery.merge(siteFilter).extend({ limit: z.coerce.number().int().min(1).max(200).default(50) });
 

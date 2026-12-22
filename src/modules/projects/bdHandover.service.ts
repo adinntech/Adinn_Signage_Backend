@@ -1,3 +1,4 @@
+import { Types } from 'mongoose';
 import { AppError } from '../../common/errors';
 import { Client } from '../clients/client.model';
 import { pointOfContact } from '../clients/clientDetails';
@@ -5,6 +6,7 @@ import { exportShops, exportShopsPdf, getHandover, listShops } from '../sales/ha
 import { readStoredFile } from '../files/file.service';
 import { orderFileUrl, orderStoredFile } from '../sales/order.service';
 import { SalesOrder } from '../sales/sales.model';
+import { Site } from '../sites/site.model';
 import { Project } from './project.model';
 
 /**
@@ -68,9 +70,21 @@ export async function projectHandover(projectId: string) {
   // only when no shop Excel went with the email (e.g. no request sent yet).
   const sentShopFile = ((request?.attachments ?? []) as F[]).some((f) => f?.fileId && (String(f.fileId) === sentShop || /_shop_list\.xlsx$/i.test(f.name ?? '')));
   add((request?.attachments ?? []) as F[], 'Project Code Request Email');
+  // 2026-12-21: extra shop slots (Slot 2+) uploaded after the handover are always listed, one label per slot.
+  type SlotDoc = { file?: F | null; slot?: number | null; createdAt?: Date | null };
+  const slotDocs = ((h.documents ?? []) as SlotDoc[]).filter((d) => (d.slot ?? 1) > 1).sort((a, b) => (a.slot ?? 0) - (b.slot ?? 0));
+  for (const d of slotDocs) add([d.file], `Shop list · Slot ${d.slot}`);
   if (!sentShopFile) add((h.documents ?? []).map((d) => d.file as F | null), 'Shop list (uploaded Excel)');
   add((h.soDocuments ?? []) as F[], 'Additional Document');
   add((h.messages ?? []).flatMap((m) => (m.attachments ?? []) as F[]), 'Communication');
+  // Per slot: shops CS sent and shops Operations extracted so far (only when there is more than one slot).
+  const slotList = (h.slots ?? []) as { slot: number; shops: number }[];
+  const extracted = slotList.length > 1
+    ? await Site.aggregate<{ _id: number | null; n: number }>([{ $match: { project: new Types.ObjectId(projectId), deletedAt: null } }, { $group: { _id: '$slot', n: { $sum: 1 } } }])
+    : [];
+  const slotCounts = slotList.length > 1
+    ? slotList.map((x) => ({ slot: x.slot, shops: x.shops, extracted: extracted.filter((e) => (e._id ?? 1) === x.slot).reduce((a, e) => a + e.n, 0) }))
+    : [];
   return {
     orderNo: o.orderNo,
     projectCode: o.recce?.projectCode ?? null,
@@ -99,6 +113,8 @@ export async function projectHandover(projectId: string) {
     shopList: h.shopList,
     declaredShopTotal: h.declaredShopTotal,
     shopFiles: h.shopFiles,
+    /** 2026-12-21: shops per slot (sent by CS / extracted by Operations); empty when there is one slot. */
+    slotCounts,
   };
 }
 

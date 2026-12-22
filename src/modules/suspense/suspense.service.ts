@@ -127,7 +127,7 @@ export async function excessByProject(userId: string, projectId?: string): Promi
     Suspense.find(sFilter).select('project status issuedPaise settledPaise returnedPaise amountPaise updatedAt').lean() as unknown as Promise<(Row & { updatedAt?: Date })[]>,
     RecceBill.find(bFilter).select('project status amountPaise updatedAt').lean() as unknown as Promise<{ project: Types.ObjectId; status: string; amountPaise: number; updatedAt?: Date }[]>,
     // 2026-12-19: approved overflow waiting to be taken off the pending release is still spent above the released cash.
-    RecceBill.find({ ...bFilter, status: 'SETTLED', adjustPaise: { $gt: 0 }, adjustedAt: null }).select('project adjustPaise').lean() as unknown as Promise<{ project: Types.ObjectId; adjustPaise: number }[]>,
+    RecceBill.find({ ...bFilter, status: 'SETTLED', adjustPaise: { $gt: 0 }, adjustedAt: null }).select('project adjustPaise adjustDonePaise').lean() as unknown as Promise<{ project: Types.ObjectId; adjustPaise: number; adjustDonePaise?: number }[]>,
   ]);
   const out = new Map<string, ProjectExcess>();
   const get = (pid: string) => {
@@ -152,7 +152,7 @@ export async function excessByProject(userId: string, projectId?: string): Promi
     later(e, b.updatedAt);
   }
   const adj = new Map<string, number>();
-  for (const a of adjusts) { get(String(a.project)); adj.set(String(a.project), (adj.get(String(a.project)) ?? 0) + a.adjustPaise); }
+  for (const a of adjusts) { get(String(a.project)); adj.set(String(a.project), (adj.get(String(a.project)) ?? 0) + Math.max(0, a.adjustPaise - (a.adjustDonePaise ?? 0))); }
   for (const e of out.values()) {
     e.recognised = e.settled + e.billPaise + (adj.get(e.projectId) ?? 0);
     e.excess = Math.max(0, e.recognised - (e.issued - e.returned));
@@ -410,33 +410,40 @@ export async function createAllocation(i: { projectId: string; userId: string; l
 /** Made from the estimated cost: marked auto, or (older records, made before the mark existed) first history note says so. */
 const isAuto = (r: { auto?: boolean | null; history?: { note?: string | null }[] }) => !!r.auto || r.history?.[0]?.note === 'Estimated recce cost';
 
-export async function syncLegSuspense(i: { projectId: string; legKey: string; legName: string; legShops: number; estimatedRupees: number; /** The margin added on top of the estimate (0.07 = 7%): the person holds estimate + margin, `estimated` keeps the plain estimate. */ bufferRatio?: number; holders: { userId: string; shops: number; /** Rupees: the person's own approved amount (split area); else the shop share. */ amount?: number; /** Rupees issued now: the first release (2026-12-15); else the amount. */ release?: number }[]; actor: Actor }) {
-  const records = await Suspense.find({ project: i.projectId, legKey: i.legKey, status: { $in: ['PENDING_ISSUE', 'ISSUED'] } });
+export async function syncLegSuspense(i: { projectId: string; legKey: string; legName: string; legShops: number; estimatedRupees: number; /** The margin added on top of the estimate (0.07 = 7%): the person holds estimate + margin, `estimated` keeps the plain estimate. */ bufferRatio?: number; holders: { userId: string; shops: number; /** Rupees: the person's own approved amount (split area); else the shop share. */ amount?: number; /** Rupees issued now: the first release (2026-12-15); else the amount. */ release?: number; /** 2026-12-20: first release / amount of the approved lines, used when the shops no longer match them. */ releaseRatio?: number }[]; actor: Actor }) {
+  // 2026-12-20: SETTLED rows are read too, so a person whose bills used the whole amount is not given a new suspense on the next sync.
+  const records = await Suspense.find({ project: i.projectId, legKey: i.legKey, status: { $in: ['PENDING_ISSUE', 'ISSUED', 'SETTLED'] } });
   const want = new Map(i.holders.filter((h) => h.shops > 0).map((h) => [h.userId, h.shops]));
   const ownAmount = new Map(i.holders.filter((h) => h.amount != null).map((h) => [h.userId, h.amount as number]));
   const ownRelease = new Map(i.holders.filter((h) => h.release != null).map((h) => [h.userId, h.release as number]));
   const touched = new Set<string>();
   // A person who no longer holds any shop of this area loses the amount (unless typed, or already settled/returned).
   for (const r of records) {
-    if (!isAuto(r) || r.settledPaise > 0 || r.returnedPaise > 0 || want.has(String(r.user))) continue;
+    if (r.status === 'SETTLED' || !isAuto(r) || r.settledPaise > 0 || r.returnedPaise > 0 || want.has(String(r.user))) continue;
     await Suspense.updateOne({ _id: r._id }, { $set: { status: 'CANCELLED' }, $push: { history: { by: i.actor.id, action: 'CANCELLED', note: 'No shop of this area is with this person now' } } });
     touched.add(String(r.user));
   }
   for (const [userId, shops] of want) {
-    if (records.some((r) => String(r.user) === userId && !isAuto(r))) continue; // a typed amount stays as typed
+    if (records.some((r) => String(r.user) === userId && !isAuto(r) && r.status !== 'SETTLED')) continue; // a typed amount stays as typed
     // Each holder shows their share: estimated cost x their shops / the area's shops. The person holds that plus the travel margin.
     const estPaise = toPaise(ownAmount.get(userId) ?? (i.legShops > 0 ? (i.estimatedRupees * shops) / i.legShops : i.estimatedRupees));
-    const paise = estPaise + Math.round(estPaise * Math.max(0, i.bufferRatio ?? 0));
+    // 2026-12-21: an amount approved by the Head / CMD is held exactly (no margin), so the balance released never goes above the approval.
+    const paise = ownAmount.has(userId) ? estPaise : estPaise + Math.round(estPaise * Math.max(0, i.bufferRatio ?? 0));
     const note = paise === estPaise ? `₹${toRupees(paise)}` : `₹${toRupees(paise)} (estimate ₹${toRupees(estPaise)} + margin ₹${toRupees(paise - estPaise)})`;
     // 2026-12-15: only the first release is issued until the balance is released (then the whole amount).
-    const release = Math.min(paise, toPaise(ownRelease.get(userId) ?? toRupees(paise)));
-    const mine = records.find((r) => String(r.user) === userId && isAuto(r));
+    // 2026-12-20: shops no longer match the approved line: the same share of first release as approved (never the whole amount).
+    const ratio = i.holders.find((h) => h.userId === userId)?.releaseRatio;
+    const release = Math.min(paise, ownRelease.has(userId) ? toPaise(ownRelease.get(userId)!) : ratio != null ? Math.round(paise * ratio) : paise);
+    // An open row first; else the settled one (bills used the whole amount), which is reopened only when the amount grows.
+    const mine = records.find((r) => String(r.user) === userId && isAuto(r) && r.status !== 'SETTLED') ?? records.find((r) => String(r.user) === userId && isAuto(r));
     if (mine) {
       const used = mine.settledPaise + mine.returnedPaise;
       // Never below what was already handed out and used; the whole amount once the balance is released.
       const issued = mine.balanceReleasedAt ? paise : used > 0 ? Math.max(mine.issuedPaise, release) : release;
-      if (mine.shopCount !== shops || mine.amountPaise !== paise || mine.estimatedPaise !== estPaise || mine.issuedPaise !== issued) {
-        await Suspense.updateOne({ _id: mine._id }, { $set: { shopCount: shops, estimatedPaise: estPaise, amountPaise: paise, issuedPaise: issued }, $push: { history: { by: i.actor.id, action: 'ADJUSTED', note: `${shops} shop(s), ${note}${issued < paise ? ` (₹${toRupees(issued)} released)` : ''}` } } });
+      // A settled row opens again only when there is something left to use (issued above what was used).
+      const status = mine.status === 'SETTLED' && issued > used ? 'ISSUED' : mine.status;
+      if (mine.shopCount !== shops || mine.amountPaise !== paise || mine.estimatedPaise !== estPaise || mine.issuedPaise !== issued || status !== mine.status) {
+        await Suspense.updateOne({ _id: mine._id }, { $set: { shopCount: shops, estimatedPaise: estPaise, amountPaise: paise, issuedPaise: issued, status }, $push: { history: { by: i.actor.id, action: 'ADJUSTED', note: `${shops} shop(s), ${note}${issued < paise ? ` (₹${toRupees(issued)} released)` : ''}` } } });
         touched.add(userId);
       }
       continue;

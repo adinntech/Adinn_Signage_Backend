@@ -262,11 +262,20 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
   const subject = defaultSubject(project.code).slice(0, 200);
   const shopCount = people.reduce((n, p) => n + (p.shops ?? 0), 0) || null;
-  const who = people.map((p) => escapeHtml(p.name)).join(', ');
+  // 2026-12-21: one block per person in the mail (same person on several lines, e.g. Slot 1 + Slot 4: rows and totals added).
+  const groups = [...people.reduce((m, p) => {
+    const g = m.get(String(p.userId));
+    if (g) { g.rows.push(...p.rows); g.total = r2(g.total + p.total); g.shops = (g.shops ?? 0) + (p.shops ?? 0); }
+    else m.set(String(p.userId), { ...p, rows: [...p.rows] });
+    return m;
+  }, new Map<string, (typeof people)[number]>()).values()];
+  const who = groups.map((p) => escapeHtml(p.name)).join(', ');
   // 2026-12-15: an added share. Add-on (2026-12-16): only the added shops; merged: the parts.
   const notes = people.flatMap((p) => {
     const i = p.item;
     // 2026-12-16: an add-on is a separate mail: only these shops, their amount and the first release; never the earlier line.
+    // 2026-12-20: Slot 2+ (extra shops sent after the first list): this mail is only these shops and their amount; earlier slots are not paid again.
+    if (i.slot && i.slot > 1) return [`<li><strong>${escapeHtml(p.name)}</strong>: Slot ${i.slot} · added ${i.shops} shops · amount ${rupees(i.amount)}${i.releaseAmount != null && i.releaseAmount < i.amount ? ` · <strong>1st release now ${rupees(i.releaseAmount)}</strong>` : ""} (added to the earlier allocation of this project)</li>`];
     if (i.addOnTo) return [`<li><strong>${escapeHtml(p.name)}</strong>: added ${i.shops} shops${i.addOnFromName ? ` (of ${escapeHtml(i.addOnFromName)})` : ""} · amount ${rupees(i.amount)}${i.releaseAmount != null && i.releaseAmount < i.amount ? ` · <strong>1st release now ${rupees(i.releaseAmount)}</strong>` : ""}</li>`];
     if (i.parts?.length) return [`<li><strong>${escapeHtml(p.name)}</strong>: ${i.parts.map((x) => `${x.kind === 'EXTRA' ? `added ${x.shops} shops${x.fromName ? ` of ${escapeHtml(x.fromName)}` : ''}` : `own ${x.shops} shops`} ${rupees(x.amount)}`).join(' + ')} = ${rupees(i.amount)} (${i.shops} shops)</li>`];
     return [];
@@ -276,7 +285,9 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const body = `<p>Dear Sir/Madam,</p><p>CMD (${escapeHtml(cmdName)}) has approved the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>: <strong>${who}</strong>${shopCount ? ` = <strong>${shopCount} shop${shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(grand)}</strong>.</p><p>The allowance lines and the account details are given below.</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}${notes.length ? `<p>Added shops:</p><ul>${notes.join('')}</ul>` : ''}${releases.length ? `<p>Released in two parts:</p><ul>${releases.join('')}</ul>` : ''}`;
   const dataOf = (p: (typeof people)[number]) => mailData({ rows: p.rows, total: p.total, account: p.account, projectCode: project.code, projectName: project.name, shopCount: p.shops, employee: p.name, employeeId: p.employeeId, requestedBy: cmdName });
   // One person: the usual layout. Several: `people` (the PHP template draws a block per person and the grand total).
-  const allowance = people.length === 1 ? dataOf(people[0]!) : { project: dataOf(people[0]!).project, requestedBy: cmdName, total: rupees(grand), people: people.map(dataOf) };
+  // Project block: every line's shops and the whole recce period (not the first person's only).
+  const projectBlock = mailData({ rows: people.flatMap((p) => p.rows), total: grand, account: {}, projectCode: project.code, projectName: project.name, shopCount, employee: '', employeeId: null, requestedBy: cmdName }).project;
+  const allowance = groups.length === 1 ? { ...dataOf(groups[0]!), project: projectBlock } : { project: projectBlock, requestedBy: cmdName, total: rupees(grand), people: groups.map(dataOf) };
   const record = (p: (typeof people)[number], n: number, status: 'SENT' | 'FAILED', error?: string) => ({
     requestId: people.length === 1 ? requestId : `${requestId}-${n + 1}`, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name,
     ...(p.shops != null ? { shopCount: p.shops } : {}), user: p.userId, userName: p.name, ...(p.employeeId ? { employeeId: p.employeeId } : {}),
@@ -339,8 +350,9 @@ export async function releaseBalance(id: string, actor: Actor) {
   const r = await Suspense.findById(id);
   if (!r || !r.auto || !['ISSUED', 'SETTLED'].includes(r.status)) throw AppError.notFound('That suspense is not open');
   if (r.issuedPaise >= r.amountPaise) throw AppError.conflict('The whole amount is already released');
-  const used = r.settledPaise + r.returnedPaise;
-  if (used < r.issuedPaise) throw AppError.conflict(`The first release is not cleared yet: approved bills and returns ₹${used / 100} of ₹${r.issuedPaise / 100}`);
+  // 2026-12-21: this location on its own: its first release must be cleared by approved bills / returns (other locations do not block it).
+  const cash = r.issuedPaise - (r.settledPaise ?? 0) - (r.returnedPaise ?? 0);
+  if (cash > 0) throw AppError.conflict(`The first release of ${r.legName ?? 'this area'} is not cleared yet: ₹${cash / 100} still needs approved bills or returns`);
   const waiting = await RecceBill.countDocuments({ user: r.user, project: r.project, status: { $in: OPEN_BILL_STATUSES } });
   if (waiting) throw AppError.conflict(`${waiting} bill(s) of this person are still waiting for Operations / Operation Head / CMD. Release after they are decided`);
   const first = r.issuedPaise;
@@ -354,13 +366,16 @@ export async function releaseBalance(id: string, actor: Actor) {
   );
   if (!done) throw AppError.conflict('This balance was just released');
   // The overflow already spent is settled against the released balance; the person's free cash is the rest.
-  const adjusted = adjust ? await settleAdjustments(String(r.user), String(r.project), adjust, actor) : 0;
-  const net = bal - adjusted;
-  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}${adjusted ? ` (overflow ₹${adjusted / 100} taken off, ₹${net / 100} to pay)` : ''}` });
+  let adjusted = adjust ? await settleAdjustments(String(r.user), String(r.project), adjust, actor) : 0;
+  // 2026-12-20: one retry (a bill changed meanwhile); the person is never paid for overflow already spent, so net = balance - adjust.
+  if (adjusted < adjust) adjusted += await settleAdjustments(String(r.user), String(r.project), adjust - adjusted, actor);
+  if (adjusted < adjust) console.error('overflow adjustment left over after release', { suspense: String(r._id), left: adjust - adjusted });
+  const net = bal - adjust;
+  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}${adjust ? ` (overflow ₹${adjust / 100} taken off, ₹${net / 100} to pay)${adjusted < adjust ? `; ₹${(adjust - adjusted) / 100} of it still to settle against the bills` : ''}` : ''}` });
   const mail = net > 0
-    ? await mailBalance(done, first / 100, net / 100, actor, adjusted / 100).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }))
+    ? await mailBalance(done, first / 100, net / 100, actor, adjust / 100).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }))
     : { sent: 0 };
-  return { released: net / 100, balance: bal / 100, adjusted: adjusted / 100, mail };
+  return { released: net / 100, balance: bal / 100, adjusted: adjust / 100, mail };
 }
 
 /** The 2nd allowance mail: only the balance, with the approved total and the first release shown. */

@@ -70,6 +70,7 @@ salesRouter.get('/orders/:id/history', read, c.history);
 salesRouter.get('/orders/:id/handover', read, c.getHandover);
 salesRouter.get('/orders/:id/handover/shops', read, c.shops);
 salesRouter.post('/orders/:id/handover/shops', csFlow, receive, c.uploadShops);
+salesRouter.post('/orders/:id/handover/shop-slots', csFlow, receive, c.uploadShopSlot);
 salesRouter.delete('/orders/:id/handover/shops', csFlow, c.removeShops);
 salesRouter.get('/orders/:id/handover/shops/export', read, c.exportShops);
 salesRouter.post('/orders/:id/handover/shop-rows', csFlow, c.addShopRow);

@@ -86,12 +86,15 @@ const recceBillSchema = new Schema(
     /**
      * 2026-12-19 overflow, fixed at CMD's approval (see recceBill.overflow.ts). adjustPaise: above the released cash but inside the
      * allocation, taken off the pending release (adjustedAt = when). payPaise: above the whole allocation, paid to the person
-     * (paidAt = CMD's approval, "Paid overflow"). Missing = 0 (older bills).
+     * (2026-12-20: paidAt / paidBy = when Operations released it, "Paid overflow"; CMD only approves it). Missing = 0 (older bills).
      */
     adjustPaise: Number,
+    /** 2026-12-20: part of adjustPaise already taken off a release (a bill can span two releases); adjustedAt is set when all of it is. */
+    adjustDonePaise: Number,
     adjustedAt: Date,
     payPaise: Number,
     paidAt: Date,
+    paidBy: { type: Schema.Types.ObjectId, ref: 'User' },
     /** Retry protection for one submit: the client's key plus the row's key. */
     submissionKey: String,
     rowKey: String,

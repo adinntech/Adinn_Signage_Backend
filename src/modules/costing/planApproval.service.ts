@@ -64,6 +64,19 @@ export const cmdBody = z
 
 const r2 = (n: number) => Math.round(n * 100) / 100;
 const PENDING: ItemStatus[] = ['PENDING_HEAD', 'PENDING_CMD'];
+/** 2026-12-21: new-slot areas of the plan that are not in the latest sent version, per slot. */
+const newSlotsOf = (legs: { key: string; slot?: number | null; shops?: number | null }[], sent: PlanItem[] | undefined) => {
+  const keys = new Set((sent ?? []).map((i) => i.legKey));
+  const out = new Map<number, { slot: number; areas: number; shops: number }>();
+  for (const l of legs) {
+    const n = l.slot ?? 1;
+    if (n <= 1 || keys.has(l.key)) continue;
+    const c = out.get(n) ?? { slot: n, areas: 0, shops: 0 };
+    c.areas += 1; c.shops += l.shops ?? 0;
+    out.set(n, c);
+  }
+  return [...out.values()].sort((a, b) => a.slot - b.slot);
+};
 // The first release is part of what is approved; a line without one keeps the fingerprint it always had.
 const fingerprintOf = (i: { kind: string; employee?: unknown; vendor?: unknown; siteIds: unknown[]; amount: number; releaseAmount?: number | null }) =>
   createHash('sha1').update(JSON.stringify([i.kind, String(i.employee ?? ''), String(i.vendor ?? ''), i.siteIds.map(String).sort(), r2(i.amount).toFixed(2), ...(i.releaseAmount != null ? [r2(i.releaseAmount).toFixed(2)] : [])])).digest('hex').slice(0, 24);
@@ -116,7 +129,7 @@ async function buildItems(projectId: string, body: z.infer<typeof submitBody>) {
   const sameShops = (a: unknown[], b: string[]) => a.length === b.length && a.map(String).sort().join() === [...b].sort().join();
   for (const leg of legs) {
     const ids = (await Site.find(legShopFilter(projectId, leg)).select('_id').lean()).map((s) => String(s._id));
-    const base = { legKey: leg.key, legName: leg.name, tripStart: leg.tripStart ?? undefined, tripEnd: leg.tripEnd ?? undefined };
+    const base = { legKey: leg.key, legName: leg.name, tripStart: leg.tripStart ?? undefined, tripEnd: leg.tripEnd ?? undefined, ...(leg.slot && leg.slot > 1 ? { slot: leg.slot } : {}) };
     if (leg.channel === 'VENDOR') {
       const v = leg.vendor ? await Vendor.findOne({ _id: leg.vendor, deletedAt: null }).select('name status').lean() : null;
       if (!v || v.status !== 'ACTIVE') throw AppError.conflict(`${leg.vendorName ?? 'The vendor'} for ${leg.name} is not an active vendor`);
@@ -220,7 +233,8 @@ export async function submitForApproval(projectId: string, body: z.infer<typeof 
   const head = plan.approvalFlow === 'HEAD';
   // A rejected line can be given to someone else and sent again at once, while the other lines still wait for their approval.
   const fixing = head && !!(await PlanVersion.exists({ project: projectId, status: 'OPEN', 'items.status': 'REJECTED' }));
-  if (head ? !fixing && !['DRAFT', 'REJECTED'].includes(plan.status) : plan.status === 'ASSIGNED') {
+  // 2026-12-21: a new shop slot waiting to be sent can be sent while the earlier lines are with the Head.
+  if (head ? !fixing && !plan.newSlotPending && !['DRAFT', 'REJECTED'].includes(plan.status) : plan.status === 'ASSIGNED') {
     throw AppError.conflict(plan.status === 'APPROVAL_PENDING' ? 'This plan is already waiting for the Operation Head' : 'Nothing changed since the last approval. Change the plan first.');
   }
   const built = await buildItems(projectId, body);
@@ -264,7 +278,7 @@ export async function submitForApproval(projectId: string, body: z.infer<typeof 
   }
 
   const status = planStatusOf(items);
-  plan.set({ approvalFlow: 'HEAD', status, justification: body.justification, requestedBy: actor.id, requestedAt: new Date(), reviewRemark: undefined, reviewedBy: undefined, reviewedAt: undefined, updatedBy: actor.id });
+  plan.set({ approvalFlow: 'HEAD', status, newSlotPending: undefined, justification: body.justification, requestedBy: actor.id, requestedAt: new Date(), reviewRemark: undefined, reviewedBy: undefined, reviewedAt: undefined, updatedBy: actor.id });
   await plan.save();
   await recordAudit({ actor, action: 'COST_APPROVAL_REQUEST', entity: 'CostPlan', entityId: plan._id, project: projectId, reason: `V${versionNo} sent to the Operation Head (${items.length} line(s))${body.justification ? `: ${body.justification}` : ''}` });
   const waitingHead = items.filter((i) => i.status === 'PENDING_HEAD').length;
@@ -282,7 +296,7 @@ export async function submitForApproval(projectId: string, body: z.infer<typeof 
 export async function getApproval(projectId: string) {
   await requireProject(projectId);
   const [plan, versions, policy] = await Promise.all([
-    CostPlan.findOne({ project: projectId }).select('status approvalFlow assignedAt').lean(),
+    CostPlan.findOne({ project: projectId }).select('status approvalFlow assignedAt newSlotPending legs.key legs.slot legs.shops').lean(),
     PlanVersion.find({ project: projectId }).sort({ versionNo: -1 }).lean(),
     getApprovalPolicy(),
   ]);
@@ -294,7 +308,11 @@ export async function getApproval(projectId: string) {
     onPhone.set(i.key, await Site.countDocuments({ _id: { $in: i.siteIds }, deletedAt: null, ...q }));
   }
   return {
-    plan: plan ? { status: plan.status, approvalFlow: plan.approvalFlow ?? null, assignedAt: plan.assignedAt ?? null } : null,
+    plan: plan ? {
+      status: plan.status, approvalFlow: plan.approvalFlow ?? null, assignedAt: plan.assignedAt ?? null,
+      /** 2026-12-21: slots of new areas Operations has not sent yet (the sent lines can still be decided). */
+      newSlots: plan.newSlotPending && plan.status !== 'DRAFT' ? newSlotsOf(plan.legs as { key: string; slot?: number | null; shops?: number | null }[], versions[0]?.items as PlanItem[] | undefined) : [],
+    } : null,
     policy,
     versions: versions.map((v) => {
       const items = v.items as PlanItem[];

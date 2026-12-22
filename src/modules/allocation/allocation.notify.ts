@@ -17,7 +17,8 @@ export type ShopTarget =
  * have 13". Called when Operations adds shops to an assigned ASO job, or allocates more shops to a vendor / the in-house team.
  * The person who made the change is never notified. Never throws: a failed notification must not undo the shop change.
  */
-export async function notifyNewShops(projectId: string, target: ShopTarget, added: number, actor: Actor): Promise<void> {
+/** 2026-12-20: `slot` (2+): the shops are extra shops of that Slot, said in the title and text. */
+export async function notifyNewShops(projectId: string, target: ShopTarget, added: number, actor: Actor, slot?: number | null): Promise<void> {
   try {
     if (added < 1) return;
     const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('code client clientDetails').lean();
@@ -44,8 +45,10 @@ export async function notifyNewShops(projectId: string, target: ShopTarget, adde
     await notify({
       kind: 'SHOPS_ADDED',
       recipients: recipients as never[],
-      title: first ? `New shops assigned: ${project.code}` : `${s(added)} added: ${project.code}`,
-      body: first
+      title: slot && slot > 1 ? `Slot ${slot}: ${s(added)} added: ${project.code}` : first ? `New shops assigned: ${project.code}` : `${s(added)} added: ${project.code}`,
+      body: slot && slot > 1 && !first
+        ? `Slot ${slot}: ${s(added)} (extra shops) were added to project ${project.code}${client?.name ? ` (${client.name})` : ''}. You now have ${s(total)} in this project.`
+        : first
         ? `${s(added)} in project ${project.code}${client?.name ? ` (${client.name})` : ''} are assigned to you.`
         : `${s(added)} were added to project ${project.code}${client?.name ? ` (${client.name})` : ''}. You now have ${s(total)} in this project.`,
       project: { _id: project._id, code: project.code, clientName: client?.name ?? undefined },

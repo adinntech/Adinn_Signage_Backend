@@ -119,15 +119,17 @@ const MAX_OFFERED = 10;
 const isoDay = (d?: Date | null) => (d ? d.toISOString().slice(0, 10) : undefined);
 const districtRe = (name: string) => new RegExp(`^\\s*${escapeRegex(name.trim())}\\s*$`, 'i');
 /** The shops of one plan area: its cluster key, else its district. */
-export const legShopFilter = (projectId: string, leg: { key: string; district?: string | null; clustered?: boolean | null }) =>
-  ({ project: projectId, deletedAt: null, ...(leg.clustered ? { planArea: leg.key } : { district: districtRe(leg.district ?? '') }) });
+export const legShopFilter = (projectId: string, leg: { key: string; district?: string | null; clustered?: boolean | null; slot?: number | null }) =>
+  ({ project: projectId, deletedAt: null, ...(leg.clustered ? { planArea: leg.key } : { district: districtRe(leg.district ?? ''), ...slotFilter(leg.slot) }) });
+/** 2026-12-20: shops of one Slot (unset on a shop = Slot 1). */
+export const slotFilter = (slot?: number | null) => (slot && slot > 1 ? { slot } : { slot: { $in: [null, 1] } });
 
 export type LegDoc = {
   key: string; name: string; district?: string | null; shops: number; distanceKm?: number | null; firstShopKm?: number | null; vendorKm?: number | null; routeKm?: number | null; deadline?: string | null;
   channel?: Channel | null; vendor?: Types.ObjectId | null; vendorName?: string | null; vendorRate?: number | null; cardRate?: number | null; cardFarRate?: number | null;
   vendorOther?: number | null; tripStart?: string | null; tripEnd?: string | null; clientsShared?: number | null; otherAmount?: number | null; clustered?: boolean | null; autoSelected?: boolean | null;
   transport?: Transport | null; transportReason?: string | null; stayOverride?: boolean | null; stayReason?: string | null;
-  stayAmountOverride?: number | null; scheduled?: boolean | null; splitFrom?: string | null; farPrice?: boolean | null;
+  stayAmountOverride?: number | null; scheduled?: boolean | null; splitFrom?: string | null; farPrice?: boolean | null; slot?: number | null;
   /** One stop of a run that covers several areas (see costing.chain.ts); `solo` = the numbers the area had on its own. */
   trip?: { key: string; shops: number; km: number; pos?: number; solo?: { routeKm?: number | null; firstShopKm?: number | null; tripStart?: string | null; tripEnd?: string | null } | null } | null;
 };
@@ -258,9 +260,30 @@ export async function getPlan(projectId: string) {
   };
 }
 
+/** 2026-12-21: each loaded plan's areas as they were, so a save can tell which areas it changed. */
+const legSnapshots = new WeakMap<object, Map<string, { sig: string; slot: number }>>();
+const legSig = (l: unknown) => JSON.stringify(l, (k, v) => (k === '_id' ? undefined : v));
+const legsNow = (plan: InstanceType<typeof CostPlan>) =>
+  new Map((plan.legs as unknown as { toObject: () => LegDoc }[]).map((d) => { const l = d.toObject(); return [l.key, { sig: legSig(l), slot: l.slot ?? 1 }]; }));
+/**
+ * 2026-12-21: true when the only changed areas are areas of a new shop slot (Slot 2+) that are not in the sent version yet.
+ * The sent lines then stay open for the Operation Head; the new slot is sent as the next version.
+ */
+async function onlyNewSlotAreas(plan: InstanceType<typeof CostPlan>) {
+  const before = legSnapshots.get(plan);
+  if (!before || plan.approvalFlow !== 'HEAD') return false;
+  const now = legsNow(plan);
+  const changed = [...new Set([...before.keys(), ...now.keys()])].filter((k) => before.get(k)?.sig !== now.get(k)?.sig);
+  if (!changed.length || changed.some((k) => (now.get(k) ?? before.get(k))!.slot <= 1)) return false;
+  const v = await PlanVersion.findOne({ project: plan.project }).sort({ versionNo: -1 }).select('items.legKey').lean();
+  const sent = new Set(((v?.items ?? []) as { legKey?: string }[]).map((i) => i.legKey));
+  return !changed.some((k) => sent.has(k));
+}
+
 /** Any edit to the numbers voids a confirmation or approval: the plan must be submitted again. */
-function reopen(plan: InstanceType<typeof CostPlan>) {
+async function reopen(plan: InstanceType<typeof CostPlan>) {
   if (plan.status === 'DRAFT') return;
+  if (await onlyNewSlotAreas(plan)) { plan.set({ newSlotPending: true }); return; }
   // Head approval flow: shops already given out stay given (assignedAt kept); only the changed lines need a new approval.
   const keep = plan.approvalFlow === 'HEAD';
   plan.set({ status: 'DRAFT', justification: undefined, reviewRemark: undefined, reviewedBy: undefined, reviewedAt: undefined, requestedBy: undefined, requestedAt: undefined, ...(keep ? {} : { assignedAt: undefined, assignedBy: undefined }) });
@@ -273,6 +296,7 @@ async function loadEditable(projectId: string, actor: Actor, create = true) {
     if (!create) throw AppError.conflict('Create the plan from the shops first');
     plan = new CostPlan({ project: projectId, rates: await getPolicy(), createdBy: actor.id, updatedBy: actor.id });
   }
+  legSnapshots.set(plan, legsNow(plan));
   if (env.PLAN_LOCK_AFTER_CLIENT_ACCEPT === 'true' && plan.clientDecision === 'ACCEPTED') throw AppError.conflict('The client already accepted this cost, so it can no longer be edited');
   return plan;
 }
@@ -280,6 +304,9 @@ async function loadEditable(projectId: string, actor: Actor, create = true) {
 /** Builds (or refreshes) the areas from the project's shops: one per district, keeping anything already filled in. */
 export async function syncLegs(projectId: string, actor: Actor) {
   const project = await requireProject(projectId);
+  // 2026-12-20: rebuilding the areas by district would drop approved areas and the areas of later slots.
+  if ((await lockedLines(projectId)).size) throw AppError.conflict('Some areas are approved or waiting for approval: the areas cannot be rebuilt. Use the recce engine for the new slot instead');
+  if (await CostPlan.exists({ project: projectId, 'legs.slot': { $gt: 1 } })) throw AppError.conflict('This plan has areas of more than one slot: use the recce engine for each slot instead');
   const plan = await loadEditable(projectId, actor);
   const groups = await districtSummary(projectId);
   if (!groups.length) throw AppError.conflict('This project has no shops yet. Extract the shops from the attached sheet first');
@@ -300,7 +327,7 @@ export async function syncLegs(projectId: string, actor: Actor) {
   for (const [k, o] of old) if (o.trip && nowByKey.get(k)?.shops !== o.shops) broken.add(o.trip.key);
   const fixed = legs.map((l) => { const t = (l as LegDoc).trip; return t && broken.has(t.key) ? { ...l, ...soloPatch(l as LegDoc), trip: undefined } : l; });
   plan.set({ legs: fixed, updatedBy: actor.id });
-  if (legs.map((l) => `${l.key}:${l.shops}`).join('|') !== before) reopen(plan);
+  if (legs.map((l) => `${l.key}:${l.shops}`).join('|') !== before) await reopen(plan);
   await plan.save();
   await recordAudit({ actor, action: 'COST_SYNC', entity: 'CostPlan', entityId: plan._id, project: projectId, reason: `${legs.length} area(s) from ${groups.reduce((a, g) => a + g.shops, 0)} shops` });
   return getPlan(projectId);
@@ -346,7 +373,7 @@ export async function saveLegs(projectId: string, body: z.infer<typeof legsBody>
   const missing = (await Promise.all(legs.map(async (l) => calculateLeg(await legCalcInput(l as unknown as LegDoc, projectId), planRates).missing.map((m) => `${l.name}: ${m}`)))).flat();
   if (missing.length) throw AppError.badRequest(missing[0]!, missing);
   plan.set({ legs: legsOut, updatedBy: actor.id });
-  reopen(plan);
+  await reopen(plan);
   await plan.save();
   const changes = legs.flatMap((l) => {
     const was = before.get(l.key);
@@ -374,7 +401,7 @@ export async function routeLeg(projectId: string, key: string, actor: Actor, sho
   const route = await planRoute(origin, located, shopsPerDay);
   const farthest = Math.max(...located.map((s) => roadKm(origin, s)));
   leg.set({ routeKm: route.totalKm, distanceKm: Math.round(farthest * 10) / 10 });
-  reopen(plan);
+  await reopen(plan);
   plan.updatedBy = actor.id as never;
   await plan.save();
   return {
@@ -578,7 +605,7 @@ export async function assignPlan(projectId: string, actor: Actor) {
         : { $set: { channel: 'IN_HOUSE', allocatedAt: now, allocatedBy: actor.id, status: 'PENDING' }, $unset: { vendor: 1, assignedTo: 1, assignedToAt: 1, assignedToBy: 1 } },
     );
     assigned += r.modifiedCount;
-    if (r.modifiedCount > 0) await notifyNewShops(projectId, leg.channel === 'VENDOR' ? { kind: 'VENDOR', vendorId: String(leg.vendor) } : { kind: 'IN_HOUSE' }, r.modifiedCount, actor);
+    if (r.modifiedCount > 0) await notifyNewShops(projectId, leg.channel === 'VENDOR' ? { kind: 'VENDOR', vendorId: String(leg.vendor) } : { kind: 'IN_HOUSE' }, r.modifiedCount, actor, leg.slot);
     }
   }
   // Head flow: the plan is ASSIGNED only when every line is approved; until then it keeps its approval status.
@@ -692,7 +719,10 @@ export async function syncInhouseSuspense(projectId: string, actor: Actor) {
           const shops = mine.reduce((a, i) => a + i.shops, 0);
           // 2026-12-15: the first release of each line (the whole amount when none was set) is what is issued now.
           const r = (n: number) => Math.round(n * 100) / 100;
-          return { userId: String(h._id), shops: h.n, ...(mine.length && shops === h.n ? { amount: r(mine.reduce((a, i) => a + i.amount, 0)), release: r(mine.reduce((a, i) => a + (i.releaseAmount ?? i.amount), 0)) } : {}) };
+          const amount = mine.reduce((a, i) => a + i.amount, 0);
+          const release = mine.reduce((a, i) => a + (i.releaseAmount ?? i.amount), 0);
+          // 2026-12-20: shops moved since approval: keep the approved share of first release instead of releasing the whole amount.
+          return { userId: String(h._id), shops: h.n, ...(mine.length && shops === h.n ? { amount: r(amount), release: r(release) } : mine.length && amount > 0 ? { releaseRatio: Math.min(1, release / amount) } : {}) };
         }),
       });
     }
@@ -896,6 +926,8 @@ export const suggestBody = z.object({
   farAreas: z.record(z.string().max(120), z.boolean()).default({}),
   /** Areas Operations wants done on their own round trip, never in a run shared with another area. Area key -> true. */
   separateAreas: z.record(z.string().max(120), z.boolean()).default({}),
+  /** 2026-12-20: run the engine on one Slot of shops only (1 = the first list). Areas of the other slots are kept as they are. */
+  slot: z.number().int().min(1).max(999).default(1),
 });
 
 /** What the planner keeps about each area while it decides trips (not sent to the screen). */
@@ -964,7 +996,9 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
   if (!readiness.total) throw AppError.conflict('This project has no shops yet. Extract the shops from the attached sheet first');
   if (!readiness.verified) throw AppError.conflict(`None of the ${readiness.total} shops is verified yet. Check the shop details in Shop verification first (shops without an address cannot be verified), then analyse`);
   // The smart plan works on verified shops; the others wait and are reported.
-  const sites = await Site.find({ project: projectId, deletedAt: null, ...verifiedFilter(project.requirementType) }).select('shopName dealerName district location address1 address2 address3 pincode lat lng geoQuality').lean();
+  const slot = body.slot ?? 1;
+  const sites = await Site.find({ project: projectId, deletedAt: null, ...verifiedFilter(project.requirementType), ...slotFilter(slot) }).select('shopName dealerName district location address1 address2 address3 pincode lat lng geoQuality').lean();
+  if (!sites.length) throw AppError.conflict(`No verified shop in Slot ${slot} yet. Verify the shops of this slot in Shop verification first`);
   // A pin saved far outside the shop's own pincode / district is looked up again before the shops are grouped.
   await repairWrongPins(sites);
   const saved = await CostPlan.findOne({ project: projectId }).select('rates').lean();
@@ -1007,6 +1041,8 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
   const shops = sites.map((s) => ({ id: String(s._id), district: (s.district ?? '').trim(), location: s.location ?? null, lat: s.lat ?? null, lng: s.lng ?? null, pincode: s.pincode ?? null }));
   // `district` mode: a radius so large that nothing splits inside a district.
   const clusters = clusterShops(shops, origin, body.groupBy === 'district' ? 100000 : undefined);
+  // 2026-12-20: Slot 2+ areas get their own keys and names, so they never clash with the areas (and approvals) of earlier slots.
+  if (slot > 1) for (const g of clusters) { g.key = `s${slot}-${g.key}`; g.name = `${g.name} · Slot ${slot}`; }
   // Travel is priced on the real two-wheeler road km (Google), in the same visiting order the map draws. The straight-line x 1.25
   // figure from the grouping stays only where no road service answers, and then the area carries a warning saying so.
   const roadIssue = new Map<string, string>();
@@ -1276,7 +1312,11 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
 
   // Operation Head flow: a new engine plan would replace areas that are approved or waiting. Change only the rejected ones (step 4).
   const locked = await lockedLines(projectId);
-  if (locked.size) throw AppError.conflict('This plan was already sent for approval and some areas are approved or waiting. Change only the rejected areas with "Reassign" in step 4.');
+  // 2026-12-20: only the areas of THIS slot are replaced, so only their approvals block it.
+  const current = await CostPlan.findOne({ project: projectId }).select('legs.key legs.slot').lean();
+  const slotKeys = new Set(((current?.legs ?? []) as { key: string; slot?: number | null }[]).filter((l) => (l.slot ?? 1) === slot).map((l) => l.key));
+  if ([...locked.keys()].some((k) => slotKeys.has(k) || (slot === 1 && !((current?.legs ?? []) as { key: string }[]).some((l) => l.key === k))))
+    throw AppError.conflict(`Slot ${slot} of this plan was already sent for approval and some areas are approved or waiting. Change only the rejected areas with "Reassign" in step 4.`);
 
   const plan = await loadEditable(projectId, actor);
   // The plan being replaced (when there is one), read before anything changes, so the history can say what this save changed.
@@ -1300,17 +1340,19 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
     return {
       key: p.key, name: p.name, district: p.district, shops: p.shops, distanceKm: p.distanceKm, firstShopKm: p.bikeKm, routeKm: p.routeKm, deadline: isoDay(project.targetDate),
       channel, vendor: vendorRecord, vendorKm: channel === 'VENDOR' ? (v?.awayKm ?? null) : null, vendorName: v?.name ?? null, cardRate: v?.cardRate ?? null, cardFarRate: v?.cardFarRate ?? null,
-      farPrice: p.farOn, vendorOther: 0, tripStart: p.tripStart, tripEnd: p.tripEnd, clientsShared: 1, otherAmount: 0, clustered: body.groupBy === 'area', autoSelected: !pick, scheduled: useRecce || p.stayForced, ...(p.stayForced ? { stayOverride: true, stayReason: "Accommodation switched on by Operations" } : {}),
+      farPrice: p.farOn, vendorOther: 0, tripStart: p.tripStart, tripEnd: p.tripEnd, clientsShared: 1, otherAmount: 0, clustered: body.groupBy === 'area' || slot > 1, autoSelected: !pick, ...(slot > 1 ? { slot } : {}), scheduled: useRecce || p.stayForced, ...(p.stayForced ? { stayOverride: true, stayReason: "Accommodation switched on by Operations" } : {}),
       ...(p.trip && channel === 'IN_HOUSE' ? { trip: { key: p.trip.key, shops: p.trip.shops, km: p.trip.routeKm, pos: Math.max(0, p.trip.areas.findIndex((a) => a.key === p.key)), solo: soloOf.get(p.key) } } : {}),
     };
   };
   const legs: Awaited<ReturnType<typeof legOf>>[] = [];
   for (const p of proposals) legs.push(await legOf(p));
   // Shops carry their area so that "Confirm and assign" gives each group to its team or vendor.
-  await Site.updateMany({ project: projectId, deletedAt: null }, { $unset: { planArea: 1 } });
-  if (body.groupBy === 'area') for (const p of proposals) await Site.updateMany({ _id: { $in: p.siteIds } }, { $set: { planArea: p.key } });
-  plan.set({ legs, schedule: body.schedule ?? undefined, updatedBy: actor.id });
-  reopen(plan);
+  // 2026-12-20: only this slot's shops are regrouped; the areas of the other slots stay in the plan as they are.
+  await Site.updateMany({ project: projectId, deletedAt: null, ...slotFilter(slot) }, { $unset: { planArea: 1 } });
+  if (body.groupBy === 'area' || slot > 1) for (const p of proposals) await Site.updateMany({ _id: { $in: p.siteIds } }, { $set: { planArea: p.key } });
+  const others = (plan.legs as unknown as { toObject: () => LegDoc }[]).map((l) => l.toObject()).filter((l) => (l.slot ?? 1) !== slot);
+  plan.set({ legs: slot === 1 ? [...legs, ...others] : [...others, ...legs], ...(slot === 1 ? { schedule: body.schedule ?? undefined } : {}), updatedBy: actor.id });
+  await reopen(plan);
   await plan.save();
   // What a person changed against the engine's own suggestion goes to the history: accommodation, travelling (far) price, and a different vendor.
   const edits = proposals.flatMap((p, i) => {
@@ -1420,7 +1462,7 @@ export async function editLegTrip(projectId: string, key: string, body: z.infer<
   for (const k of mates) plan.legs.find((l) => l.key === k)!.set({ tripStart: body.tripStart, tripEnd: body.tripEnd, stayOverride: body.stayOverride ?? undefined, stayAmountOverride: body.stayAmountOverride ?? undefined, stayReason: body.stayReason ?? undefined, ...travel, scheduled: true });
   if (mates.length > 1) changes.push({ field: 'Shared trip', oldValue: null, newValue: `Same dates and stay for: ${mates.map((k) => plan.legs.find((l) => l.key === k)!.name).join(' + ')}` });
   plan.updatedBy = actor.id as never;
-  reopen(plan);
+  await reopen(plan);
   await plan.save();
   await recordAudit({ actor, action: 'PLAN_TRIP_EDIT', entity: 'CostPlan', entityId: plan._id, project: projectId, changes, reason: `${leg.name}: ${body.reason}${body.stayReason ? ` (stay: ${body.stayReason})` : ''}` });
   return getPlan(projectId);
@@ -1478,8 +1520,8 @@ export const editShopsBody = z.object({
 /** Every shop of the project with the planned area it sits in (none = not in any area), for the add / remove picker. */
 export async function planShops(projectId: string) {
   await requireProject(projectId);
-  const rows = await Site.find({ project: projectId, deletedAt: null }).sort({ seq: 1 }).limit(2000).select('shopName dealerName location district planArea lat lng pincode address1 address2 address3').lean();
-  return rows.map((s) => ({ id: String(s._id), name: s.shopName || s.dealerName || '-', location: s.location ?? '', district: s.district ?? '', planArea: s.planArea ?? null, lat: s.lat ?? null, lng: s.lng ?? null, pincode: (s.pincode ?? '').replace(/\D/g, ''), address: [s.address3, s.address2, s.address1].filter(Boolean).join(' ') }));
+  const rows = await Site.find({ project: projectId, deletedAt: null }).sort({ seq: 1 }).limit(2000).select('shopName dealerName location district planArea lat lng pincode address1 address2 address3 slot').lean();
+  return rows.map((s) => ({ id: String(s._id), name: s.shopName || s.dealerName || '-', location: s.location ?? '', district: s.district ?? '', planArea: s.planArea ?? null, lat: s.lat ?? null, lng: s.lng ?? null, pincode: (s.pincode ?? '').replace(/\D/g, ''), address: [s.address3, s.address2, s.address1].filter(Boolean).join(' '), slot: (s as { slot?: number | null }).slot ?? 1 }));
 }
 
 /**
@@ -1492,10 +1534,17 @@ export async function editPlanShops(projectId: string, body: z.infer<typeof edit
   const leg = plan.legs.find((l) => l.key === body.areaKey);
   if (!leg) throw AppError.notFound('That area is not in the plan');
   if (!leg.clustered) throw AppError.conflict('Shops can be moved only in a plan grouped by nearby areas. Analyse with "Nearby areas" and use the plan again');
+  // 2026-12-20: an approved / waiting area keeps its shops (its amount and first release were approved for them).
+  const lockedNow = await lockedLines(projectId);
+  if (lockedNow.has(leg.key)) throw AppError.conflict(`${leg.name} is ${lockedNow.get(leg.key)}: its shops cannot be changed`);
   const overlap = body.add.filter((x) => body.remove.includes(x));
   if (overlap.length || (!body.add.length && !body.remove.length)) throw AppError.badRequest('Pick shops to add or to remove, not the same shop in both');
   const base = { project: projectId, deletedAt: null };
-  const adding = await Site.find({ ...base, _id: { $in: body.add }, planArea: { $ne: body.areaKey } }).select('shopName dealerName planArea').lean();
+  const adding = await Site.find({ ...base, _id: { $in: body.add }, planArea: { $ne: body.areaKey } }).select('shopName dealerName planArea slot').lean();
+  // 2026-12-20: shops stay in their own slot, and never leave an approved / waiting area.
+  if (adding.some((x) => ((x as { slot?: number | null }).slot ?? 1) !== (leg.slot ?? 1))) throw AppError.conflict(`Only shops of Slot ${leg.slot ?? 1} can be added to ${leg.name}`);
+  const fromLocked = adding.find((x) => x.planArea && lockedNow.has(x.planArea));
+  if (fromLocked) throw AppError.conflict(`${fromLocked.shopName || fromLocked.dealerName || "A shop"} is in an area that is ${lockedNow.get(fromLocked.planArea!)}: it cannot be moved`);
   const removing = await Site.find({ ...base, _id: { $in: body.remove }, planArea: body.areaKey }).select('shopName dealerName').lean();
   if (!adding.length && !removing.length) throw AppError.conflict('Nothing to change: the shops are already where you asked');
   const nameOf = (s: { shopName?: string | null; dealerName?: string | null }) => s.shopName || s.dealerName || 'shop';
@@ -1517,7 +1566,7 @@ export async function editPlanShops(projectId: string, body: z.infer<typeof edit
   if (adding.length) changes.push({ field: `${leg.name}: added`, oldValue: null, newValue: adding.map(nameOf).slice(0, 30).join(', ') });
   if (removing.length) changes.push({ field: `${leg.name}: removed`, oldValue: removing.map(nameOf).slice(0, 30).join(', '), newValue: null });
   plan.set({ legs: kept, updatedBy: actor.id });
-  reopen(plan);
+  await reopen(plan);
   await plan.save();
   await recordAudit({ actor, action: 'PLAN_SHOPS_EDIT', entity: 'CostPlan', entityId: plan._id, project: projectId, changes, reason: body.reason });
   return getPlan(projectId);
@@ -1576,7 +1625,7 @@ export async function splitShareToVendor(projectId: string, body: z.infer<typeof
     channel: 'VENDOR', vendor: v._id, vendorKm: partKm, vendorName: v.name, cardRate: v.ratePerShop ?? null, cardFarRate: v.farRatePerShop ?? null, autoSelected: false, splitFrom: body.lineKey,
   } as never);
   plan.set({ updatedBy: actor.id });
-  reopen(plan);
+  await reopen(plan);
   await plan.save();
   await recordAudit({
     actor, action: 'PLAN_SPLIT_TO_VENDOR', entity: 'CostPlan', entityId: plan._id, project: projectId,
@@ -1603,7 +1652,7 @@ export async function setFarPrice(projectId: string, key: string, body: z.infer<
   leg.set({ farPrice: body.on });
   const after = calculateLeg(await legCalcInput({ ...was, farPrice: body.on }, projectId), rates).vendor;
   plan.updatedBy = actor.id as never;
-  reopen(plan);
+  await reopen(plan);
   await plan.save();
   await recordAudit({
     actor, action: 'PLAN_FAR_PRICE', entity: 'CostPlan', entityId: plan._id, project: projectId, reason: `${leg.name}: ${body.reason}`,
@@ -1644,7 +1693,7 @@ export async function chooseArea(projectId: string, body: z.infer<typeof chooseB
   }
   const now = body.channel === 'VENDOR' ? `Vendor: ${leg.vendorName}` : 'In-house';
   plan.set({ updatedBy: actor.id });
-  reopen(plan);
+  await reopen(plan);
   await plan.save();
   await recordAudit({ actor, action: 'PLAN_CHOOSE', entity: 'CostPlan', entityId: plan._id, project: projectId, changes: [{ field: `${leg.name}: who does it`, oldValue: was, newValue: now }, ...(undoneRun.length ? [{ field: 'Shared trip', oldValue: undoneRun.join(' + '), newValue: 'Undone: each area is priced on its own round trip again' }] : [])], reason: 'Chosen by Operations' });
   return getPlan(projectId);

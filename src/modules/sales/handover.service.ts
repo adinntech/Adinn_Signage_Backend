@@ -10,6 +10,8 @@ import { clientContactsComplete, clientNameOf, clientOf, CONTACT_PERSON_GAP, con
 import { discardStoredFiles, eraseStoredFile, readStoredFile, storeEmbeddedFile, type UploadedFile } from '../files/file.service';
 import type { StoredFile } from '../files/storedFile.schema';
 import { notify } from '../notifications/notification.service';
+import { Site } from '../sites/site.model';
+import { Project } from '../projects/project.model';
 import { buildTemplate, MAX_ROWS, readGrids, type SheetGrid } from '../sites/excel.service';
 import { autoMap, MAPPABLE, normalise, validateMapping, type MapTarget, type MappableField } from '../sites/site.fields';
 import { User } from '../users/user.model';
@@ -98,7 +100,7 @@ export function handoverGaps(o: GapInput): string[] {
 /** Handover: type, who it went to, the shop list summary, the communication and what is still missing (rows come from listShops). */
 export async function getHandover(id: string) {
   const o = await SalesOrder.findOne({ _id: id, deletedAt: null })
-    .select('orderNo client clientDetails clientType csAssignee handover handoverFull handoverType handoverUpdatedAt soContacts orderContacts contactsFrom shopColumns declaredShopTotal shopList handoverDocumentsArray handoverMessagesArray handoverShopsArray.attachments.fileId')
+    .select('orderNo client clientDetails clientType csAssignee handover handoverFull handoverType handoverUpdatedAt soContacts orderContacts contactsFrom shopColumns declaredShopTotal shopList handoverDocumentsArray handoverMessagesArray handoverShopsArray.attachments.fileId handoverShopsArray.slot recce.assignee recce.project')
     .populate('csAssignee', 'name email phone')
     .populate('handover.assignedBy', 'name role')
     .populate('handoverMessagesArray.by', 'name role')
@@ -107,6 +109,10 @@ export async function getHandover(id: string) {
   // Only the selected type's dataset is shown and handed over (ASO: none; leftovers from older orders stay stored).
   const shop = isShopType(o.handoverType);
   const shops = shop ? (o.handoverShopsArray ?? []) : [];
+  // 2026-12-21: the latest extra slot stays editable by Client Servicing until Operations extract it.
+  const lastSlot = Math.max(1, ...shops.map(slotOfRow));
+  const recceOf = (o as { recce?: { assignee?: unknown; project?: unknown } }).recce;
+  const openSlot = shop && lastSlot > 1 && recceOf?.assignee && !(recceOf.project && (await Site.exists({ project: recceOf.project, slot: lastSlot, deletedAt: null }))) ? lastSlot : null;
   return {
     orderId: String(o._id),
     orderNo: o.orderNo,
@@ -121,6 +127,12 @@ export async function getHandover(id: string) {
     shopsWithFiles: shops.filter((x) => x.attachments?.length).length,
     shopFiles: shops.reduce((n, x) => n + (x.attachments?.length ?? 0), 0),
     /** Uploaded shop list files (Excel / CSV), newest first. */
+    /** 2026-12-20: shops per Slot (1 = the first list) and whether this order can take more (sent to Operations). */
+    slots: shop ? [...new Set(shops.map(slotOfRow))].sort((a, b) => a - b).map((n) => ({ slot: n, shops: shops.filter((x) => slotOfRow(x) === n).length })) : [],
+    nextSlot: shop ? Math.max(1, ...shops.map(slotOfRow)) + 1 : null,
+    /** Slot whose rows Client Servicing can still add / edit / delete (not extracted by Operations yet); null otherwise. */
+    openSlot,
+    canAddSlot: shop && !!(o as { recce?: { assignee?: unknown } }).recce?.assignee,
     documents: [...(o.handoverDocumentsArray ?? [])].filter((d) => shop && d.kind === 'SHOP_LIST' && !d.shopType).sort((a, b) => (b.createdAt?.getTime() ?? 0) - (a.createdAt?.getTime() ?? 0)),
     /** Communication & attachments, oldest first (chat order). */
     messages: o.handoverMessagesArray ?? [],
@@ -592,7 +604,7 @@ const labelOf = (row: Record<string, unknown>, columns: ShopColumn[] | null) => 
 /** Add one shop row by hand (with the imported columns when the table has them). */
 export async function addShopRow(id: string, values: ShopRowBody, actor: Actor) {
   const o = await liveOrder(id);
-  assertEditable(o, actor);
+  const slotEdit = await editableSlot(o, actor);
   assertShopType(o);
   const columns = columnsOf(o);
   const cells = columns ? cleanCells(values.cells, columns) : undefined;
@@ -603,11 +615,11 @@ export async function addShopRow(id: string, values: ShopRowBody, actor: Actor) 
   const c = columns ? deriveRow(cells!, columns, o.handoverType, values) : cleanRow(values, o.handoverType);
   const last = await SalesOrder.findById(o._id).select('handoverShopsArray.rowNumber').lean();
   const rowNumber = Math.max(0, ...(last?.handoverShopsArray ?? []).map((r) => r.rowNumber ?? 0)) + 1;
-  const row = { rowNumber, ...c.fields, ...(columns ? { cells } : { extra: cleanExtra(values.extra) }), state: c.state, issues: c.issues, rowId: newRowId(), updatedAt: new Date(), updatedBy: new Types.ObjectId(actor.id) };
+  const row = { rowNumber, ...(slotEdit ? { slot: slotEdit } : {}), ...c.fields, ...(columns ? { cells } : { extra: cleanExtra(values.extra) }), state: c.state, issues: c.issues, rowId: newRowId(), updatedAt: new Date(), updatedBy: new Types.ObjectId(actor.id) };
   const log = columns
     ? shopLog(actor, 'ADD', row.rowId, { after: measureOf(row), cells: cellChanges(columns, null, cells!), label: labelOf(row, columns) })
     : shopLog(actor, 'ADD', row.rowId, { after: snapshot(row), label: rowLabel(row) });
-  const r = await SalesOrder.updateOne(openFilter(o, actor), {
+  const r = await SalesOrder.updateOne(slotEdit ? { _id: o._id } : openFilter(o, actor), {
     $push: { handoverShopsArray: row, handoverShopLogs: log },
     $set: { updatedBy: actor.id },
   });
@@ -620,9 +632,10 @@ export async function addShopRow(id: string, values: ShopRowBody, actor: Actor) 
 /** Edit a shop row: the changed cells / fields are logged with their old and new values. */
 export async function updateShopRow(id: string, rowId: string, values: ShopRowBody, actor: Actor) {
   const o = await liveOrder(id);
-  assertEditable(o, actor);
+  const slotEdit = await editableSlot(o, actor);
   assertShopType(o);
   const before = await findRow(o._id, rowId);
+  assertRowInSlot(before, slotEdit);
   const columns = columnsOf(o);
   let c: ReturnType<typeof cleanRow>;
   let set: Record<string, unknown>;
@@ -659,7 +672,7 @@ export async function updateShopRow(id: string, rowId: string, values: ShopRowBo
   await baselineVersion(o, actor);
   Object.assign(set, { 'handoverShopsArray.$.state': c.state, 'handoverShopsArray.$.issues': c.issues, 'handoverShopsArray.$.updatedAt': new Date(), 'handoverShopsArray.$.updatedBy': actor.id, updatedBy: actor.id });
   for (const f of SHOP_FIELDS) set[`handoverShopsArray.$.${f}`] = c.fields[f];
-  const r = await SalesOrder.updateOne({ ...openFilter(o, actor), 'handoverShopsArray.rowId': rowId }, { $set: set, $push: { handoverShopLogs: log } });
+  const r = await SalesOrder.updateOne({ ...(slotEdit ? { _id: o._id } : openFilter(o, actor)), 'handoverShopsArray.rowId': rowId }, { $set: set, $push: { handoverShopLogs: log } });
   if (!r.matchedCount) assertNotHandedOver({ csAssignee: true });
   await syncShopSummary(o._id);
   await saveVersion(o._id, actor, 'EDIT');
@@ -669,15 +682,16 @@ export async function updateShopRow(id: string, rowId: string, values: ShopRowBo
 /** Delete a shop row; its images are erased and its values kept in the row history. */
 export async function deleteShopRow(id: string, rowId: string, actor: Actor) {
   const o = await liveOrder(id);
-  assertEditable(o, actor);
+  const slotEdit = await editableSlot(o, actor);
   await handoverRoute(o);
   const before = await findRow(o._id, rowId);
+  assertRowInSlot(before, slotEdit);
   await baselineVersion(o, actor);
   const columns = columnsOf(o);
   const log = columns
     ? shopLog(actor, 'DELETE', rowId, { before: measureOf(before), cells: cellChanges(columns, cleanCells(before.cells as Cells | undefined, columns), null), label: labelOf(before, columns) })
     : shopLog(actor, 'DELETE', rowId, { before: snapshot(before), label: rowLabel(before) });
-  const r = await SalesOrder.updateOne(openFilter(o, actor), {
+  const r = await SalesOrder.updateOne(slotEdit ? { _id: o._id } : openFilter(o, actor), {
     $pull: { handoverShopsArray: { rowId } },
     $push: { handoverShopLogs: log },
     $set: { updatedBy: actor.id },
@@ -757,12 +771,12 @@ export async function removeShopFile(id: string, rowId: string, fileId: string, 
 }
 
 /** Shop rows, filtered by state and paged (the list can be thousands of rows), with who changed each row last. */
-export async function listShops(id: string, q: { page: number; limit: number; state?: 'VALID' | 'WARNING' | 'ERROR' | undefined }) {
+export async function listShops(id: string, q: { page: number; limit: number; state?: 'VALID' | 'WARNING' | 'ERROR' | undefined; slot?: number | undefined }) {
   await ensureRowIds(id);
   const o = await SalesOrder.findOne({ _id: id, deletedAt: null }).select('handoverType handoverShopsArray shopColumns').lean();
   if (!o) throw AppError.notFound('Order not found');
   if (!isShopType(o.handoverType)) return { items: [], meta: { page: q.page, limit: q.limit, total: 0, totalPages: 1, columns: null } };
-  const rows = (o.handoverShopsArray ?? []).filter((r) => !q.state || r.state === q.state);
+  const rows = (o.handoverShopsArray ?? []).filter((r) => (!q.state || r.state === q.state) && (!q.slot || slotOfRow(r) === q.slot));
   const page = rows.slice((q.page - 1) * q.limit, q.page * q.limit);
   const ids = [...new Set(page.map((r) => r.updatedBy && String(r.updatedBy)).filter(Boolean))] as string[];
   const names = new Map((await User.find({ _id: { $in: ids } }).select('name').lean()).map((u) => [String(u._id), u.name]));
@@ -778,12 +792,13 @@ export async function listShops(id: string, q: { page: number; limit: number; st
 export const shopTemplate = (type: 'SHOP_DETAILS' | 'SHOP_MEASUREMENT' = 'SHOP_MEASUREMENT') =>
   buildTemplate('CLIENT_PROVIDED', type === 'SHOP_DETAILS' ? ['size'] : []);
 
-async function storeHandoverFile(o: CsInput & { _id: Types.ObjectId; orderNo: string; client?: unknown; clientDetails?: unknown }, file: UploadedFile, actor: Actor, category: 'SALES_HANDOVER_DOCUMENT' | 'SALES_HANDOVER_VOICE_NOTE' = 'SALES_HANDOVER_DOCUMENT', shopList = false) {
+async function storeHandoverFile(o: CsInput & { _id: Types.ObjectId; orderNo: string; client?: unknown; clientDetails?: unknown }, file: UploadedFile, actor: Actor, category: 'SALES_HANDOVER_DOCUMENT' | 'SALES_HANDOVER_VOICE_NOTE' = 'SALES_HANDOVER_DOCUMENT', shopList = false, slotUpload = false) {
   const client = { name: await clientNameOf(o) };
   // Shop list files (Excel, shop images) of the assigned Client Servicing person completing a handover sent without
   // details are stored without sales:write; everything else (chat files included) keeps the category permission.
   // Their own leads (active flow): every handover file (shop list, images, chat files), as the BD stores them.
-  const workflowAuthorized = (shopList && csCompletes(o, actor)) || csOwns(o, actor);
+  // 2026-12-20: a Slot upload (extra shops) is checked by assertSlotUploader before this.
+  const workflowAuthorized = (shopList && csCompletes(o, actor)) || csOwns(o, actor) || slotUpload;
   return storeEmbeddedFile({ category, clientName: client?.name ?? 'Client', folderKey: o.orderNo, file, actor, owner: ownerOf(o._id), workflowAuthorized });
 }
 
@@ -932,12 +947,69 @@ function legacyCells(r: Record<string, unknown>, columns: ShopColumn[]): Cells {
  * template column never rejects the file. Rows are ADDED (columns matched by header, new ones appended); a row with a
  * "Row ID" of the downloaded Excel updates that row instead (its images stay). Every change is logged.
  */
-export async function uploadShopList(id: string, file: UploadedFile | undefined, actor: Actor, opts: UploadOptions = {}) {
+/**
+ * 2026-12-20: Slot 2, 3... extra shops. Only after the order went to the Recce team (Operations); by the assigned Client Servicing
+ * person (or the one who owns the lead), or Super Admin. Every row of the file is a new shop of the next slot.
+ */
+const assertSlotUploader = (o: CsInput, actor: Actor) => {
+  if (!o.recce?.assignee) throw AppError.conflict('Send the first shop list to Operations (assign the Recce team) before adding more shops');
+  if (actor.role === 'SUPER_ADMIN') return;
+  if (!isCs(actor) || !((o.csAssignee && String(o.csAssignee) === actor.id) || (o.createdBy && String(o.createdBy) === actor.id))) throw AppError.forbidden('Only the Client Servicing person of this order can add more shops');
+};
+const slotOfRow = (r: { slot?: number | null }) => r.slot ?? 1;
+
+/**
+ * 2026-12-21: the latest extra slot (Slot 2+) stays editable (Add / Edit / Delete row) by its uploader until Operations extract it.
+ * Returns null when the normal handover rules allow the edit, else the open slot number; throws when neither allows it.
+ */
+async function editableSlot(o: CsInput & { _id: Types.ObjectId; recce?: { assignee?: unknown; project?: unknown } | null }, actor: Actor): Promise<number | null> {
+  try {
+    assertEditable(o, actor);
+    return null;
+  } catch (e) {
+    if (!o.recce?.assignee) throw e;
+    try { assertSlotUploader(o, actor); } catch { throw e; }
+    const d = await SalesOrder.findById(o._id).select('handoverShopsArray.slot').lean();
+    const last = Math.max(1, ...(d?.handoverShopsArray ?? []).map(slotOfRow));
+    if (last < 2) throw e;
+    if (o.recce.project && (await Site.exists({ project: o.recce.project, slot: last, deletedAt: null }))) {
+      throw AppError.conflict(`Slot ${last} is already extracted by Operations, so it is locked. Upload a new slot for more shops.`);
+    }
+    return last;
+  }
+}
+/** In slot edit mode only the open slot's rows can change. */
+const assertRowInSlot = (row: { slot?: number | null }, slotEdit: number | null) => {
+  if (slotEdit && slotOfRow(row) !== slotEdit) throw AppError.forbidden(`Only Slot ${slotEdit} rows can be changed now; earlier slots are with Operations.`);
+};
+
+export async function uploadShopSlot(id: string, file: UploadedFile | undefined, actor: Actor, opts: UploadOptions = {}) {
+  const o = await liveOrder(id);
+  assertSlotUploader(o, actor);
+  const doc = await SalesOrder.findById(o._id).select('handoverShopsArray.slot').lean();
+  const slot = Math.max(1, ...(doc?.handoverShopsArray ?? []).map(slotOfRow)) + 1;
+  const out = await uploadShopList(id, file, actor, opts, slot);
+  if (!opts.preview && (out as { imported?: unknown }).imported) {
+    const p = await SalesOrder.findById(o._id).select('recce orderNo').lean();
+    const added = (out as { imported: { added: number } }).imported.added;
+    const recce = (p as { recce?: { assignee?: unknown; project?: unknown } } | null)?.recce;
+    // 2026-12-21: the client's list grew, so the project's expected shop count grows with it.
+    if (recce?.project && added > 0) await Project.updateOne({ _id: recce.project, expectedShops: { $ne: null } }, { $inc: { expectedShops: added } });
+    void notify({
+      kind: 'COST_APPROVAL', recipients: [recce?.assignee].filter(Boolean) as never[], actorId: actor.id,
+      title: `Slot ${slot}: ${added} more shops`, body: `Client Servicing added ${added} shops (Slot ${slot}) to ${o.orderNo}. Extract them from the attachments, verify and run the recce engine for this slot.`,
+      dedupe: (r) => `shop-slot:${String(o._id)}:${slot}:${r}`,
+    }).catch(() => undefined);
+  }
+  return { ...(out as object), slot };
+}
+
+export async function uploadShopList(id: string, file: UploadedFile | undefined, actor: Actor, opts: UploadOptions = {}, slot?: number) {
   if (!file) throw new AppError(422, 'VALIDATION_ERROR', 'Choose the shop list file', [{ path: 'file', message: 'Choose the shop list file' }]);
   // Shop list: Excel only (the uploader takes the same two types).
   if (!/\.(xlsx|xls)$/i.test(file.originalname)) throw new AppError(422, 'VALIDATION_ERROR', 'Upload an Excel file (.xlsx or .xls)', [{ path: 'file', message: 'Upload an Excel file (.xlsx or .xls)' }]);
   const o = await liveOrder(id);
-  assertEditable(o, actor);
+  if (slot) assertSlotUploader(o, actor); else assertEditable(o, actor);
   assertShopType(o);
   await ensureRowIds(o._id);
   await baselineVersion(o, actor);
@@ -997,7 +1069,8 @@ export async function uploadShopList(id: string, file: UploadedFile | undefined,
       if (v.trim() !== '') fileCells[cid] = v.slice(0, MAX_CELL);
     });
     const rid = rowIdIdx >= 0 ? (row.cells[rowIdIdx] ?? '').trim() : '';
-    const prev = rid ? byId.get(rid) : undefined;
+    // A Slot upload only adds shops: rows of the earlier slots are never changed by it.
+    const prev = rid && !slot ? byId.get(rid) : undefined;
     if (prev) {
       const oldCells = cleanCells(prev.cells as Cells | undefined, columns);
       const newCells = { ...oldCells };
@@ -1017,7 +1090,7 @@ export async function uploadShopList(id: string, file: UploadedFile | undefined,
     const c = deriveRow(fileCells, columns, o.handoverType);
     const { state, issues } = c;
     const rowNumber = ++next;
-    const fresh = { rowNumber, ...c.fields, cells: fileCells, state, issues, rowId: newRowId(), updatedAt: now, updatedBy: new Types.ObjectId(actor.id) };
+    const fresh = { rowNumber, ...c.fields, cells: fileCells, state, issues, rowId: newRowId(), updatedAt: now, updatedBy: new Types.ObjectId(actor.id), ...(slot ? { slot } : {}) };
     added.push(fresh);
     logs.push(shopLog(actor, 'ADD', fresh.rowId, { cells: cellChanges(columns, null, fileCells), note: `From ${source}`, label: labelOf(fresh, columns) }));
     if (state !== 'VALID') flagged.push({ line: row.rowNumber, row: rowNumber, state, issues });
@@ -1025,7 +1098,7 @@ export async function uploadShopList(id: string, file: UploadedFile | undefined,
   if (!added.length && !updates.size) throw AppError.badRequest('Nothing to add: the file has no new or changed rows.');
 
   const merged = [...current.map((r) => (updates.has(r.rowId!) ? { ...r, ...updates.get(r.rowId!) } : r)), ...added];
-  const stored = await storeHandoverFile(o, file, actor, 'SALES_HANDOVER_DOCUMENT', true);
+  const stored = await storeHandoverFile(o, file, actor, 'SALES_HANDOVER_DOCUMENT', true, !!slot);
   // Large imports keep one summary entry instead of a log line per row.
   const history = logs.length <= 500 ? logs : [];
   history.push(shopLog(actor, 'IMPORT', null, { note: `${source}: ${added.length} added, ${updates.size} updated` }));
@@ -1034,12 +1107,12 @@ export async function uploadShopList(id: string, file: UploadedFile | undefined,
   // table), which made MongoDB reject the first upload of every order.
   const shopList = { fileId: stored.fileId, fileName: file.originalname.slice(0, 200), uploadedBy: new Types.ObjectId(actor.id), uploadedAt: now, fileHash, total: merged.length, valid: count('VALID'), warning: count('WARNING'), error: count('ERROR'), duplicates: 0 };
   const r = await SalesOrder.updateOne(
-    { ...openFilter(o, actor), handoverShopsArray: { $size: current.length } },
+    { ...(slot ? { _id: o._id } : openFilter(o, actor)), handoverShopsArray: { $size: current.length } },
     {
       $set: { handoverShopsArray: merged, shopColumns: columns, shopList, declaredShopTotal: merged.length, handoverUpdatedAt: now, updatedBy: actor.id },
       $push: {
         handoverShopLogs: { $each: history },
-        handoverDocumentsArray: { kind: 'SHOP_LIST', file: stored, uploadedBy: actor.id, role: actor.role, createdAt: now },
+        handoverDocumentsArray: { kind: 'SHOP_LIST', file: stored, uploadedBy: actor.id, role: actor.role, createdAt: now, ...(slot ? { slot, afterHandover: true } : {}) },
       },
     },
   ).catch(async (e: unknown) => {
@@ -1093,10 +1166,12 @@ const istStamp = (d?: Date | null) => (d ? new Intl.DateTimeFormat('en-IN', { da
  * The shop table as it is now, as Excel. The "Row ID" column ties each line to its row, so the file can be edited and
  * uploaded again without losing the row's images. Shop + Measurement adds Size and Unit.
  */
-export async function exportShops(id: string) {
+export async function exportShops(id: string, slot?: number) {
   await ensureRowIds(id);
   const o = await SalesOrder.findOne({ _id: id, deletedAt: null }).select('orderNo handoverType handoverShopsArray shopColumns').lean();
   if (!o) throw AppError.notFound('Order not found');
+  // 2026-12-21: one slot only (Operations extract a Slot 2+ list from the table as it is now, with the CS edits).
+  if (slot) o.handoverShopsArray = (o.handoverShopsArray ?? []).filter((r) => slotOfRow(r as { slot?: number | null }) === slot) as typeof o.handoverShopsArray;
   if (!isShopType(o.handoverType)) throw AppError.conflict('This handover has no shop list (SO).');
   const sized = o.handoverType === 'SHOP_MEASUREMENT';
   const columns = columnsOf(o);

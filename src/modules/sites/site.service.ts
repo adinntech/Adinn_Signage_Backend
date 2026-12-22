@@ -34,6 +34,7 @@ export function buildFilter(projectId: string, f: Filter, ids?: string[]) {
   if (f.status) q.status = f.status;
   if (f.scenario) q.scenario = f.scenario;
   if (f.importBatchId) q.importBatch = new Types.ObjectId(f.importBatchId);
+  if (f.slot) q.slot = f.slot > 1 ? f.slot : { $in: [null, 1] };
   if (f.q) {
     const re = new RegExp(escapeRegex(f.q), 'i');
     q.$or = [{ shopName: re }, { dealerName: re }, { siteCode: re }, { mobile: re }, { district: re }, { location: re }];

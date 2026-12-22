@@ -65,6 +65,8 @@ const itemSchema = new Schema(
     kind: { type: String, enum: ['IN_HOUSE', 'VENDOR'], required: true },
     legKey: { type: String, required: true },
     legName: String,
+    /** 2026-12-20: the shop Slot of the area (unset = Slot 1): Slot 2+ lines are extra shops, mailed as added shops. */
+    slot: Number,
     employee: { type: Schema.Types.ObjectId, ref: 'User' },
     employeeName: String,
     vendor: { type: Schema.Types.ObjectId, ref: 'Vendor' },

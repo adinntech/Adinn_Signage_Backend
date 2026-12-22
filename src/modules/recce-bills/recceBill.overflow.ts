@@ -1,5 +1,7 @@
 import { Types } from 'mongoose';
+import { AppError } from '../../common/errors';
 import type { Actor } from '../../common/query';
+import { recordAudit } from '../audit/audit.service';
 import { Suspense } from '../suspense/suspense.model';
 import { settleFromBill, toRupees } from '../suspense/suspense.service';
 import { OPEN_BILL_STATUSES, RecceBill } from './recceBill.model';
@@ -9,8 +11,8 @@ import { OPEN_BILL_STATUSES, RecceBill } from './recceBill.model';
  *   1. the cash already released to the person (issued - settled - returned)  -> settled at CMD's approval as before;
  *   2. the allocation not released yet ("pending release")                    -> ADJUST: taken off the pending release when
  *      Operations releases it (the person then gets the pending amount less this);
- *   3. beyond the whole allocation                                             -> PAY: paid to the person's account; CMD's
- *      approval marks it paid ("Paid overflow"), kept apart from the allocation.
+ *   3. beyond the whole allocation                                             -> PAY: paid to the person's account. 2026-12-20: CMD's
+ *      approval only approves it; Operations release it ("Release overflow amount"), which marks it paid ("Paid overflow").
  * Open bills show the split they would get now (oldest first); approved bills show the split stored at CMD's approval.
  */
 
@@ -24,9 +26,10 @@ const key = (projectId: unknown, userId: unknown) => `${String(projectId)}#${Str
 
 /** Approved ADJUST amounts not taken off a release yet (paise), per project#user. */
 async function unadjusted(filter: Record<string, unknown>) {
-  const rows = await RecceBill.find({ ...filter, status: 'SETTLED', adjustPaise: { $gt: 0 }, adjustedAt: null }).select('project user adjustPaise').lean<Row[]>();
+  const rows = await RecceBill.find({ ...filter, status: 'SETTLED', adjustPaise: { $gt: 0 }, adjustedAt: null }).select('project user adjustPaise adjustDonePaise').lean<Row[]>();
   const m = new Map<string, number>();
-  for (const r of rows) m.set(key(r.project, r.user), (m.get(key(r.project, r.user)) ?? 0) + r.adjustPaise);
+  // 2026-12-20: only what is still to take off (a bill may be partly taken off an earlier release).
+  for (const r of rows) m.set(key(r.project, r.user), (m.get(key(r.project, r.user)) ?? 0) + Math.max(0, r.adjustPaise - (r.adjustDonePaise ?? 0)));
   return m;
 }
 
@@ -106,17 +109,17 @@ export async function overflowMoney(projectId: string, userId?: string) {
   const of = await overflowOf(bills);
   let allocation = 0; let issued = 0;
   for (const s of st.values()) { allocation += s.allocation; issued += s.issued; }
-  const t = { waiting: 0, adjustPending: 0, adjusted: 0, paid: 0, count: 0 };
+  const t = { waiting: 0, adjustPending: 0, adjusted: 0, paid: 0, payApproved: 0, count: 0 };
   for (const b of bills) {
     const o = of.get(String(b._id));
     if (!o) continue;
     t.count += 1;
     if (o.predicted) t.waiting += o.adjust + o.pay;
-    else { if (o.adjust) { if (o.adjustedAt) t.adjusted += o.adjust; else t.adjustPending += o.adjust; } t.paid += o.pay; }
+    else { if (o.adjust) { if (o.adjustedAt) t.adjusted += o.adjust; else t.adjustPending += o.adjust; } if (o.paidAt) t.paid += o.pay; else t.payApproved += o.pay; }
   }
   return {
     allocation: toRupees(allocation), released: toRupees(issued), pendingRelease: toRupees(Math.max(0, allocation - issued)),
-    overflow: { count: t.count, waiting: t.waiting, adjustPending: t.adjustPending, adjusted: t.adjusted, paid: t.paid },
+    overflow: { count: t.count, waiting: t.waiting, adjustPending: t.adjustPending, adjusted: t.adjusted, paid: t.paid, payApproved: t.payApproved },
   };
 }
 
@@ -133,17 +136,21 @@ export async function pendingReleases(projectId: string, userId?: string) {
     RecceBill.aggregate<{ _id: Types.ObjectId; n: number }>([{ $match: { ...filter, status: { $in: OPEN_BILL_STATUSES } } }, { $group: { _id: '$user', n: { $sum: 1 } } }]),
   ]);
   const open = new Map(openBills.map((x) => [String(x._id), x.n]));
+  // 2026-12-20: a person with two or more rows (areas): the adjustment is shared out oldest row first, never counted twice.
+  const left = new Map(adj);
   return rows.map((r) => {
     const used = r.settledPaise + r.returnedPaise;
     const balance = r.amountPaise - r.issuedPaise;
-    const adjust = Math.min(balance, adj.get(key(r.project, r.user)) ?? 0);
+    const k = key(r.project, r.user);
+    const adjust = Math.min(balance, left.get(k) ?? 0);
+    left.set(k, (left.get(k) ?? 0) - adjust);
     const waiting = open.get(String(r.user)) ?? 0;
     return {
       id: String(r._id), userId: String(r.user), area: r.legName ?? r.legKey,
       allocation: toRupees(r.amountPaise), firstRelease: toRupees(r.issuedPaise), approvedUsed: toRupees(used), balance: toRupees(balance),
       adjust: toRupees(adjust), net: toRupees(balance - adjust), openBills: waiting,
-      /** First release covered by approved bills / returns and nothing still waiting. */
-      ready: used >= r.issuedPaise && waiting === 0,
+      // 2026-12-21: each location on its own: its first release is covered by approved bills and nothing still waits (Operations release one or all).
+      ready: r.issuedPaise - used <= 0 && waiting === 0,
       needMore: toRupees(Math.max(0, r.issuedPaise - used)),
     };
   });
@@ -157,12 +164,19 @@ export async function settleAdjustments(userId: string, projectId: string, maxPa
   const bills = await RecceBill.find({ user: userId, project: projectId, status: 'SETTLED', adjustPaise: { $gt: 0 }, adjustedAt: null }).sort({ approvedAt: 1, _id: 1 });
   let done = 0;
   for (const b of bills) {
-    const paise = b.get('adjustPaise') as number;
-    if (done + paise > maxPaise) break;
+    if (done >= maxPaise) break;
+    // 2026-12-20: a bill larger than what is left of this release is taken off in part; the rest waits for the next release.
+    const before = (b.get('adjustDonePaise') as number | undefined) ?? 0;
+    const paise = Math.min((b.get('adjustPaise') as number) - before, maxPaise - done);
+    if (paise <= 0) continue;
+    const full = before + paise >= (b.get('adjustPaise') as number);
     try {
-      const parts = await settleFromBill({ userId, projectId, paise, ref: `${b.billNo}-adjust`, actor });
+      const parts = await settleFromBill({ userId, projectId, paise, ref: `${b.billNo}-adjust${before ? `-${before}` : ''}`, actor });
       const now = new Date();
-      await RecceBill.updateOne({ _id: b._id, adjustedAt: null }, { $set: { adjustedAt: now }, $push: { settlement: { $each: parts }, events: { at: now, by: actor.id, action: 'OVERFLOW_ADJUSTED', amountPaise: paise } }, $inc: { rev: 1 } });
+      await RecceBill.updateOne(
+        { _id: b._id, adjustedAt: null, adjustDonePaise: before ? before : { $in: [null, 0] } },
+        { $set: { adjustDonePaise: before + paise, ...(full ? { adjustedAt: now } : {}) }, $push: { settlement: { $each: parts }, events: { at: now, by: actor.id, action: 'OVERFLOW_ADJUSTED', amountPaise: paise } }, $inc: { rev: 1 } },
+      );
       done += paise;
     } catch (e) {
       console.error('overflow adjustment failed', { bill: b.billNo }, e);
@@ -170,4 +184,48 @@ export async function settleAdjustments(userId: string, projectId: string, maxPa
     }
   }
   return done;
+}
+
+/**
+ * 2026-12-20: CMD-approved overflow above the allocation (PAY) not released yet, person by person, for the
+ * "Release overflow amount" modal: allocation, issued, approved bills and the bills carrying the overflow.
+ */
+export async function overflowPayouts(projectId: string, userId?: string) {
+  const filter: Record<string, unknown> = { project: new Types.ObjectId(projectId), ...(userId ? { user: new Types.ObjectId(userId) } : {}) };
+  const bills = await RecceBill.find({ ...filter, status: 'SETTLED', payPaise: { $gt: 0 }, paidAt: null }).sort({ approvedAt: 1, _id: 1 }).select('user billNo amountPaise payPaise approvedAt').lean<Row[]>();
+  if (!bills.length) return [];
+  const [st, approved] = await Promise.all([
+    states(filter),
+    RecceBill.aggregate<{ _id: Types.ObjectId; paise: number; n: number }>([{ $match: { ...filter, status: 'SETTLED' } }, { $group: { _id: '$user', paise: { $sum: '$amountPaise' }, n: { $sum: 1 } } }]),
+  ]);
+  const ok = new Map(approved.map((a) => [String(a._id), a]));
+  const by = new Map<string, Row[]>();
+  for (const b of bills) by.set(String(b.user), [...(by.get(String(b.user)) ?? []), b]);
+  return [...by.entries()].map(([uid, list]) => {
+    const s = st.get(key(projectId, uid));
+    const pay = list.reduce((n: number, b: Row) => n + b.payPaise, 0);
+    return {
+      userId: uid, allocation: toRupees(s?.allocation ?? 0), issued: toRupees(s?.issued ?? 0),
+      approvedBills: toRupees(ok.get(uid)?.paise ?? 0), approvedCount: ok.get(uid)?.n ?? 0, overflow: toRupees(pay),
+      bills: list.map((b: Row) => ({ id: String(b._id), billNo: b.billNo, amount: toRupees(b.amountPaise), overflow: toRupees(b.payPaise), approvedAt: b.approvedAt ?? null })),
+    };
+  });
+}
+
+/** 2026-12-20: Operations release the CMD-approved overflow of one person: each bill is marked paid. Accounts mail: content to come. */
+export async function releaseOverflow(projectId: string, userId: string, actor: Actor) {
+  const bills = await RecceBill.find({ project: projectId, user: userId, status: 'SETTLED', payPaise: { $gt: 0 }, paidAt: null }).select('billNo payPaise');
+  if (!bills.length) throw AppError.conflict('No approved overflow is waiting for this person');
+  const now = new Date();
+  let paise = 0; const released: string[] = [];
+  for (const b of bills) {
+    const res = await RecceBill.updateOne(
+      { _id: b._id, paidAt: null },
+      { $set: { paidAt: now, paidBy: actor.id }, $push: { events: { at: now, by: actor.id, action: 'OVERFLOW_PAID', amountPaise: b.get('payPaise') } }, $inc: { rev: 1 } },
+    );
+    if (res.modifiedCount) { paise += b.get('payPaise') as number; released.push(b.billNo); }
+  }
+  if (!released.length) throw AppError.conflict('This overflow was just released');
+  await recordAudit({ actor, action: 'RECCE_OVERFLOW_RELEASE', entity: 'RecceBill', entityId: bills[0]!._id, project: projectId, reason: `Overflow ₹${toRupees(paise)} released (${released.join(', ')})` });
+  return { released: toRupees(paise), bills: released, mail: { sent: 0, pending: true as const } };
 }
