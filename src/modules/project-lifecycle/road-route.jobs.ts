@@ -44,14 +44,20 @@ export async function claimJob(worker: string, now = new Date()) {
         { 'job.status': 'PROCESSING', 'job.claimedAt': { $lte: new Date(+now - STALE_MS) } },
       ],
     } as never,
-    { $set: { 'job.status': 'PROCESSING', 'job.claimedBy': worker, 'job.claimedAt': now }, $inc: { 'job.attempts': 1 } },
+    { $set: { 'job.status': 'PROCESSING', 'job.claimedBy': worker, 'job.claimedAt': now }, $inc: { 'job.attempts': 1, 'job.seq': 1 } },
     { sort: { createdAt: 1 }, new: true },
   ).lean()) as unknown as JobDoc | null;
+}
+/** Claims one job and tells the project's screens (PROCESSING is a visible state). */
+async function claimAndAnnounce(worker: string, now: Date) {
+  const job = await claimJob(worker, now);
+  if (job) emitRouteDoc(job);
+  return job;
 }
 
 /** Writes the outcome only while this worker still holds the claim (a taken-over job is never overwritten by the old worker). */
 async function settle(job: JobDoc, worker: string, set: Record<string, unknown>) {
-  const d = await RoadRouteRequest.findOneAndUpdate({ requestId: job.requestId, 'job.status': 'PROCESSING', 'job.claimedBy': worker }, { $set: { ...set, 'job.claimedBy': null } }, { new: true }).lean();
+  const d = await RoadRouteRequest.findOneAndUpdate({ requestId: job.requestId, 'job.status': 'PROCESSING', 'job.claimedBy': worker }, { $set: { ...set, 'job.claimedBy': null }, $inc: { 'job.seq': 1 } }, { new: true }).lean();
   if (d) emitRouteDoc(d);
   return !!d;
 }
@@ -104,7 +110,7 @@ export async function runRouteJobs(opts: { worker?: string; concurrency?: number
   let done = 0;
   const lane = async (i: number) => {
     while (done < max) {
-      const job = await claimJob(`${worker}:${i}`, opts.now ?? new Date());
+      const job = await claimAndAnnounce(`${worker}:${i}`, opts.now ?? new Date());
       if (!job) return;
       await processJob(job, `${worker}:${i}`, opts.now ?? new Date());
       done++;

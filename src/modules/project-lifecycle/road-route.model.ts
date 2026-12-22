@@ -75,6 +75,8 @@ const roadRouteRequestSchema = new Schema(
           failureCode: { type: String, default: null },
           failureReason: { type: String, default: null },
           finalizedAt: { type: Date, default: null },
+          /** Job version: +1 on every job transition (create, claim, settle, finalize). Screens drop an event whose seq is not newer. */
+          seq: { type: Number, default: 0 },
         },
         { _id: false },
       ),

@@ -26,6 +26,8 @@ export const EVENTS = {
   gpsPersisted: 'tracking:gps-persisted',
   /** server -> office: a road-route request / outstanding segment changed state (PENDING / COMPLETED / FAILED), after the database write. */
   routeState: 'tracking:route-state',
+  /** server -> office: a route JOB changed (ids + job status + seq only); the screen re-reads `/road-route/state` for the counts. */
+  routeJob: 'tracking:route-job',
 } as const;
 
 export function emitToDevice(userId: string, deviceId: string | null, event: string, payload: unknown) {
@@ -77,4 +79,14 @@ export type RouteStatePayload = {
  */
 export function emitRouteState(p: RouteStatePayload) {
   emitToProject(p.projectId, EVENTS.routeState, { v: 1, ...p });
+}
+
+export type RouteJobPayload = { projectId: string; sessionId: string; requestId: string; jobStatus: string; seq: number; at: Date };
+/**
+ * Minimal route-job event (Phase 3d): no coordinates, geometry, device id, person data, counts or failure text. `requestId` + `seq`
+ * order the events of one job (a screen ignores a seq it has already seen or passed). The authoritative counts come from REST.
+ * Sent whenever route jobs are on, independently of the paid road service.
+ */
+export function emitRouteJob(p: RouteJobPayload) {
+  emitToProject(p.projectId, EVENTS.routeJob, { v: 1, ...p });
 }

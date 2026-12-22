@@ -19,7 +19,8 @@ import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
 import { trustedFixes, trustedLast, type TrustSession } from './trusted';
 import { buildRoadRoute, planSummary, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
-import { eligibleRoutePoints, onSessionEndedRoute, routeStateOf, trackedRoadBuild } from './road-route.state';
+import { eligibleRoutePoints, onSessionEndedRoute, roadRouteOn, routeJobsOn, routeStateOf, trackedRoadBuild } from './road-route.state';
+import { RoadRouteRequest } from './road-route.model';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
 
@@ -530,6 +531,17 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
   const bySession = new Map<string, typeof fixes>();
   for (const f of fixes) for (const sid of f.sessions) { const k = String(sid); if (!bySession.has(k)) bySession.set(k, []); bySession.get(k)!.push(f); }
   const alerts = ids.length ? await TrackingAlert.find({ session: { $in: ids } }).select('session type reason openedAt resolvedAt').lean() : [];
+  // Additive (Phase 3d): route-job counts per session in ONE aggregate (metadata only; null when route jobs are off).
+  const jobsOn = routeJobsOn();
+  const jobAgg = jobsOn && ids.length ? await RoadRouteRequest.aggregate<{ _id: { s: Types.ObjectId; st: string }; n: number }>([
+    { $match: { session: { $in: ids }, job: { $ne: null } } },
+    { $group: { _id: { s: '$session', st: '$job.status' }, n: { $sum: 1 } } },
+  ]) : [];
+  const jobsOf = (sid: string) => {
+    if (!jobsOn) return null;
+    const by = (st: string) => jobAgg.find((a) => String(a._id.s) === sid && a._id.st === st)?.n ?? 0;
+    return { pending: by('PENDING'), processing: by('PROCESSING'), ready: by('READY'), retryPending: by('RETRY_PENDING'), failed: by('FAILED'), finalized: by('FINALIZED') };
+  };
   const items = sessions.map((s) => {
     const mine = bySession.get(String(s._id)) ?? [];
     const trust = trustedFixes(s, mine);
@@ -555,7 +567,10 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       lastLocation: lastFix?.lat != null ? { lat: lastFix.lat, lng: lastFix.lng, accuracy: lastFix.accuracy!, at: lastAt, stale, live: !stale && !s.endedAt } : null,
       // Additive: readings of another phone kept as raw history only; true = the owning phone could not be established (screen warns).
       otherDevicePoints: trust.excluded, ownershipReview: trust.ownershipReview,
-      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null },
+      tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: lastAt, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null,
+        // Additive (Phase 3d): server-side facts only (never the phone's own queue, which the server cannot see).
+        lastSyncAt: s.tracking?.lastSyncAt ?? null, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null, captureMode: s.tracking?.captureMode ?? null, motionState: s.tracking?.motionState ?? null },
+      routeJobs: jobsOf(String(s._id)),
       alerts: alerts.filter((a) => String(a.session) === String(s._id)).map((a) => ({ type: a.type, reason: a.reason, openedAt: a.openedAt, resolvedAt: a.resolvedAt ?? null, status: a.resolvedAt ? 'RESOLVED' : 'OPEN' })),
     };
   });
@@ -563,6 +578,8 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
     project: { id: projectId, code: project.code, name: project.name },
     filters: { personId: q.personId ?? null, type: q.type ?? null, status: q.status ?? null, from: from ?? null, to: to ?? null },
     generatedAt: now,
+    // Additive (Phase 3d): which route features the server runs (paid road calls stay OFF unless configured).
+    routing: { roadRouteEnabled: roadRouteOn(), routeJobsEnabled: jobsOn },
     totals: {
       sessions: items.length, persons: new Set(items.map((i) => `${i.person.id}:${i.person.type}`)).size,
       // Person-session time added together (two people working one hour = 2 h); not the elapsed project time.
