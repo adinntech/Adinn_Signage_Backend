@@ -9,6 +9,7 @@ import { stageRecipients } from '../recce-review/recceReview.common';
 import { User } from '../users/user.model';
 import { Site } from '../sites/site.model';
 import { acceptOnDemand } from './capture.service';
+import { reconcileAutoEndLocations } from './end-location';
 import { emitPersisted } from './tracking.bus';
 import { noteTrustedPoints } from './road-route.state';
 import { CAPTURE_MODES, FAULT_REASONS, LocationFix, MOTION_STATES, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert, TrackingHeartbeat } from './lifecycle.model';
@@ -49,7 +50,7 @@ export const fixesBody = z.object({
     mock: z.boolean().optional(),
     fixAgeMs: z.number().int().min(0).max(24 * 3600_000).optional(),
     // ON_DEMAND: sent by the phone with its Current Location reading (additive; older values unchanged).
-    captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED', 'ON_DEMAND']).optional(),
+    captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED', 'ON_DEMAND', 'AUTO_END_FINAL']).optional(), // AUTO_END_FINAL: the phone's last reading before the automatic End
     motionState: z.enum(MOTION_STATES).optional(), // additive, informational
     captureMode: z.enum(CAPTURE_MODES).optional(), // additive (Phase 3): which capture mode produced the reading
 
@@ -254,6 +255,8 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   }
 
   for (const [sid, t] of touched) await touchSession(sid, t.newest, t.eventId, t.fix, t.n, now);
+  // A late (offline) reading may improve the End location of a session the server ended automatically (bounded window; End time unchanged).
+  if (touched.size) await reconcileAutoEndLocations([...touched.keys()], now);
   // Diagnostics: the capture mode the phone reports for this session (newest batch wins; absent = older app, not written).
   const modes = new Set(sorted.filter((f) => f.source !== 'ON_DEMAND' && f.captureMode).map((f) => f.captureMode!));
   if (modes.size === 1 && touched.size) await ProjectWorkSession.updateMany({ _id: { $in: [...touched.keys()].map(oid) }, endedAt: null }, { $set: { 'tracking.captureMode': [...modes][0] } });

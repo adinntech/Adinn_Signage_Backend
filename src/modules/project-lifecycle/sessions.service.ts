@@ -184,7 +184,7 @@ function itemOf(s: any, who: Map<string, any>, current: Map<string, number>, dis
     assignedShops: { atStart: s.assignedAtStart?.count ?? null, atEnd: s.assignedAtEnd?.count ?? null, current: current.get(String(s.assignee)) ?? 0 },
     status: s.endedAt ? 'ENDED' : 'ACTIVE',
     start: { at: s.startedAt, gps: s.startGps ? { lat: s.startGps.lat, lng: s.startGps.lng, accuracy: s.startGps.accuracy, flags: s.startGps.flags ?? [] } : null },
-    end: s.endedAt ? { at: s.endedAt, gps: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy, flags: s.endGps.flags ?? [] } : null, locationUnavailable: s.endLocation?.unavailable ? { reason: s.endLocation.reason, attemptedAt: s.endLocation.attemptedAt } : null } : null,
+    end: s.endedAt ? { at: s.endedAt, gps: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy, flags: s.endGps.flags ?? [] } : null, locationUnavailable: s.endLocation?.unavailable ? { reason: s.endLocation.reason, attemptedAt: s.endLocation.attemptedAt } : null, locationInfo: s.endLocation?.status ? { status: s.endLocation.status, source: s.endLocation.source ?? null, capturedAt: s.endLocation.capturedAt ?? null, receivedAt: s.endLocation.receivedAt ?? null, reason: s.endLocation.reason ?? null } : null } : null,
     endKind: s.endKind ?? null,
     autoEnded: s.endKind === 'AUTO_END' ? { reason: s.autoEnd?.reason ?? 'DAILY_CUTOFF', businessDate: s.autoEnd?.businessDate ?? null, effectiveAt: s.endedAt, processedAt: s.endProcessedAt ?? null, late: !!s.autoEnd?.late } : null,
     forced: s.endKind === 'FORCE_END' ? { reason: s.forceReason ?? '' } : null,

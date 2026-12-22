@@ -5,6 +5,7 @@ import { objectId, type Actor } from '../../common/query';
 import { env } from '../../config/env';
 import { CAPTURE_FAILURES, CAPTURE_STATUSES, CaptureRequest, LocationFix, ProjectWorkSession } from './lifecycle.model';
 import { sessionOf } from './sessions.service';
+import { nextAutoEnd } from './end-location';
 import { EVENTS, emitPersisted, emitToDevice, emitToProject } from './tracking.bus';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -156,7 +157,9 @@ async function openFor(userId: string, deviceId: string | undefined) {
 export async function pendingForDevice(actor: Actor, deviceId: string | undefined) {
   const rows = await openFor(actor.id, deviceId);
   for (const r of rows) if (r.status === 'PENDING') await move(r._id, 'DELIVERED', 'POLL', { deliveredAt: new Date(), ...(r.deviceBound ? {} : { deviceId: deviceId ?? null }) }, r.deviceBound ? { deviceId: r.deviceId, deviceBound: true } : { deviceId: null });
-  return { requests: rows.map((r) => ({ id: String(r._id), sessionId: String(r.session), requestedAt: r.requestedAt, expiresAt: r.expiresAt })) };
+  // `autoEnd` (additive, only while the automatic End is on): the next cutoff, so the phone can take ONE final reading just before it.
+  const autoEnd = env.SESSION_AUTO_END_ENABLED === 'true' ? { at: nextAutoEnd(new Date()), leadSeconds: env.AUTO_END_FINAL_LEAD_SECONDS } : undefined;
+  return { requests: rows.map((r) => ({ id: String(r._id), sessionId: String(r.session), requestedAt: r.requestedAt, expiresAt: r.expiresAt })), ...(autoEnd ? { autoEnd } : {}) };
 }
 
 /** Socket reconnect: the same open requests, re-sent to this phone (delivery is still proven only by its ack). */

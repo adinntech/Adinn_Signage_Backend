@@ -70,7 +70,13 @@ const sessionSchema = new Schema(
     endKey: { type: String, default: null },
     /** End location: the fix, or why there is none (never invented, never the Start fix). */
     endGps: { type: gpsSchema, default: undefined },
-    endLocation: { type: new Schema({ unavailable: Boolean, reason: String, attemptedAt: Date }, { _id: false }), default: undefined },
+    /**
+     * Manual End: `unavailable` + reason when the phone could not give a location. Automatic End (additive): `status` CAPTURED (fresh
+     * reading within AUTO_END_FRESH_SECONDS of the cutoff) | LAST_KNOWN (older valid reading, original `capturedAt` kept) | PENDING_SYNC
+     * (phone offline, may still sync) | UNAVAILABLE; `source` AUTO_END_FRESH_GPS | AUTO_END_LAST_KNOWN_GPS. The coordinate itself is
+     * `endGps` (a copy of one real stored reading, never invented); `endedAt` is never changed by any of this.
+     */
+    endLocation: { type: new Schema({ unavailable: Boolean, reason: String, attemptedAt: Date, status: { type: String, enum: ['CAPTURED', 'LAST_KNOWN', 'PENDING_SYNC', 'UNAVAILABLE'], default: undefined }, source: { type: String, enum: ['AUTO_END_FRESH_GPS', 'AUTO_END_LAST_KNOWN_GPS'], default: undefined }, capturedAt: { type: Date, default: undefined }, receivedAt: { type: Date, default: undefined }, fixEventId: { type: String, default: undefined }, updatedAt: { type: Date, default: undefined } }, { _id: false }), default: undefined },
     /** Shops (stable ids) the person had on this project when the session started / ended. Never rewritten later. */
     assignedAtStart: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
     assignedAtEnd: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
@@ -134,6 +140,7 @@ const sessionSchema = new Schema(
 sessionSchema.index({ assignee: 1, startKey: 1 }, { unique: true });
 sessionSchema.index({ lifecycle: 1, startedAt: -1 });
 sessionSchema.index({ project: 1, startedAt: -1 });
+sessionSchema.index({ 'endLocation.status': 1 }, { sparse: true }); // PENDING_SYNC sweep of the automatic End location
 export const ProjectWorkSession = model('ProjectWorkSession', sessionSchema);
 
 /**

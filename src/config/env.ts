@@ -217,6 +217,13 @@ const schema = z
      */
     START_REMINDER_CATCHUP_MINUTES: z.coerce.number().int().min(0).max(720).default(180),
     SESSION_AUTO_END_ENABLED: z.enum(['true', 'false']).default('false'),
+    // Automatic End location (approved): a reading within AUTO_END_FRESH_SECONDS of the cutoff is "fresh"; an older valid one up to
+    // AUTO_END_LAST_KNOWN_MINUTES is shown as "last known" (original capture time kept); a late offline sync may still improve it for
+    // AUTO_END_LOCATION_SYNC_HOURS (the End time never changes). The phone takes its final reading AUTO_END_FINAL_LEAD_SECONDS before.
+    AUTO_END_FRESH_SECONDS: z.coerce.number().int().min(30).max(600).default(120),
+    AUTO_END_LAST_KNOWN_MINUTES: z.coerce.number().int().min(5).max(720).default(60),
+    AUTO_END_LOCATION_SYNC_HOURS: z.coerce.number().int().min(1).max(168).default(24),
+    AUTO_END_FINAL_LEAD_SECONDS: z.coerce.number().int().min(60).max(300).default(90),
     SESSION_AUTO_END_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('21:30'),
     /** A cutoff older than this many hours is not processed retroactively (the next cutoff ends the session instead). */
     SESSION_AUTO_END_MAX_LATE_HOURS: z.coerce.number().int().min(1).max(48).default(6),

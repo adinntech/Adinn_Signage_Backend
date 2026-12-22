@@ -37,8 +37,9 @@ export const EVENTS = {
  * REST project-scope check), so only office users who may see this project get it. The screen re-reads REST; the payload has no location,
  * device id or account data.
  */
-export function emitSessionEnded(p: { projectId: string; sessionId: string; personId: string; endKind: string; endedAt: Date; processedAt: Date }) {
-  emitToProject(p.projectId, EVENTS.sessionEnded, { v: 1, projectId: p.projectId, sessionId: p.sessionId, person: { id: p.personId }, endKind: p.endKind, endedAt: p.endedAt, processedAt: p.processedAt });
+export function emitSessionEnded(p: { projectId: string; sessionId: string; personId: string; endKind: string; endedAt: Date; processedAt: Date; endLocationStatus?: string }) {
+  // `endLocationStatus` (additive) is only a status word: the coordinate is read over REST (project scope), never sent on the socket.
+  emitToProject(p.projectId, EVENTS.sessionEnded, { v: 1, projectId: p.projectId, sessionId: p.sessionId, person: { id: p.personId }, endKind: p.endKind, endedAt: p.endedAt, processedAt: p.processedAt, ...(p.endLocationStatus ? { endLocationStatus: p.endLocationStatus } : {}) });
 }
 
 export function emitToDevice(userId: string, deviceId: string | null, event: string, payload: unknown) {

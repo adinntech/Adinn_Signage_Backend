@@ -12,6 +12,7 @@ import { ProjectLifecycle, ProjectWorkSession, TrackingAlert } from './lifecycle
 import { AutomationRun, StartReminder, type ReminderStage } from './automation.model';
 import { AuditLog } from '../audit/auditLog.model';
 import { emitSessionEnded } from './tracking.bus';
+import { closePendingEndLocations, endLocationSet, resolveEndLocation, type EndLocation } from './end-location';
 
 /**
  * Daily automation, all driven by the server clock (Asia/Kolkata business day, UTC in the database):
@@ -150,18 +151,21 @@ export async function autoEndSession(sessionId: Types.ObjectId, cutoff: Date, no
   );
   if (!won) return 'ALREADY_ENDED' as const; // a manual End (or another instance) won the race
   const mine = await Site.find({ project: s.project, assignedTo: s.assignee, deletedAt: null }).select('_id').lean();
+  // The End location: a copy of one real reading the phone already sent (see end-location.ts). Never delays or fails the End.
+  let loc: EndLocation = { status: 'UNAVAILABLE', reason: 'NO_GPS_FIX' };
+  try { loc = await resolveEndLocation(s as never, effective); } catch (e) { console.error('auto-end location failed', e); }
   let counts: unknown = null;
   try { const u = await User.findById(s.assignee).select('role').lean(); if (u) counts = (await evaluate(String(s.assignee), u.role, String(s.project))).counts; } catch { /* the End never fails because of a summary */ }
-  await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: effective, endedBy: null, endKind: 'AUTO_END', endKey: `auto-end:${String(s._id)}`, endProcessedAt: now, autoEnd: { reason: 'DAILY_CUTOFF', businessDate: date, executionId, late: +now - +cutoff > env.START_REMINDER_GRACE_MINUTES * 60_000 }, endSummary: counts, assignedAtEnd: { count: mine.length, ids: mine.map((x) => x._id) }, endLocation: { unavailable: true, reason: 'AUTO_END', attemptedAt: now }, 'tracking.health': 'STOPPED' } });
+  await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: effective, endedBy: null, endKind: 'AUTO_END', endKey: `auto-end:${String(s._id)}`, endProcessedAt: now, autoEnd: { reason: 'DAILY_CUTOFF', businessDate: date, executionId, late: +now - +cutoff > env.START_REMINDER_GRACE_MINUTES * 60_000 }, endSummary: counts, assignedAtEnd: { count: mine.length, ids: mine.map((x) => x._id) }, ...endLocationSet(loc, now), 'tracking.health': 'STOPPED' } });
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
   await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence invented)
   await onSessionEndedRoute(String(s._id)); // last outstanding road-route batch (metadata only)
   // Audit (system action): who was affected, why, which run. Written directly (no generic activity broadcast; Operations get the
   // specific summary below). `user` = the person whose session was closed, `role` SYSTEM, `meta.actor` SYSTEM.
   const late = +now - +cutoff > env.START_REMINDER_GRACE_MINUTES * 60_000;
-  await AuditLog.create({ user: s.assignee, role: 'SYSTEM', action: 'SESSION_AUTO_ENDED', entity: 'ProjectWorkSession', entityId: s._id, project: s.project, reason: `Daily cutoff ${env.SESSION_AUTO_END_TIME} IST`, meta: { actor: 'SYSTEM', businessDate: date, executionId, effectiveEndAt: effective, processedAt: now, late, channel: s.channel } }).catch((e) => console.error('auto-end audit failed', e));
+  await AuditLog.create({ user: s.assignee, role: 'SYSTEM', action: 'SESSION_AUTO_ENDED', entity: 'ProjectWorkSession', entityId: s._id, project: s.project, reason: `Daily cutoff ${env.SESSION_AUTO_END_TIME} IST`, meta: { actor: 'SYSTEM', businessDate: date, executionId, effectiveEndAt: effective, processedAt: now, late, channel: s.channel, endLocation: { status: loc.status, source: loc.source ?? null, capturedAt: loc.capturedAt ?? null, reason: loc.reason ?? null } } }).catch((e) => console.error('auto-end audit failed', e));
   // Live update for office screens of this project (authorized project room only), after the write.
-  emitSessionEnded({ projectId: String(s.project), sessionId: String(s._id), personId: String(s.assignee), endKind: 'AUTO_END', endedAt: effective, processedAt: now });
+  emitSessionEnded({ projectId: String(s.project), sessionId: String(s._id), personId: String(s.assignee), endKind: 'AUTO_END', endedAt: effective, processedAt: now, endLocationStatus: loc.status });
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'SESSION_AUTO_ENDED', title: 'Project session ended automatically', body: `Your session on ${project?.code ?? 'the project'} ended automatically at ${env.SESSION_AUTO_END_TIME} IST. Your saved recce progress is preserved.`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), dedupe: () => `auto-end:${String(s._id)}` });
   return 'ENDED' as const;
@@ -245,6 +249,8 @@ export async function automationTick(now: Date = new Date()) {
     const run = await claim('AUTO_END', date, cutoff, now, late);
     if (run) { await finish(run._id, await runAutoEnd(date, cutoff, now, String(run._id))); done.push('AUTO_END'); }
   }
+  // A final location that never arrived within its window becomes UNAVAILABLE (device offline). Independent of the flags above.
+  await closePendingEndLocations(now).catch((e) => console.error('end-location close failed', e));
   return done;
 }
 
@@ -386,7 +392,7 @@ export async function autoEndHistory(actor: Actor, q: z.infer<typeof autoEndHist
   const pids = q.projectId ? [oid(q.projectId)] : Object.keys(scope).length ? (await Project.find({ deletedAt: null, ...scope }).select('_id').lean()).map((p) => p._id) : null;
   const filter: Record<string, unknown> = { endKind: 'AUTO_END', 'autoEnd.businessDate': { $gte: from, $lte: to }, ...(pids ? { project: { $in: pids } } : {}), ...(q.personId ? { assignee: oid(q.personId) } : {}) };
   const total = await ProjectWorkSession.countDocuments(filter);
-  const list = await ProjectWorkSession.find(filter).sort({ endedAt: -1, _id: -1 }).skip((q.page - 1) * q.limit).limit(q.limit).select('project assignee channel startedAt endedAt endProcessedAt autoEnd').lean();
+  const list = await ProjectWorkSession.find(filter).sort({ endedAt: -1, _id: -1 }).skip((q.page - 1) * q.limit).limit(q.limit).select('project assignee channel startedAt endedAt endProcessedAt autoEnd endLocation').lean();
   const users = new Map((await User.find({ _id: { $in: list.map((s) => s.assignee) } }).select('name role vendorId').lean()).map((u) => [String(u._id), u]));
   const vendors = new Map((await Vendor.find({ _id: { $in: [...users.values()].map((u) => u.vendorId).filter(Boolean) } }).select('name').lean()).map((v) => [String(v._id), v.name]));
   const projects = new Map((await Project.find({ _id: { $in: list.map((s) => s.project) } }).select('code name status').lean()).map((p) => [String(p._id), p]));
@@ -398,7 +404,7 @@ export async function autoEndHistory(actor: Actor, q: z.infer<typeof autoEndHist
         sessionId: String(s._id), businessDate: s.autoEnd?.businessDate ?? null,
         project: { id: String(s.project), code: p?.code ?? '', name: p?.name ?? '', status: p?.status ?? null },
         person: { id: String(s.assignee), name: u?.name ?? 'Unknown', type: u?.role === 'VENDOR' ? 'VENDOR' : 'IN_HOUSE', vendorName: u?.vendorId ? (vendors.get(String(u.vendorId)) ?? null) : null },
-        startedAt: s.startedAt, effectiveEndAt: s.endedAt, processedAt: s.endProcessedAt ?? null, late: !!s.autoEnd?.late, reason: s.autoEnd?.reason ?? 'DAILY_CUTOFF',
+        startedAt: s.startedAt, effectiveEndAt: s.endedAt, processedAt: s.endProcessedAt ?? null, late: !!s.autoEnd?.late, reason: s.autoEnd?.reason ?? 'DAILY_CUTOFF', endLocation: { status: s.endLocation?.status ?? null, capturedAt: s.endLocation?.capturedAt ?? null },
       };
     }),
     meta: { page: q.page, limit: q.limit, total },
