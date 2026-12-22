@@ -10,6 +10,7 @@ import { User } from '../users/user.model';
 import { Site } from '../sites/site.model';
 import { acceptOnDemand } from './capture.service';
 import { emitPersisted } from './tracking.bus';
+import { noteTrustedPoints } from './road-route.state';
 import { FAULT_REASONS, LocationFix, MOTION_STATES, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert } from './lifecycle.model';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -248,6 +249,8 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   }
 
   for (const [sid, t] of touched) await touchSession(sid, t.newest, t.eventId, t.fix, t.n, now);
+  // Phase 2: new trusted readings may open an outstanding road-route batch (metadata only; never calls the road service, never throws).
+  if (touched.size) await noteTrustedPoints([...touched.keys()]);
 
   for (const f of input.faults) {
     for (const id of f.sessionIds) {

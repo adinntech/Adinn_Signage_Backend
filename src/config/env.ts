@@ -65,6 +65,12 @@ const schema = z
     TRACKING_ROAD_ROUTE_MAX_REQUESTS: z.coerce.number().int().min(1).max(100).default(20),
     /** Routes API requests the server may send per UTC day (counter in memory; a restart resets it). Route geometry is never cached or stored. */
     TRACKING_ROAD_ROUTE_DAILY_BUDGET: z.coerce.number().int().min(1).max(100000).default(300),
+    /** New trusted readings of an active session that open one outstanding route batch (pending segment); session end closes the rest. */
+    TRACKING_ROAD_ROUTE_BATCH_POINTS: z.coerce.number().int().min(2).max(100).default(6),
+    /** Extra attempts for a transient road-service failure (timeout, network, 5xx). Quota / rejected requests are never retried. */
+    TRACKING_ROAD_ROUTE_RETRIES: z.coerce.number().int().min(0).max(3).default(1),
+    /** Wait before a retry (ms, multiplied by the attempt number). */
+    TRACKING_ROAD_ROUTE_RETRY_DELAY_MS: z.coerce.number().int().min(0).max(30000).default(1500),
     /** Email notifications. Leave SMTP_HOST empty to keep notifications in-app only (deliveries are recorded as SKIPPED). */
     /** Browser push (Chrome/Edge/Firefox) for people who have allowed notifications. Generate with `npx web-push generate-vapid-keys`. */
     VAPID_PUBLIC_KEY: optional,

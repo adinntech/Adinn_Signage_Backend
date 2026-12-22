@@ -103,6 +103,28 @@ describe('Google road provider (mocked fetch)', () => {
     expect(to.segments.every((s) => s.kind === 'UNRESOLVED')).toBe(true);
   });
 
+  it('Phase 2 classification: 503 and network errors get ONE bounded retry; 429 is QUOTA_EXCEEDED and never retried', async () => {
+    envRef.GOOGLE_MAPS_API_KEY = KEY;
+    envRef.TRACKING_ROAD_ROUTE_RETRY_DELAY_MS = 0;
+    let n = 0;
+    const seen = mockGoogle((req) => (n++ === 0 ? { status: 503, json: { error: { status: 'UNAVAILABLE' } } } : okLegs(req)));
+    const a = await rr.buildRoadRoute('p2-503', chain(3), rr.ROAD_MODE);
+    expect(seen).toHaveLength(2);
+    expect([a.retries, a.issueCode, a.requests]).toEqual([1, null, 2]);
+    expect(a.segments.every((s) => s.state === 'CONFIRMED')).toBe(true);
+    const q = mockGoogle(() => ({ status: 429, json: { error: { status: 'RESOURCE_EXHAUSTED' } } }));
+    const b = await rr.buildRoadRoute('p2-429', chain(3), rr.ROAD_MODE);
+    expect(q).toHaveLength(1);
+    expect([b.retries, b.issueCode]).toEqual([0, 'QUOTA_EXCEEDED']);
+    expect(b.segments.every((s) => s.state === 'FAILED')).toBe(true);
+    let calls = 0;
+    globalThis.fetch = (async () => { calls++; throw new TypeError('fetch failed'); }) as typeof fetch;
+    const c = await rr.buildRoadRoute('p2-net', chain(3), rr.ROAD_MODE);
+    expect(calls).toBe(2); // 1 + TRACKING_ROAD_ROUTE_RETRIES (default 1)
+    expect([c.issueCode, c.issue]).toEqual(['NETWORK', 'Road service unreachable']);
+    expect(JSON.stringify(c)).not.toContain(KEY);
+  });
+
   it('daily budget cannot be bypassed by concurrent requests (check and count happen before any await)', async () => {
     envRef.GOOGLE_MAPS_API_KEY = KEY;
     envRef.TRACKING_ROAD_ROUTE_DAILY_BUDGET = 3;

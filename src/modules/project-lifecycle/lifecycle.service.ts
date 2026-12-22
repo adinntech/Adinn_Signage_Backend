@@ -16,6 +16,7 @@ import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
 import { FAULT_REASONS, ProjectLifecycle, ProjectWorkSession, UploadIntent, type Lifecycle, type SessionState } from './lifecycle.model';
 import { recordLifecycleFix } from './tracking.service';
+import { onSessionEndedRoute } from './road-route.state';
 
 type Channel = 'VENDOR' | 'IN_HOUSE';
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -302,6 +303,7 @@ async function closeSession(actor: Actor, projectId: string, input: z.infer<type
     }
   }
   await audit(actor, projectId, kind === 'COMPLETE_END' ? 'PROJECT_COMPLETED' : 'PROJECT_ENDED', r0._id);
+  await onSessionEndedRoute(String(r0.activeSession)); // last outstanding road-route batch (metadata only)
   return myLifecycle(actor, projectId);
 }
 export const endProject = (actor: Actor, projectId: string, input: z.infer<typeof endBody>) => closeSession(actor, projectId, input, 'END');

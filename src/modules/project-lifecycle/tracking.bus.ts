@@ -24,6 +24,8 @@ export const EVENTS = {
   captureStatus: 'tracking:capture-status',
   /** server -> office: a GPS reading was STORED (never sent before the database write). */
   gpsPersisted: 'tracking:gps-persisted',
+  /** server -> office: a road-route request / outstanding segment changed state (PENDING / COMPLETED / FAILED), after the database write. */
+  routeState: 'tracking:route-state',
 } as const;
 
 export function emitToDevice(userId: string, deviceId: string | null, event: string, payload: unknown) {
@@ -57,4 +59,18 @@ export function emitPersisted(f: PersistedFix) {
     capturedAt: f.capturedAt, lat: f.lat, lng: f.lng, accuracy: f.accuracy, quality: f.quality, sync: f.late ? 'DELAYED' : 'ON_TIME',
     receivedAt: f.receivedAt ?? null, motionState: f.motionState ?? null, accuracyClass: accuracyClassOf(f.accuracy),
   });
+}
+
+export type RouteStatePayload = {
+  requestId: string; projectId: string; sessionId: string; personId: string; trigger: string; scope: string; status: string;
+  fromAt: Date | null; toAt: Date | null; inputPoints: number; retryCount: number; roadSegments: number; pendingSegments: number; failedSegments: number;
+  failureReason: string | null; resolvedBy: string | null; at: Date;
+};
+/**
+ * Route state of one session (versioned). Ids, times, counts and a failure code only: no coordinates, no road geometry, no device id, no
+ * key. Sent to the project room only (joined after the REST project-scope check), so another project's screen never receives it; the
+ * screen keeps it only for a session it shows. `requestId` + `status` identify the event (dedupe); `at` orders events of one request.
+ */
+export function emitRouteState(p: RouteStatePayload) {
+  emitToProject(p.projectId, EVENTS.routeState, { v: 1, ...p });
 }

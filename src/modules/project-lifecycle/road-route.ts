@@ -77,11 +77,37 @@ export type RoadSegment = {
   snapStartM?: number | null; snapEndM?: number | null; snapToleranceM?: number | null; confidence?: RoadConfidence | null;
   /** Moving pairs only: true = its window was sent to the road service; false = never sent (cap, daily budget, stopped after a failure, no travel basis). */
   attempted?: boolean;
+  /** Display state (Phase 2): see `segmentState`. */
+  state?: SegmentState;
 };
+/**
+ * CONFIRMED = an accepted road answer (drawn solid). PENDING = routable but not routed yet (over the per-build cap, daily budget, stopped
+ * before its window was sent): drawn amber dashed as provisional. FAILED = its window was sent and the service failed: not drawn as a road
+ * (a visible gap). UNAVAILABLE = the service answered but no acceptable road exists (no road, snap too far, implausible, invalid) or no
+ * travel basis: a gap. STATIONARY = GPS jitter at one place (no line). GPS gaps over 30 min are not segments at all.
+ */
+export type SegmentState = 'CONFIRMED' | 'PENDING' | 'FAILED' | 'UNAVAILABLE' | 'STATIONARY';
+export function segmentState(s: Pick<RoadSegment, 'kind' | 'reason' | 'attempted'>): SegmentState {
+  if (s.kind === 'ROAD') return 'CONFIRMED';
+  if (s.kind === 'STATIONARY') return 'STATIONARY';
+  if (s.reason === 'NOT_REQUESTED' || s.reason === 'DAILY_BUDGET') return 'PENDING';
+  if (s.reason === 'SERVICE_FAILED') return s.attempted ? 'FAILED' : 'PENDING';
+  return 'UNAVAILABLE';
+}
 /** One leg per consecutive pair of the window, in order. null leg = the service returned nothing for that pair. */
 export type RoadProvider = (window: RoadPoint[], mode: string) => Promise<({ distanceM: number; path: [number, number][] } | null)[]>;
 
 /* ------------------------------------------------ provider (Google Routes, server-side key only) ------------------------------------------------ */
+
+/**
+ * A classified road-service failure. `retryable` = a transient problem (timeout, network, 5xx) that one bounded retry may fix; quota (429 /
+ * RESOURCE_EXHAUSTED) and other rejected requests are never retried. The message never carries the key or the request body.
+ */
+export type RoadIssueCode = 'QUOTA_EXCEEDED' | 'TIMEOUT' | 'NETWORK' | 'SERVICE_UNAVAILABLE' | 'SERVICE_REJECTED' | 'SERVICE_FAILED' | 'DAILY_BUDGET_REACHED';
+export class RoadServiceError extends Error {
+  constructor(message: string, readonly code: RoadIssueCode, readonly retryable: boolean) { super(message); }
+}
+const classify = (e: unknown): RoadServiceError => (e instanceof RoadServiceError ? e : new RoadServiceError(e instanceof Error ? e.message : 'Road service failed', 'SERVICE_FAILED', false));
 
 async function googleLegs(window: RoadPoint[], mode: string) {
   const ll = (p: RoadPoint) => ({ location: { latLng: { latitude: p.lat, longitude: p.lng } } });
@@ -91,10 +117,17 @@ async function googleLegs(window: RoadPoint[], mode: string) {
     // Points stay in recorded order (no waypoint optimisation); each intermediate is a stop so every pair gets its own leg.
     body: JSON.stringify({ origin: ll(window[0]!), destination: ll(window[window.length - 1]!), intermediates: window.slice(1, -1).map(ll), travelMode: mode, polylineQuality: 'HIGH_QUALITY' }),
     signal: AbortSignal.timeout(TIMEOUT_MS),
+  }).catch((e: unknown) => {
+    const name = (e as { name?: string } | null)?.name;
+    if (name === 'TimeoutError' || name === 'AbortError') throw new RoadServiceError('Road service timed out', 'TIMEOUT', true);
+    throw new RoadServiceError('Road service unreachable', 'NETWORK', true);
   });
   if (!res.ok) {
     const err = (await res.json().catch(() => null)) as { error?: { status?: string } } | null;
-    throw new Error(`Road service answered ${res.status}${err?.error?.status ? ` ${err.error.status}` : ''}`);
+    const msg = `Road service answered ${res.status}${err?.error?.status ? ` ${err.error.status}` : ''}`;
+    if (res.status === 429 || err?.error?.status === 'RESOURCE_EXHAUSTED') throw new RoadServiceError(msg, 'QUOTA_EXCEEDED', false);
+    if (res.status >= 500) throw new RoadServiceError(msg, 'SERVICE_UNAVAILABLE', true);
+    throw new RoadServiceError(msg, 'SERVICE_REJECTED', false);
   }
   const body = (await res.json()) as { routes?: { legs?: { distanceMeters?: number; polyline?: { encodedPolyline?: string } }[] }[] };
   const legs = body.routes?.[0]?.legs ?? [];
@@ -173,7 +206,8 @@ export function planRoad(points: RoadPoint[], rule?: TravelPairRule, defaultMode
 
 /* ------------------------------------------------ build (bounded, nothing stored) ------------------------------------------------ */
 
-type Result = { segments: RoadSegment[]; gaps: { fromAt: Date; toAt: Date }[]; requests: number; notRequested: number; issue: string | null };
+type Result = { segments: RoadSegment[]; gaps: { fromAt: Date; toAt: Date }[]; requests: number; notRequested: number; issue: string | null; issueCode: RoadIssueCode | null; retries: number; windows: number };
+export type RoadBuild = Result;
 const inflight = new Map<string, Promise<Result>>();
 
 /** Requests sent to the road service today (UTC day). Counter only: no geometry, no coordinates. */
@@ -217,22 +251,35 @@ async function compute(points: RoadPoint[], mode: RoadMode, isBike?: TravelPairR
   const { pairs, windows, windowModes } = planRoad(points, isBike, mode, day);
   const legs = new Map<number, { distanceM: number; path: [number, number][] } | null>();
   let issue: string | null = null;
-  let requests = 0;
+  let issueCode: RoadIssueCode | null = null;
+  let requests = 0, retries = 0, sentWindows = 0;
   const attempted = new Set<number>(); // pairs whose window was really sent
   const allowed = windows.slice(0, env.TRACKING_ROAD_ROUTE_MAX_REQUESTS);
-  for (const [wi, w] of allowed.entries()) {
-    if (!takeBudget()) { issue = 'DAILY_BUDGET_REACHED'; break; } // controlled usage: no more requests today, GPS stays as recorded
-    try {
-      requests++;
-      w.slice(1).forEach((pi) => attempted.add(pi));
-      const out = await provider(w.map((i) => points[i]!), windowModes[wi]!);
-      w.slice(1).forEach((pi, k) => legs.set(pi, out[k] ?? null));
-    } catch (e) {
-      issue = e instanceof Error ? e.message : 'Road service failed';
-      break; // quota / key / network: stop, never retry in a loop
+  outer: for (const [wi, w] of allowed.entries()) {
+    for (let attempt = 0; ; attempt++) {
+      // Every call (a retry too) takes budget: retries can never exceed the daily limit.
+      if (!takeBudget()) { issue = 'DAILY_BUDGET_REACHED'; issueCode = 'DAILY_BUDGET_REACHED'; break outer; } // GPS stays as recorded
+      try {
+        requests++;
+        if (attempt === 0) sentWindows++;
+        w.slice(1).forEach((pi) => attempted.add(pi));
+        const out = await provider(w.map((i) => points[i]!), windowModes[wi]!);
+        w.slice(1).forEach((pi, k) => legs.set(pi, out[k] ?? null));
+        break;
+      } catch (e) {
+        const err = classify(e);
+        // Bounded: a transient failure gets at most TRACKING_ROAD_ROUTE_RETRIES more attempts; quota / rejected / unknown errors stop at once.
+        if (err.retryable && attempt < env.TRACKING_ROAD_ROUTE_RETRIES) {
+          retries++;
+          if (env.TRACKING_ROAD_ROUTE_RETRY_DELAY_MS) await new Promise((r) => setTimeout(r, env.TRACKING_ROAD_ROUTE_RETRY_DELAY_MS * (attempt + 1)));
+          continue;
+        }
+        issue = err.message; issueCode = err.code;
+        break outer; // stop this build; never loop
+      }
     }
   }
-  const notRequested = windows.length - Math.min(requests, windows.length);
+  const notRequested = windows.length - sentWindows;
   const segments: RoadSegment[] = [];
   const gaps: Result['gaps'] = [];
   for (const p of pairs) {
@@ -254,5 +301,6 @@ async function compute(points: RoadPoint[], mode: RoadMode, isBike?: TravelPairR
     if (!plausible(p.straightM, leg.distanceM, (+b.capturedAt - +a.capturedAt) / 1000)) { segments.push({ ...base, kind: 'UNRESOLVED', roadM: null, path: null, reason: 'IMPLAUSIBLE', attempted: true, ...snapOf(check) }); continue; }
     segments.push({ ...base, kind: 'ROAD', roadM: Math.round(leg.distanceM), path: leg.path, reason: null, attempted: true, ...snapOf(check) });
   }
-  return { segments, gaps, requests, notRequested, issue };
+  for (const x of segments) x.state = segmentState(x);
+  return { segments, gaps, requests, notRequested, issue, issueCode, retries, windows: windows.length };
 }

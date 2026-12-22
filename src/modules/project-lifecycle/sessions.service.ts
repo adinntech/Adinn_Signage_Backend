@@ -19,6 +19,7 @@ import { RecceSubmission } from '../recce-review/recceReview.model';
 import { metres, routeOf, stationaryOf } from './tracking.service';
 import { trustedFixes, trustedLast, type TrustSession } from './trusted';
 import { buildRoadRoute, planSummary, ROAD_MODE, roadUsage, travelPairRule, type PairPlan } from './road-route';
+import { onSessionEndedRoute, routeStateOf, trackedRoadBuild } from './road-route.state';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
 
@@ -280,7 +281,12 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
   const { pts, rule, journeys, bikeBasis } = await roadInputs(s);
   const last = pts[pts.length - 1];
   const key = `${String(s._id)}|${day ?? 'ALL'}|${pts.length}|${last ? +last.capturedAt : 0}`;
-  const r = await buildRoadRoute(key, pts, ROAD_MODE, rule, day);
+  const first = pts[0];
+  // Metadata record + route-state events around the build (no Google content stored or emitted); the same running build is shared.
+  const t = await trackedRoadBuild(key, { projectId: String(s.project), sessionId: String(s._id), personId: String(s.assignee), scope: day ?? 'ALL', fromAt: first?.capturedAt ?? null, toAt: last?.capturedAt ?? null, inputPoints: pts.length },
+    () => buildRoadRoute(key, pts, ROAD_MODE, rule, day));
+  const r = t.build;
+  const sid = String(s._id);
   const count = (k: string) => r.segments.filter((x) => x.kind === k).length;
   const notBike = r.segments.filter((x) => x.reason === 'NOT_BIKE_JOURNEY').length;
   const byBasis = (k: string) => r.segments.filter((x) => x.kind === 'ROAD' && x.basis === k).length;
@@ -290,7 +296,9 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
   const gapMs = r.gaps.reduce((n, g) => n + (+g.toAt - +g.fromAt), 0);
   return {
     ...base,
-    segments: r.segments, gaps: r.gaps,
+    // Additive: a deterministic segment id (session + recorded pair times) and its display state (CONFIRMED / PENDING / FAILED / UNAVAILABLE / STATIONARY).
+    segments: r.segments.map((x) => ({ ...x, segmentId: `${sid}:${+x.fromAt}:${+x.toAt}` })), gaps: r.gaps,
+    routeState: { requestId: t.requestId, status: t.status, failureReason: r.issueCode, retryCount: r.retries, coveredTo: last?.capturedAt ?? null },
     roadDistanceM: r.segments.reduce((n, x) => n + (x.kind === 'ROAD' ? x.roadM ?? 0 : 0), 0),
     coverage: { pairs: r.segments.length, road: count('ROAD'), unresolved: count('UNRESOLVED'), stationary: count('STATIONARY'), notBike, roadByBasis: { JOURNEY: byBasis('JOURNEY'), DECLARED_MODE: byBasis('DECLARED_MODE'), ASSUMED: byBasis('ASSUMED'), PUBLIC_TRANSPORT_ESTIMATE: byBasis('PUBLIC_TRANSPORT_ESTIMATE') },
       // Routed share of the MOVING intervals; unrouted distance is the straight sampled distance of unresolved pairs (kept out of the road total).
@@ -299,6 +307,12 @@ export async function sessionRoadRoute(actor: Actor, projectId: string, sessionI
     bikeJourneys: journeys.length, bikeBasis, usage: roadUsage(),
     issue: r.issue,
   };
+}
+
+/** Route state of one session (REST recovery after a socket reconnect). Same access rule as the road route. */
+export async function sessionRoadState(actor: Actor, projectId: string, sessionId: string) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  return routeStateOf(String(s._id));
 }
 
 /** The timeline with its drawn path thinned to max points (episodes, intervals and the summary always come from every accepted point). */
@@ -587,6 +601,7 @@ export async function forceEnd(actor: Actor, projectId: string, sessionId: strin
   await ProjectWorkSession.updateOne({ _id: s._id, endedAt: null }, { $set: { endedAt: now, endedBy: oid(actor.id), endKind: 'FORCE_END', forcedBy: oid(actor.id), forceReason: input.reason, endKey: input.idempotencyKey ?? `force-${String(s._id)}`, assignedAtEnd: { count: ev.length, ids: ev.map((x) => x._id) }, endLocation: { unavailable: true, reason: 'FORCE_ENDED', attemptedAt: now }, 'tracking.health': 'STOPPED' } });
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
   await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence is invented)
+  await onSessionEndedRoute(String(s._id));
   await recordAudit({ actor, action: 'PROJECT_FORCE_ENDED', entity: 'ProjectLifecycle', entityId: String(rec._id), project: s.project, reason: input.reason }).catch(() => undefined);
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'ACTIVITY', title: 'Project session ended by Operations', body: `Recce Operations ended your session on ${project?.code ?? 'the project'}. Reason: ${input.reason}`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), actorId: actor.id, dedupe: () => `force-end:${String(s._id)}` });
