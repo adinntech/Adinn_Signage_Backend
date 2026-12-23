@@ -29,8 +29,12 @@ export async function feedAuth(req: Request, _res: Response, next: NextFunction)
   }
 }
 
-/** Read-only view of the project like Operations has it (the BOM login itself has no recce rights in the CRM). */
-const readerOf = (): Actor => ({ id: '000000000000000000000000', role: 'OPERATIONS' });
+/**
+ * Who the feed reads as: a read-only view of EVERY project. The BOM login itself has no recce rights in the CRM, and Operations / Coordinators
+ * only see projects assigned to them (project-access.ts), which would make every project "not found" for this service call.
+ */
+export const feedReader: Actor = { id: '000000000000000000000000', role: 'MANAGEMENT' };
+const readerOf = (): Actor => feedReader;
 const escapeRe = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
 /** Projects that have at least one client-approved board, newest first. `q` matches project code, name or client name. */
