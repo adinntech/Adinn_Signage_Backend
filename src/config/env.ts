@@ -60,7 +60,16 @@ const schema = z
      * Estimated road route between recorded tracking points (web History view). OFF by default: GOOGLE turns on extra paid Google
      * Routes API requests and needs business approval first. The stored GPS points are never changed.
      */
-    TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE']).default('OFF'),
+    /** MOCK = deterministic fake geometry for local visual testing (never a network request, labelled MOCK); refused in production. */
+    TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE', 'MOCK']).default('OFF'),
+    /** Progressive road route: the newest N accepted points of an ACTIVE session stay provisional (no road request for their pairs). */
+    TRACKING_ROAD_CONFIRM_BUFFER: z.coerce.number().int().min(1).max(5).default(2),
+    /**
+     * A recorded pair is SPARSE (at best "Suggested road", LOW confidence) when it is longer than this in time (s) OR in straight distance (m).
+     * Defaults = the approved dense rule (<= 90 s and <= 750 m). The upper bounds keep a 10-minute interval always sparse, whatever is configured.
+     */
+    TRACKING_ROAD_SPARSE_GAP_SECONDS: z.coerce.number().int().min(30).max(300).default(90),
+    TRACKING_ROAD_SPARSE_STRAIGHT_M: z.coerce.number().int().min(100).max(1000).default(750),
     /**
      * Route-job metadata queue (Phase 3c, Option 1): batches of trusted readings are recorded and prepared in MongoDB even while the road
      * service is OFF. Preparation never calls the road service and never stores geometry. 'false' (default) = only when TRACKING_ROAD_ROUTE is on.
@@ -70,7 +79,7 @@ const schema = z
     TRACKING_ROUTE_JOB_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(5),
     /** Upper bound of Routes API requests for one session route (each request covers up to 25 recorded points). */
     TRACKING_ROAD_ROUTE_MAX_REQUESTS: z.coerce.number().int().min(1).max(100).default(20),
-    /** Routes API requests the server may send per UTC day (counter in memory; a restart resets it). Route geometry is never cached or stored. */
+    /** Routes API requests the server may send per UTC day (one shared MongoDB counter: survives restarts, shared by every instance). Route geometry is never cached or stored. */
     TRACKING_ROAD_ROUTE_DAILY_BUDGET: z.coerce.number().int().min(1).max(100000).default(300),
     /** New trusted readings of an active session that open one outstanding route batch (pending segment); session end closes the rest. */
     TRACKING_ROAD_ROUTE_BATCH_POINTS: z.coerce.number().int().min(2).max(100).default(6),
@@ -277,9 +286,12 @@ const schema = z
         if (placeholder.test(v[k])) ctx.addIssue({ code: 'custom', path: [k], message: `${k} still contains a REPLACE placeholder in .env.production` });
       }
       if (v.STORAGE_TYPE === 'local') ctx.addIssue({ code: 'custom', path: ['STORAGE_TYPE'], message: 'Production must use STORAGE_TYPE=space (local disk is not durable on the host)' });
+      if (v.TRACKING_ROAD_ROUTE === 'MOCK') ctx.addIssue({ code: 'custom', path: ['TRACKING_ROAD_ROUTE'], message: 'TRACKING_ROAD_ROUTE=MOCK is for local testing only and is refused in production' });
     }
   });
 
+/** The validation schema itself (tests check the production rules without exiting the process). */
+export const envSchema = schema;
 const parsed = schema.safeParse(process.env);
 if (!parsed.success) {
   console.error('Invalid environment configuration:', parsed.error.flatten().fieldErrors);

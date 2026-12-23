@@ -72,7 +72,8 @@ projectLifecycleRouter.get(`${base}/sessions/export`, ...review, asyncHandler(as
   res.send(f.buffer);
 }));
 projectLifecycleRouter.get(`${base}/overall-route`, ...review, asyncHandler(async (req, res) => ok(res, await sess.overallRoute(A(req), P(req), sess.overallQuery.parse(req.query)))));
-projectLifecycleRouter.get(`${base}/sessions/:sessionId/road-route`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); const { day } = sess.roadQuery.parse(req.query); ok(res, await sess.sessionRoadRoute(A(req), p.projectId, p.sessionId, day ?? null)); }));
+// Road route: only the explicit "Load Road Route" action of the web calls this with confirmed=1 (progressive, eligible pairs only).
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/road-route`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); const q = sess.roadQuery.parse(req.query); const range = q.confirmed && q.fromAt && q.toAt ? { fromAt: new Date(q.fromAt), toAt: new Date(q.toAt) } : null; ok(res, await sess.sessionRoadRoute(A(req), p.projectId, p.sessionId, q.day ?? null, range)); }));
 // Route generation state (metadata only, no geometry): REST recovery for the `tracking:route-state` socket events.
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/road-route/state`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.sessionRoadState(A(req), p.projectId, p.sessionId)); }));
 // Dry run of the same scope: upper bound of provider requests, never calls the road service.
