@@ -1,4 +1,6 @@
 import { Router } from 'express';
+import rateLimit from 'express-rate-limit';
+import { env } from '../../config/env';
 import { z } from 'zod';
 import { authenticate, requireRole } from '../../common/auth.middleware';
 import { asyncHandler, ok } from '../../common/http';
@@ -15,6 +17,18 @@ import * as travel from '../travel/travel.service';
 export const projectLifecycleRouter = Router();
 
 const field = [authenticate, requireRole('VENDOR', 'RECCE_EXECUTIVE')];
+/**
+ * Tracking ingest rate limit, counted per login (after authentication, so one person cannot use another's budget). Normal 30 s tracking
+ * needs about 2 requests a minute; offline catch-up sends up to 100 fixes per request. Over the limit: 429, the phone keeps its queue.
+ */
+const ingestLimiter = rateLimit({
+  windowMs: 60_000,
+  limit: env.NODE_ENV === 'test' ? 10_000 : env.TRACKING_INGEST_RATE_PER_MIN,
+  standardHeaders: true,
+  legacyHeaders: false,
+  keyGenerator: (req) => `trk:${req.auth?.sub ?? 'anon'}`,
+  message: { success: false, error: { code: 'RATE_LIMITED', message: 'Too many tracking uploads, retrying later' } },
+});
 const A = actorOf;
 projectLifecycleRouter.get('/recce/projects/lifecycle', ...field, asyncHandler(async (req, res) => ok(res, await svc.myLifecycles(A(req)))));
 projectLifecycleRouter.get('/recce/projects/:projectId/lifecycle', ...field, asyncHandler(async (req, res) => ok(res, await svc.myLifecycle(A(req), svc.projectParam.parse(req.params).projectId))));
@@ -25,16 +39,22 @@ projectLifecycleRouter.post('/recce/shops/:siteId/upload-intents', ...field, asy
 
 // Recce Operations / Coordinator / Client Servicing / Super Admin (same roles as Recce Tracking). Read only.
 const review = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR', 'CLIENT_SERVICING')];
+// Assignment Follow-up + automatic End history (cross project, read only): Recce Operations / Coordinator only (approved), inside the
+// existing project scope. SUPER_ADMIN passes requireRole as everywhere.
+const followUp = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
+projectLifecycleRouter.get('/recce-review/tracking/assignment-follow-up', ...followUp, asyncHandler(async (req, res) => ok(res, await auto.assignmentFollowUp(A(req), auto.followUpQuery.parse(req.query)))));
+projectLifecycleRouter.get('/recce-review/tracking/auto-end-history', ...followUp, asyncHandler(async (req, res) => ok(res, await auto.autoEndHistory(A(req), auto.autoEndHistoryQuery.parse(req.query)))));
 projectLifecycleRouter.get('/recce-review/tracking/projects/:projectId/lifecycle', ...review, asyncHandler(async (req, res) => ok(res, await svc.reviewLifecycles(A(req), svc.projectParam.parse(req.params).projectId))));
 
 // Periodic GPS fixes from the phone (one device service for every active project).
-projectLifecycleRouter.post('/recce/tracking/fixes', ...field, asyncHandler(async (req, res) => ok(res, await trk.ingestFixes(A(req), trk.fixesBody.parse(req.body)))));
+projectLifecycleRouter.post('/recce/tracking/fixes', ...field, ingestLimiter, asyncHandler(async (req, res) => ok(res, await trk.ingestFixes(A(req), trk.fixesBody.parse(req.body)))));
 // Android background service: a scoped, revocable permission (issued to the signed-in person for this phone) sends the same batches
 // without the app screen. The device id always comes from the permission, never from the body.
 projectLifecycleRouter.post('/recce/tracking/grant', ...field, asyncHandler(async (req, res) => ok(res, await grant.issueGrant(A(req), grant.grantBody.parse(req.body).deviceId))));
-projectLifecycleRouter.post('/recce/tracking/device-fixes', grant.authenticateGrant, asyncHandler(async (req, res) => {
+projectLifecycleRouter.post('/recce/tracking/device-fixes', grant.authenticateGrant, ingestLimiter, asyncHandler(async (req, res) => {
   const body = trk.fixesBody.parse(req.body);
-  ok(res, await trk.ingestFixes(A(req), { ...body, deviceId: (req as typeof req & { trackingDeviceId?: string }).trackingDeviceId }, { via: 'NATIVE' }));
+  const r = req as typeof req & { trackingDeviceId?: string; trackingGrantMode?: 'INTERVAL' | 'MOTION' | null };
+  ok(res, await trk.ingestFixes(A(req), { ...body, deviceId: r.trackingDeviceId }, { via: 'NATIVE', grantMode: r.trackingGrantMode ?? null }));
 }));
 
 // Operations asks the phone of an active session for an extra reading; the phone polls with its tracking grant and answers through the normal fix queue.

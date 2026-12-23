@@ -11,6 +11,8 @@ const runSchema = new Schema(
     startedAt: { type: Date, required: true },
     finishedAt: { type: Date, default: null },
     counts: { type: Schema.Types.Mixed, default: null },
+    /** True when the stage ran after its grace window (backend was down / asleep): a one-time catch-up, never a burst. */
+    catchUp: { type: Boolean, default: false },
   },
   { timestamps: true },
 );

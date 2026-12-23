@@ -70,7 +70,13 @@ const sessionSchema = new Schema(
     endKey: { type: String, default: null },
     /** End location: the fix, or why there is none (never invented, never the Start fix). */
     endGps: { type: gpsSchema, default: undefined },
-    endLocation: { type: new Schema({ unavailable: Boolean, reason: String, attemptedAt: Date }, { _id: false }), default: undefined },
+    /**
+     * Manual End: `unavailable` + reason when the phone could not give a location. Automatic End (additive): `status` CAPTURED (fresh
+     * reading within AUTO_END_FRESH_SECONDS of the cutoff) | LAST_KNOWN (older valid reading, original `capturedAt` kept) | PENDING_SYNC
+     * (phone offline, may still sync) | UNAVAILABLE; `source` AUTO_END_FRESH_GPS | AUTO_END_LAST_KNOWN_GPS. The coordinate itself is
+     * `endGps` (a copy of one real stored reading, never invented); `endedAt` is never changed by any of this.
+     */
+    endLocation: { type: new Schema({ unavailable: Boolean, reason: String, attemptedAt: Date, status: { type: String, enum: ['CAPTURED', 'LAST_KNOWN', 'PENDING_SYNC', 'UNAVAILABLE'], default: undefined }, source: { type: String, enum: ['AUTO_END_FRESH_GPS', 'AUTO_END_LAST_KNOWN_GPS'], default: undefined }, capturedAt: { type: Date, default: undefined }, receivedAt: { type: Date, default: undefined }, fixEventId: { type: String, default: undefined }, updatedAt: { type: Date, default: undefined } }, { _id: false }), default: undefined },
     /** Shops (stable ids) the person had on this project when the session started / ended. Never rewritten later. */
     assignedAtStart: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
     assignedAtEnd: { type: new Schema({ count: Number, ids: [Schema.Types.ObjectId] }, { _id: false }), default: undefined },
@@ -99,6 +105,25 @@ const sessionSchema = new Schema(
           failure: new Schema({ reason: String, at: Date }, { _id: false }),
           fixCount: { type: Number, default: 0 },
           longRunningAlertedAt: Date,
+          /**
+           * MOTION capture: newest stationary heartbeat (status only, never a location) and the motion state it reported. A heartbeat
+           * proves the service is alive while no point is stored (the person stays in one place); it counts for tracking health only.
+           */
+          lastHeartbeatAt: Date,
+          /**
+           * GPS recovery phase: newest usable GPS reading time the phone reported with a heartbeat (`gpsAt`, time only, never a
+           * coordinate). Separate from `lastHeartbeatAt` (service alive) on purpose: a running service with a stuck GPS is a stall.
+           * `heartbeatGps` = this session got heartbeats that carry `gpsAt`, so the heartbeat time is no longer GPS evidence for it.
+           */
+          lastGpsAt: Date,
+          heartbeatGps: Boolean,
+          motionState: String,
+          captureMode: String,
+          /**
+           * Phase 3e: capture mode of the tracking grant that first fed this session (set once, never overwritten). `captureMode`
+           * above is what the phone itself reported; this one is what the server handed out (INTERVAL phones report nothing).
+           */
+          grantCaptureMode: String,
         },
         { _id: false },
       ),
@@ -115,6 +140,7 @@ const sessionSchema = new Schema(
 sessionSchema.index({ assignee: 1, startKey: 1 }, { unique: true });
 sessionSchema.index({ lifecycle: 1, startedAt: -1 });
 sessionSchema.index({ project: 1, startedAt: -1 });
+sessionSchema.index({ 'endLocation.status': 1 }, { sparse: true }); // PENDING_SYNC sweep of the automatic End location
 export const ProjectWorkSession = model('ProjectWorkSession', sessionSchema);
 
 /**
@@ -181,6 +207,8 @@ const fixSchema = new Schema(
     /** Derived on the server from `accuracy` (GPS_QUALITY_PREFERRED_M / GPS_QUALITY_ACCEPTABLE_M). A label only, not an eligibility rule. */
     quality: { type: String, enum: ['PREFERRED', 'ACCEPTABLE', 'LOW', null], default: null },
     captureReason: { type: String, default: null },
+    /** Capture mode of the phone that took it (INTERVAL | MOTION; null = an older app that did not report it). Diagnostics only. */
+    captureMode: { type: String, default: null },
     /** Which part of the app sent it: the app screen ('APP') or the Android background service ('NATIVE'). */
     via: { type: String, enum: ['APP', 'NATIVE', null], default: null },
     /** ON_DEMAND only: the Operations request this reading answers. Never counted as a periodic fix. */
@@ -194,6 +222,33 @@ fixSchema.index({ user: 1, capturedAt: -1 });
 fixSchema.index({ source: 1, capturedAt: 1 });
 fixSchema.index({ projects: 1 });
 export const LocationFix = model('LocationFix', fixSchema);
+
+export const CAPTURE_MODES = ['INTERVAL', 'MOTION'] as const;
+
+/**
+ * A MOTION stationary heartbeat: "the tracking service is alive and the person is still in one place". It carries NO coordinate,
+ * is never a LocationFix and never part of a route. Unique per (user, eventId): a retry is a no-op. Kept 30 days (status history).
+ */
+const heartbeatSchema = new Schema(
+  {
+    eventId: { type: String, required: true },
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, default: null },
+    at: { type: Date, required: true },
+    receivedAt: { type: Date, default: Date.now },
+    motionState: { type: String, default: null },
+    /** Newest usable GPS reading the phone had when it sent this heartbeat (time only). Undefined = older phone (field not sent). */
+    gpsAt: { type: Date, default: undefined },
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    projects: { type: [Schema.Types.ObjectId], default: [] },
+    expireAt: { type: Date, default: () => new Date(Date.now() + 30 * 24 * 3600_000) },
+  },
+  { timestamps: false },
+);
+heartbeatSchema.index({ user: 1, eventId: 1 }, { unique: true });
+heartbeatSchema.index({ sessions: 1, at: -1 });
+heartbeatSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
+export const TrackingHeartbeat = model('TrackingHeartbeat', heartbeatSchema);
 
 /** One tracking interruption (or long-running warning) of one session: opened once, resolved by a recent fix. */
 const alertSchema = new Schema(
@@ -254,6 +309,8 @@ const grantSchema = new Schema(
     revokedAt: { type: Date, default: null },
     revokedReason: { type: String, default: null },
     lastUsedAt: { type: Date, default: null },
+    /** Phase 3e: the capture mode handed out with THIS grant (fixed at issue; a later setting change never rewrites it). Null = legacy grant. */
+    captureMode: { type: String, enum: [...CAPTURE_MODES, null], default: null },
   },
   { timestamps: true },
 );

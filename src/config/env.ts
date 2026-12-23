@@ -61,6 +61,13 @@ const schema = z
      * Routes API requests and needs business approval first. The stored GPS points are never changed.
      */
     TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE']).default('OFF'),
+    /**
+     * Route-job metadata queue (Phase 3c, Option 1): batches of trusted readings are recorded and prepared in MongoDB even while the road
+     * service is OFF. Preparation never calls the road service and never stores geometry. 'false' (default) = only when TRACKING_ROAD_ROUTE is on.
+     */
+    TRACKING_ROUTE_JOBS: z.enum(['true', 'false']).default('false'),
+    TRACKING_ROUTE_JOB_CONCURRENCY: z.coerce.number().int().min(1).max(10).default(3),
+    TRACKING_ROUTE_JOB_MAX_ATTEMPTS: z.coerce.number().int().min(1).max(10).default(5),
     /** Upper bound of Routes API requests for one session route (each request covers up to 25 recorded points). */
     TRACKING_ROAD_ROUTE_MAX_REQUESTS: z.coerce.number().int().min(1).max(100).default(20),
     /** Routes API requests the server may send per UTC day (counter in memory; a restart resets it). Route geometry is never cached or stored. */
@@ -197,12 +204,26 @@ const schema = z
     /** Daily Start reminders + Operations escalation + 9:30 PM automatic session End (all times Asia/Kolkata, "HH:MM"). Off until enabled. */
     START_REMINDER_ENABLED: z.enum(['true', 'false']).default('false'),
     START_REMINDER_TIME_1: z.string().regex(/^\d{2}:\d{2}$/).default('08:30'),
-    START_REMINDER_TIME_2: z.string().regex(/^\d{2}:\d{2}$/).default('09:00'),
-    START_REMINDER_TIME_3: z.string().regex(/^\d{2}:\d{2}$/).default('09:30'),
-    START_ESCALATION_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('09:31'),
-    /** A stage that is processed later than this many minutes after its scheduled time is skipped (never a burst of missed reminders). */
+    // Approved schedule (2026-12-22): 08:30 / 09:15 / 10:00 reminders, Recce Operations escalation at 10:15.
+    START_REMINDER_TIME_2: z.string().regex(/^\d{2}:\d{2}$/).default('09:15'),
+    START_REMINDER_TIME_3: z.string().regex(/^\d{2}:\d{2}$/).default('10:00'),
+    START_ESCALATION_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('10:15'),
+    /** A stage processed within this many minutes of its time is a normal run; later it is a catch-up (below) or skipped. */
     START_REMINDER_GRACE_MINUTES: z.coerce.number().int().min(1).max(120).default(10),
+    /**
+     * Catch-up after downtime: a stage missed by more than the grace, but processed within this many minutes of its time (same day, before
+     * the automatic End), runs ONCE late: only the newest missed reminder (older missed ones are recorded as skipped, never a burst) and
+     * a missed escalation. 0 = no catch-up (the older behaviour: missed stages are skipped).
+     */
+    START_REMINDER_CATCHUP_MINUTES: z.coerce.number().int().min(0).max(720).default(180),
     SESSION_AUTO_END_ENABLED: z.enum(['true', 'false']).default('false'),
+    // Automatic End location (approved): a reading within AUTO_END_FRESH_SECONDS of the cutoff is "fresh"; an older valid one up to
+    // AUTO_END_LAST_KNOWN_MINUTES is shown as "last known" (original capture time kept); a late offline sync may still improve it for
+    // AUTO_END_LOCATION_SYNC_HOURS (the End time never changes). The phone takes its final reading AUTO_END_FINAL_LEAD_SECONDS before.
+    AUTO_END_FRESH_SECONDS: z.coerce.number().int().min(30).max(600).default(120),
+    AUTO_END_LAST_KNOWN_MINUTES: z.coerce.number().int().min(5).max(720).default(60),
+    AUTO_END_LOCATION_SYNC_HOURS: z.coerce.number().int().min(1).max(168).default(24),
+    AUTO_END_FINAL_LEAD_SECONDS: z.coerce.number().int().min(60).max(300).default(90),
     SESSION_AUTO_END_TIME: z.string().regex(/^\d{2}:\d{2}$/).default('21:30'),
     /** A cutoff older than this many hours is not processed retroactively (the next cutoff ends the session instead). */
     SESSION_AUTO_END_MAX_LATE_HOURS: z.coerce.number().int().min(1).max(48).default(6),
@@ -220,6 +241,15 @@ const schema = z
     GPS_QUALITY_ACCEPTABLE_M: z.coerce.number().min(1).max(5000).default(50),
     /** Lifetime of the Android background-upload permission (re-issued whenever the app opens with an active session). */
     TRACKING_GRANT_DAYS: z.coerce.number().int().min(1).max(30).default(7),
+    /**
+     * Phase 3 capture mode handed to the Android service with the tracking grant. INTERVAL (default) = the legacy 10-minute capture,
+     * unchanged. MOTION = 30 s moving / 60 s stationary monitoring with a point every >= 50 m and a 5-minute stationary heartbeat.
+     * TRACKING_MOTION_USER_IDS (comma list of user ids) limits MOTION to those logins (staged rollout); empty = every field login.
+     */
+    TRACKING_CAPTURE_MODE: z.enum(['INTERVAL', 'MOTION']).default('INTERVAL'),
+    TRACKING_MOTION_USER_IDS: z.string().default(''),
+    /** Upload requests per minute per login on the tracking ingest routes (30 s tracking needs ~2; offline sync sends 100 fixes per request). */
+    TRACKING_INGEST_RATE_PER_MIN: z.coerce.number().int().min(10).max(10000).default(120),
     ROUTE_MAX_SPEED_KMH: z.coerce.number().int().min(10).max(1000).default(150),
     /** When true, a plan the client accepted can no longer be edited (the original rule). Off for now so shops can be moved to another login. */
     PLAN_LOCK_AFTER_CLIENT_ACCEPT: z.enum(['true', 'false']).default('false'),
@@ -287,6 +317,7 @@ export const env = {
   shopContactVerification: parsed.data.SHOP_CONTACT_VERIFICATION !== 'false',
   projectLifecycle: parsed.data.PROJECT_LIFECYCLE !== 'false',
   trackingDeviceBound: parsed.data.TRACKING_DEVICE_BOUND === 'true',
+  trackingMotionUsers: new Set(parsed.data.TRACKING_MOTION_USER_IDS.split(',').map((x) => x.trim()).filter(Boolean)),
   /** Zoho keys are in the environment (whatever the switch says). */
   zohoConfigured: !!(parsed.data.ZOHO_ORGANIZATION_ID && (parsed.data.ZOHO_ACCESS_TOKEN || (parsed.data.ZOHO_CLIENT_ID && parsed.data.ZOHO_CLIENT_SECRET && parsed.data.ZOHO_REFRESH_TOKEN))),
   /** CRM customers: keys present AND the switch on. */

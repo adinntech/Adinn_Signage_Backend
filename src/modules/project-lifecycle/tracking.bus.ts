@@ -26,7 +26,21 @@ export const EVENTS = {
   gpsPersisted: 'tracking:gps-persisted',
   /** server -> office: a road-route request / outstanding segment changed state (PENDING / COMPLETED / FAILED), after the database write. */
   routeState: 'tracking:route-state',
+  /** server -> office: a route JOB changed (ids + job status + seq only); the screen re-reads `/road-route/state` for the counts. */
+  routeJob: 'tracking:route-job',
+  /** server -> office: a work session was closed by the server (ids, end kind and times only; never a location). */
+  sessionEnded: 'tracking:session-ended',
 } as const;
+
+/**
+ * A session the SERVER closed (today: the automatic daily End). Sent after the database write, to the project room only (joined after the
+ * REST project-scope check), so only office users who may see this project get it. The screen re-reads REST; the payload has no location,
+ * device id or account data.
+ */
+export function emitSessionEnded(p: { projectId: string; sessionId: string; personId: string; endKind: string; endedAt: Date; processedAt: Date; endLocationStatus?: string }) {
+  // `endLocationStatus` (additive) is only a status word: the coordinate is read over REST (project scope), never sent on the socket.
+  emitToProject(p.projectId, EVENTS.sessionEnded, { v: 1, projectId: p.projectId, sessionId: p.sessionId, person: { id: p.personId }, endKind: p.endKind, endedAt: p.endedAt, processedAt: p.processedAt, ...(p.endLocationStatus ? { endLocationStatus: p.endLocationStatus } : {}) });
+}
 
 export function emitToDevice(userId: string, deviceId: string | null, event: string, payload: unknown) {
   nsp?.to(deviceRoom(userId, deviceId)).emit(event, payload);
@@ -67,6 +81,8 @@ export type RouteStatePayload = {
   failureReason: string | null; resolvedBy: string | null; at: Date;
   /** Additive (Phase 2.1): a batch of late (offline) readings inside an already batched range. */
   late?: boolean;
+  /** Additive (Phase 3c): processing state of a batch (PENDING | PROCESSING | READY | RETRY_PENDING | FAILED | FINALIZED); null for VIEW. */
+  jobStatus?: string | null;
 };
 /**
  * Route state of one session (versioned). Ids, times, counts and a failure code only: no coordinates, no road geometry, no device id, no
@@ -75,4 +91,14 @@ export type RouteStatePayload = {
  */
 export function emitRouteState(p: RouteStatePayload) {
   emitToProject(p.projectId, EVENTS.routeState, { v: 1, ...p });
+}
+
+export type RouteJobPayload = { projectId: string; sessionId: string; requestId: string; jobStatus: string; seq: number; at: Date };
+/**
+ * Minimal route-job event (Phase 3d): no coordinates, geometry, device id, person data, counts or failure text. `requestId` + `seq`
+ * order the events of one job (a screen ignores a seq it has already seen or passed). The authoritative counts come from REST.
+ * Sent whenever route jobs are on, independently of the paid road service.
+ */
+export function emitRouteJob(p: RouteJobPayload) {
+  emitToProject(p.projectId, EVENTS.routeJob, { v: 1, ...p });
 }
