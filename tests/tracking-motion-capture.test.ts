@@ -408,6 +408,28 @@ describe('Phase 3e: a recent stationary heartbeat keeps the shown position from 
     expect((await sessionDoc(s)).tracking?.fixCount).toBe(before.tracking?.fixCount);
   });
 
+  it('stationary first point and stay point (0 m from START) are stored for in-house and vendor; an older one arriving later is ordered, never the last fix', async () => {
+    for (const [u, channel] of [['EXEC2', 'IN_HOUSE'], ['VEND', 'VENDOR']] as const) {
+      const p = await makeProject(1, channel, u);
+      await startOn(u, p, `phone-stay-${u}`);
+      const s = await sid(u, p);
+      const { LocationFix } = await models();
+      await LocationFix.updateOne({ sessions: new Types.ObjectId(s), source: 'START' }, { $set: { capturedAt: new Date(Date.now() - 59 * 60_000) } }); // test data only
+      const t = await grantOf(u, `phone-stay-${u}`);
+      const device = `phone-stay-${u}`;
+      const still = { lat: GPS.lat, lng: GPS.lng };
+      const first = fix(58, [s], still), stay = fix(30, [s], { ...still, motionState: 'STATIONARY' }), go = fix(28, [s], { lat: 9.904 });
+      expect((await dev(t, { deviceId: device, fixes: [first] })).body.data.accepted).toEqual([first.eventId]); // no 50 m rule on the server
+      expect((await dev(t, { deviceId: device, fixes: [go] })).body.data.accepted).toEqual([go.eventId]);
+      expect((await dev(t, { deviceId: device, fixes: [stay] })).body.data.accepted).toEqual([stay.eventId]); // arrives after the newer one
+      expect((await dev(t, { deviceId: device, fixes: [stay] })).body.data.duplicate).toEqual([stay.eventId]);
+      expect(+(await sessionDoc(s)).tracking!.lastFixAt!).toBe(+new Date(go.capturedAt));
+      const pts = await routePoints(p, s) as { at: string; source: string }[];
+      expect(pts.map((x) => x.source)).toEqual(['START', 'PERIODIC', 'PERIODIC', 'PERIODIC']);
+      expect(pts.slice(1).map((x) => +new Date(x.at))).toEqual([first, stay, go].map((x) => +new Date(x.capturedAt)));
+    }
+  });
+
   it('a late heartbeat older than the alert window neither clears "stale" nor closes the alert; a fresh fix is not "stationary"', async () => {
     const p = await makeProject(1, 'IN_HOUSE');
     await startOn('EXEC', p, 'phone-st2');
