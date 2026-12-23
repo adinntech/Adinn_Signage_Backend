@@ -65,6 +65,8 @@ projectLifecycleRouter.post('/recce/tracking/capture-requests/:requestId/ack', g
 const P = (req: { params: unknown }) => svc.projectParam.parse(req.params).projectId;
 const base = '/recce-review/tracking/projects/:projectId';
 projectLifecycleRouter.get(`${base}/sessions`, ...review, asyncHandler(async (req, res) => ok(res, await sess.listSessions(A(req), P(req), sess.sessionsQuery.parse(req.query)))));
+// Travel distance + session KPIs (summary cards / popups); same filters and guard as the list, no coordinates.
+projectLifecycleRouter.get(`${base}/sessions/analytics`, ...review, asyncHandler(async (req, res) => ok(res, await sess.sessionAnalytics(A(req), P(req), sess.sessionsQuery.parse(req.query)))));
 projectLifecycleRouter.get(`${base}/sessions/export`, ...review, asyncHandler(async (req, res) => {
   const f = await sess.exportSessions(A(req), P(req), sess.sessionsQuery.parse(req.query));
   res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');

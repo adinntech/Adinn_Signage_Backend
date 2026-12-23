@@ -69,6 +69,7 @@ import { eligibleRoutePoints, onSessionEndedRoute, roadRouteOn, routeJobsOn, rou
 import { RoadRouteRequest } from './road-route.model';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
+import { analyticsOf, sessionDistances } from './analytics.service';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
 const MAX_ROUTE_POINTS = 1500;
@@ -179,16 +180,20 @@ async function currentShopCounts(projectId: string, userIds: string[]) {
   return new Map(rows.map((r) => [String(r._id), r.n as number]));
 }
 
+/** Recorded GPS distance per session: the same measurement as the travel-distance analytics (trusted, accepted, gaps over 30 min not joined). */
 async function distances(list: (TrustSession & { _id: Types.ObjectId })[]) {
-  const out = new Map<string, number>();
-  if (!list.length) return out;
-  const fixes = await LocationFix.find({ sessions: { $in: list.map((s) => s._id) }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions deviceId verification source eventId').sort({ capturedAt: 1 }).lean();
-  // Trusted readings only (the session's own phone): another phone's readings never add distance.
-  for (const s of list) out.set(String(s._id), routeOf(trustedFixes(s, fixes.filter((f) => f.sessions.some((x) => String(x) === String(s._id)))).fixes).distanceM);
+  const out = new Map<string, number | null>();
+  for (const [id, d] of await sessionDistances(list)) out.set(id, d.recordedM);
   return out;
 }
 
-function itemOf(s: any, who: Map<string, any>, current: Map<string, number>, dist: Map<string, number>, now: Date, from?: Date, to?: Date) {
+/** Travel distance + session KPIs of the project for the page filters (summary cards and their popups). No coordinates. */
+export async function sessionAnalytics(actor: Actor, projectId: string, q: z.infer<typeof sessionsQuery>) {
+  const { project, sessions, now } = await matching(actor, projectId, q);
+  return { project: { id: projectId, code: project.code, name: project.name }, ...(await analyticsOf(sessions as never, now)) };
+}
+
+function itemOf(s: any, who: Map<string, any>, current: Map<string, number>, dist: Map<string, number | null>, now: Date, from?: Date, to?: Date) {
   const p = who.get(String(s.assignee));
   const longRunning = !s.endedAt && +now - +s.startedAt > env.SESSION_LONG_RUNNING_HOURS * 3600_000;
   return {
@@ -240,6 +245,19 @@ export async function exportSessions(actor: Actor, projectId: string, q: z.infer
       hms(it.durationMs), Math.round(it.durationMs / 1000), Math.round(it.applicableMs / 1000), it.status, safe(s.endKind ?? ''), it.tracking.health,
       it.start.gps ? 'Start location available' : 'No start location', it.distanceM == null ? '' : Math.round(it.distanceM / 10) / 100,
     ]);
+  }
+  // Travel distance sheets (additive; the sheet above is unchanged). Recorded GPS distance is straight legs between accepted points;
+  // road-estimated distance is not stored, so it is never exported.
+  const a = await analyticsOf(sessions as never, stamp);
+  const km = (m: number | null) => (m === null ? 'Not available' : Math.round(m / 10) / 100);
+  const sum = wb.addWorksheet('Project Summary');
+  for (const [k, v] of [['Recorded GPS distance (km)', km(a.summary.recordedM)], ['In-house (km)', km(a.summary.inHouseM)], ['Vendor (km)', km(a.summary.vendorM)], ['Road-estimated distance', 'Not stored (map only, after Load Road Route)'],
+    ['Sessions without distance', a.summary.sessionsWithoutDistance], ['Sparse legs (low confidence)', a.summary.sparseLegs], ['GPS gaps over 30 min (not counted)', a.summary.gaps], ['Low-accuracy legs over 50 m (not counted)', a.summary.lowAccuracyLegs], ['Sessions with partial distance', a.summary.partialSessions],
+    ['Active persons', a.summary.activePersons], ['Ended sessions', a.summary.ended], ['Manually ended', a.summary.endedManual], ['Complete & End', a.summary.endedComplete], ['Automatically ended', a.summary.endedAuto], ['Force ended', a.summary.endedForce], ['Total sessions', a.summary.total]] as const) sum.addRow([k, v]);
+  const detail = wb.addWorksheet('Session Distance');
+  detail.addRow(['Type', 'Vendor', 'Person', 'Login', 'Session', 'Status', 'End action', 'Start (UTC)', 'End (UTC)', 'Duration', 'Recorded GPS distance (km)', 'Accepted points', 'Excluded readings', 'Sparse legs', 'Gaps > 30 min', 'Low-accuracy legs (not counted)', 'High-accuracy legs (<= 20 m)', 'Confidence', 'Data availability']).font = { bold: true };
+  for (const p of [...a.inHouse, ...a.vendors.flatMap((v) => v.logins)]) for (const r of p.sessionsList) {
+    detail.addRow([p.type === 'VENDOR' ? 'Vendor' : 'In-house', safe(p.vendorName ?? ''), safe(p.name), safe(p.login ?? ''), r.id, r.status, r.endKind ?? '', r.startedAt.toISOString(), r.endedAt ? r.endedAt.toISOString() : '', hms(r.durationMs), km(r.recordedM), r.points, r.excluded, r.sparseLegs, r.gaps, r.lowAccuracyLegs, r.highAccuracyLegs, r.confidence, r.availability]);
   }
   return { buffer: Buffer.from((await wb.xlsx.writeBuffer()) as ArrayBuffer), filename: `recce-sessions-${project.code}.xlsx` };
 }
