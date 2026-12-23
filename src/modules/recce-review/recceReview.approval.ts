@@ -7,7 +7,9 @@ import { Client } from '../clients/client.model';
 import { Project } from '../projects/project.model';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
-import { assertCanSeeProject, assertProjectOpen, clientNameFor, EVENT_LABEL, logEvent, nameMap, oid, presentPhoto, REVIEWABLE, reviewProjectFilter, stageOf } from './recceReview.common';
+import { projectScope } from '../../common/project-access';
+import { SalesOrder } from '../sales/sales.model';
+import { assertCanSeeProject, assertProjectOpen, clientNameFor, EVENT_LABEL, logEvent, nameMap, oid, OPS_ROLES, presentPhoto, REVIEWABLE, stageOf } from './recceReview.common';
 import { ITEM_KINDS, RecceSubmission, REVIEW_STAGES, STAGE_LABEL, type ReviewStage } from './recceReview.model';
 import { workspace } from './recceReview.review';
 
@@ -50,8 +52,22 @@ const REJECTED = ['REJECTED', 'REWORK_REQUIRED'];
 /* eslint-disable @typescript-eslint/no-explicit-any */
 type Row = any;
 
+/**
+ * 2026-12-22: Recce Tracking project access (list, overview, shops, exports). Operations / coordinators: projects assigned to them.
+ * Client Servicing: projects of the orders they created (whoever Operations is). Admin / management: all. Recce Review keeps reviewProjectFilter.
+ */
+export async function trackingProjectFilter(actor: Actor): Promise<Record<string, unknown> | null> {
+  if (actor.role === 'SUPER_ADMIN' || actor.role === 'MANAGEMENT') return { deletedAt: null };
+  if (OPS_ROLES.includes(actor.role)) return { deletedAt: null, ...(await projectScope(actor)) };
+  if (actor.role === 'CLIENT_SERVICING') {
+    const orders = await SalesOrder.find({ createdBy: oid(actor.id), deletedAt: null }).select('_id').lean();
+    return { deletedAt: null, salesOrder: { $in: orders.map((o) => o._id) } };
+  }
+  return null;
+}
+
 export async function visibleProject(actor: Actor, projectId: string) {
-  const pf = await reviewProjectFilter(actor);
+  const pf = await trackingProjectFilter(actor);
   if (!pf) throw AppError.forbidden();
   const p = await Project.findOne({ $and: [{ _id: oid(projectId) }, pf] }).select('code name client clientDetails status requirementType startDate district createdAt').lean();
   if (!p) throw AppError.notFound('Project not found');
@@ -85,13 +101,16 @@ const istDay = (d: Date) => new Date(d.getTime() + 330 * 60_000).toISOString().s
 
 /** Projects the person may review (same rules as Recce Review), with shop allocation and approval counts. */
 export async function approvalProjects(actor: Actor, q: z.infer<typeof projectsQuery>) {
-  const pf = await reviewProjectFilter(actor);
+  const pf = await trackingProjectFilter(actor);
   if (!pf) throw AppError.forbidden();
   const and: Record<string, unknown>[] = [pf];
   if (q.q) {
     const re = new RegExp(escapeRegex(q.q), 'i');
-    const clients = await Client.find({ name: re }).select('_id').limit(200).lean();
-    and.push({ $or: [{ code: re }, { name: re }, { 'clientDetails.name': re }, { client: { $in: clients.map((c) => c._id) } }] });
+    const [clients, orders] = await Promise.all([
+      Client.find({ name: re }).select('_id').limit(200).lean(),
+      SalesOrder.find({ orderNo: re, deletedAt: null }).select('_id').limit(200).lean(),
+    ]);
+    and.push({ $or: [{ code: re }, { name: re }, { 'clientDetails.name': re }, { client: { $in: clients.map((c) => c._id) } }, { salesOrder: { $in: orders.map((o) => o._id) } }] });
   }
   const projects = await Project.find({ $and: and }).select('code name client clientDetails status updatedAt').sort({ updatedAt: -1 }).limit(500).lean();
   const ids = projects.map((p) => p._id);
