@@ -22,6 +22,7 @@ import { SurveyArea } from './surveyArea.model';
 import { ConnectChannel, ConnectMessage } from '../connect/connect.model';
 import { JourneyComment } from '../journey/journeyComment.model';
 import { RecceSubmission, RecceThreadRead } from '../recce-review/recceReview.model';
+import { BomBridgeSend } from '../bom-link/bomLink.model';
 import { NoteDraft, ProjectNote, ProjectVoiceNote } from '../workspace/workspace.model';
 
 /**
@@ -68,6 +69,7 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   // One document per shop: its photos, versions, reviews and rework requests are embedded, so this one line removes them all.
   { name: 'Recce submissions', model: RecceSubmission, field: 'project' },
   { name: 'Recce thread read markers', model: RecceThreadRead, field: 'project' },
+  { name: 'Boards sent to BOM Studio', model: BomBridgeSend, field: 'project' },
   { name: 'Notifications', model: Notification, field: 'project' },
   { name: 'Audit history', model: AuditLog, field: 'project' },
 ];

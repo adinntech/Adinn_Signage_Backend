@@ -11,6 +11,10 @@ export const ROLES = [
   // In-house recce amount approval (2026-12-09): Operation Head approves every allocation; CMD approves in-house amounts above the limit.
   'OPERATION_HEAD',
   'CMD',
+  // BOM Studio (2026-12-18): fabrication BOM workflow. Separate from the Recce roles; they see no Recce data.
+  'BOM_ADMIN',
+  'BOM_OPERATIONS',
+  'BOM_INVENTORY',
 ] as const;
 export type Role = (typeof ROLES)[number];
 
@@ -62,6 +66,10 @@ export const PERMISSIONS = [
   'inhouse:policy',
   'inhouse:approve-head',
   'inhouse:approve-cmd',
+  // BOM Studio: Admin (users, overview), Operations (designs the board, submits the BOM), Inventory (issues material, stock, rates).
+  'bom:admin',
+  'bom:design',
+  'bom:inventory',
 ] as const;
 export type Permission = (typeof PERMISSIONS)[number];
 
@@ -84,6 +92,10 @@ export const ROLE_PERMISSIONS: Record<Role, readonly Permission[]> = {
   // Both see every project (read only) and decide only at their own approval stage.
   OPERATION_HEAD: ['dashboard:view', 'projects:read', 'clients:read', 'sites:read', 'reports:read', 'connect:use', 'inhouse:approve-head'],
   CMD: ['dashboard:view', 'projects:read', 'clients:read', 'sites:read', 'reports:read', 'connect:use', 'inhouse:approve-cmd'],
+  // BOM roles: only BOM permissions, no Recce projects, clients or sites.
+  BOM_ADMIN: ['dashboard:view', 'bom:admin'],
+  BOM_OPERATIONS: ['dashboard:view', 'bom:design'],
+  BOM_INVENTORY: ['dashboard:view', 'bom:inventory'],
 };
 
 export const permissionsFor = (role: Role): readonly Permission[] => ROLE_PERMISSIONS[role];
@@ -102,6 +114,9 @@ export const ROLE_HOME: Record<Role, string> = {
   MANAGEMENT: '/admin/dashboard',
   OPERATION_HEAD: '/operation-head/dashboard',
   CMD: '/cmd/dashboard',
+  BOM_ADMIN: '/bom/dashboard',
+  BOM_OPERATIONS: '/bom/dashboard',
+  BOM_INVENTORY: '/bom/dashboard',
 };
 
 
@@ -120,6 +135,9 @@ export const ROLE_PLATFORMS: Record<Role, readonly Platform[]> = {
   MANAGEMENT: ['web'],
   OPERATION_HEAD: ['web'],
   CMD: ['web'],
+  BOM_ADMIN: ['web'],
+  BOM_OPERATIONS: ['web'],
+  BOM_INVENTORY: ['web'],
 };
 
 // Roles a person may pick when self-registering, per app. Management/coordinator accounts are created by an admin.
@@ -131,7 +149,7 @@ export const SELF_REGISTER_ROLES: Record<Platform, readonly Role[]> = {
 };
 
 // The role cards on the sign-in screens. The card a person picks must match the role their account was registered with.
-export const LOGIN_ROLE_KEYS = ['BD', 'CLIENT_SERVICING', 'RECCE', 'VENDOR', 'OPERATIONS', 'ADMIN', 'OPERATION_HEAD', 'CMD'] as const;
+export const LOGIN_ROLE_KEYS = ['BD', 'CLIENT_SERVICING', 'RECCE', 'VENDOR', 'OPERATIONS', 'ADMIN', 'OPERATION_HEAD', 'CMD', 'BOM_ADMIN', 'BOM_OPERATIONS', 'BOM_INVENTORY'] as const;
 export type LoginRoleKey = (typeof LOGIN_ROLE_KEYS)[number];
 export const LOGIN_ROLE_GROUPS: Record<LoginRoleKey, readonly Role[]> = {
   BD: ['BD'],
@@ -142,6 +160,9 @@ export const LOGIN_ROLE_GROUPS: Record<LoginRoleKey, readonly Role[]> = {
   ADMIN: ['SUPER_ADMIN', 'MANAGEMENT'],
   OPERATION_HEAD: ['OPERATION_HEAD'],
   CMD: ['CMD'],
+  BOM_ADMIN: ['BOM_ADMIN'],
+  BOM_OPERATIONS: ['BOM_OPERATIONS'],
+  BOM_INVENTORY: ['BOM_INVENTORY'],
 };
 
 // Numeric user type shown to clients, derived from the role (never stored): 0 Admin, 1 Operations / Recce operations,
@@ -158,5 +179,8 @@ export const USER_TYPE_BY_ROLE: Record<Role, 0 | 1 | 2 | 3 | 4 | null> = {
   FINANCE: null,
   OPERATION_HEAD: 1,
   CMD: 0,
+  BOM_ADMIN: null,
+  BOM_OPERATIONS: null,
+  BOM_INVENTORY: null,
 };
 export const userTypeOf = (role: Role) => USER_TYPE_BY_ROLE[role];

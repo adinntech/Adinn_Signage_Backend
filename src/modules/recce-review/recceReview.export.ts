@@ -106,9 +106,12 @@ export async function collect(actor: Actor, projectId: string) {
     // units (older data) is one unit made of the board's own details.
     const pieces = boards.flatMap((b) => {
       const us = b.units?.length ? b.units : [{ key: '', unitNo: 1 }];
-      return us.map((u, n) => ({ b, u: u as Row, n, many: us.length > 1 }));
+      // Two units that carry the same stored number (older data) are numbered by their place instead, so no label repeats.
+      const nos = us.map((x: Row) => x.unitNo);
+      const repeated = nos.some((x: unknown, i: number) => x != null && nos.indexOf(x) !== i);
+      return us.map((u, n) => ({ b, u: u as Row, n, many: us.length > 1, shownNo: repeated ? n + 1 : ((u as Row).unitNo ?? n + 1) }));
     });
-    const units: ExUnit[] = pieces.map(({ b, u, n, many }) => {
+    const units: ExUnit[] = pieces.map(({ b, u, n, many, shownNo }) => {
       const firstKey = (b.units?.[0] as Row | undefined)?.key ?? '';
       const mine = photos.filter((p) => p.mediaKey === b.key && (!many || (p.unitKey || firstKey) === u.key));
       const mineIds = new Set(mine.map((p) => String(p._id)));
@@ -125,7 +128,7 @@ export async function collect(actor: Actor, projectId: string) {
       const own = many || u.key ? unitAnswers : [];
       const sized = u.width != null || u.height != null ? u : b;
       return {
-        mediaType: b.mediaType || b.name || b.key, unitId: many ? `${boardLabel(b)} · Unit ${u.unitNo ?? n + 1}` : boardLabel(b), side: SIDE(b.sided), quantity: b.quantity ?? 1,
+        mediaType: b.mediaType || b.name || b.key, unitId: many ? `${boardLabel(b)} · Unit ${shownNo}` : boardLabel(b), side: SIDE(b.sided), quantity: b.quantity ?? 1,
         boardKey: b.key, unitKey: u.key ?? '',
         status, version: cur, installationType: human(u.installationType || b.installationType), measurement: sized.width || sized.height ? { width: sized.width ?? null, height: sized.height ?? null, unit: sized.unit ?? b.unit ?? 'FT' } : null,
         answers: own.length ? own : boardAnswers,

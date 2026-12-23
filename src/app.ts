@@ -27,6 +27,7 @@ import { expenseRouter } from './modules/expenses/expense.routes';
 import { recceCostRouter } from './modules/recce-cost/recceCost.routes';
 import { vendorRouter } from './modules/vendors/vendor.routes';
 import { vendorJobsRouter } from './modules/vendor-jobs/vendorJobs.routes';
+import { bomLinkRouter } from './modules/bom-link/bomLink.routes';
 import { recceFieldRouter, recceReviewRouter } from './modules/recce-review/recceReview.routes';
 import { requestLog } from './common/requestLog';
 import { allocationRouter } from './modules/allocation/allocation.routes';
@@ -105,6 +106,7 @@ export function createApp() {
   app.use('/api/v1/vendors', vendorRouter);
   app.use('/api/v1/vendor', vendorJobsRouter);
   app.use('/api/v1/recce', requestLog('recce'), recceFieldRouter);
+  app.use('/api/v1/bom-link', bomLinkRouter);
   app.use('/api/v1/recce-review', requestLog('recce-review'), recceReviewRouter);
   app.use('/api/v1', allocationRouter);
   app.use('/api/v1', fileRouter);

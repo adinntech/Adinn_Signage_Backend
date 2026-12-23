@@ -7,6 +7,7 @@ import * as c from './auth.controller';
 const loginLimiter = rateLimit({
   windowMs: 15 * 60_000,
   limit: env.NODE_ENV === 'test' ? 1000 : 20,
+  skip: () => !env.loginLockoutOn, // LOGIN_LOCKOUT=off (local testing)
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: { code: 'RATE_LIMITED', message: 'Too many attempts, try later' } },
@@ -16,6 +17,7 @@ const loginLimiter = rateLimit({
 const sensitiveLimiter = rateLimit({
   windowMs: 15 * 60_000,
   limit: env.NODE_ENV === 'test' ? 1000 : 10,
+  skip: () => !env.loginLockoutOn, // LOGIN_LOCKOUT=off (local testing)
   standardHeaders: true,
   legacyHeaders: false,
   message: { success: false, error: { code: 'RATE_LIMITED', message: 'Too many attempts, try later' } },

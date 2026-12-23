@@ -97,7 +97,7 @@ async function findVendorLoginByNumber(input: LoginInput) {
 export async function login(input: LoginInput, meta: ClientMeta) {
   const byNumber = await findVendorLoginByNumber(input);
   const user = byNumber ? byNumber.user : await findByIdentifier(input.identifier).select('+passwordHash +mpinHash');
-  if (user?.lockedUntil && user.lockedUntil > new Date()) {
+  if (env.loginLockoutOn && user?.lockedUntil && user.lockedUntil > new Date()) {
     throw new AppError(429, 'ACCOUNT_LOCKED', `Too many failed attempts. Try again in ${LOCK_MINUTES} minutes or ask an admin to reset your MPIN.`);
   }
 
@@ -108,7 +108,7 @@ export async function login(input: LoginInput, meta: ClientMeta) {
   const valid = await bcrypt.compare(supplied ?? '', stored ?? DUMMY_HASH);
 
   if (!user || !valid) {
-    if (user) {
+    if (user && env.loginLockoutOn) {
       user.failedLogins = (user.failedLogins ?? 0) + 1;
       if (user.failedLogins >= MAX_FAILED_LOGINS) {
         user.lockedUntil = new Date(Date.now() + LOCK_MINUTES * 60_000);
