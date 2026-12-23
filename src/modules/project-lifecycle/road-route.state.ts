@@ -14,6 +14,9 @@ import { emitRouteJob, emitRouteState } from './tracking.bus';
 /** GOOGLE needs the server key; MOCK (local testing, refused in production) needs none and never calls the network. */
 export const roadRouteOn = () => env.TRACKING_ROAD_ROUTE === 'MOCK' || (env.TRACKING_ROAD_ROUTE === 'GOOGLE' && !!env.GOOGLE_MAPS_API_KEY);
 /** Batch metadata is recorded when the road service is on, or when the route-job queue is switched on by itself (no provider calls). */
+/** Non-secret reason why road routes are off (null when on). Never contains the key. */
+export const roadDisabledReason = (): 'PROVIDER_OFF' | 'API_KEY_MISSING' | null =>
+  roadRouteOn() ? null : env.TRACKING_ROAD_ROUTE === 'GOOGLE' ? 'API_KEY_MISSING' : 'PROVIDER_OFF';
 export const routeJobsOn = () => roadRouteOn() || env.TRACKING_ROUTE_JOBS === 'true';
 const oid = (id: string) => new Types.ObjectId(id);
 /** A VIEW build still PENDING after this long was interrupted (process restart): shown as FAILED / INTERRUPTED, never as running. */

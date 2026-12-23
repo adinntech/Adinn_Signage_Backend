@@ -65,7 +65,7 @@ function gpsHealth(s: { startedAt: Date; endedAt?: Date | null; tracking?: unkno
 }
 import { buildRoadRoute, confirmationOf, dayKeyIST, endpointHash, LOAD_MAX_REQUESTS, pairId, PERMANENT_UNCERTAIN, planSummary, ROAD_GAP_MS, ROAD_MODE, roadProviderName, roadUsageShared, supportsRoad, travelPairRule, type PairPlan, type RoadPoint, type RoadSegment } from './road-route';
 import { RoadSegmentOutcome } from './road-route.outcome.model';
-import { eligibleRoutePoints, onSessionEndedRoute, roadRouteOn, routeJobsOn, routeStateOf, trackedRoadBuild } from './road-route.state';
+import { eligibleRoutePoints, onSessionEndedRoute, roadDisabledReason, roadRouteOn, routeJobsOn, routeStateOf, trackedRoadBuild } from './road-route.state';
 import { RoadRouteRequest } from './road-route.model';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
@@ -341,7 +341,7 @@ async function roadInputs(s: Awaited<ReturnType<typeof sessionOf>>) {
  */
 export async function sessionRoadPlan(actor: Actor, projectId: string, sessionId: string, day: string | null = null) {
   const s = await sessionOf(actor, projectId, sessionId);
-  if (roadOff()) return { sessionId: String(s._id), day, enabled: false, eligible: 0, notBike: 0, stationary: 0, gaps: 0, windows: 0, buildCap: env.TRACKING_ROAD_ROUTE_MAX_REQUESTS, capped: 0, remainingToday: 0, upperBound: 0 };
+  if (roadOff()) return { sessionId: String(s._id), day, enabled: false, disabledReason: roadDisabledReason(), eligible: 0, notBike: 0, stationary: 0, gaps: 0, windows: 0, buildCap: env.TRACKING_ROAD_ROUTE_MAX_REQUESTS, capped: 0, remainingToday: 0, upperBound: 0 };
   const { pts, rule } = await roadInputs(s);
   return { sessionId: String(s._id), day, enabled: true, ...planSummary(pts, rule, day, await roadUsageShared()) };
 }
@@ -786,7 +786,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
     filters: { personId: q.personId ?? null, type: q.type ?? null, status: q.status ?? null, from: from ?? null, to: to ?? null },
     generatedAt: now,
     // Additive (Phase 3d): which route features the server runs (paid road calls stay OFF unless configured).
-    routing: { roadRouteEnabled: roadRouteOn(), routeJobsEnabled: jobsOn, roadProvider: roadRouteOn() ? roadProviderName() : null, confirmBuffer: env.TRACKING_ROAD_CONFIRM_BUFFER },
+    routing: { roadRouteEnabled: roadRouteOn(), routeJobsEnabled: jobsOn, roadProvider: roadRouteOn() ? roadProviderName() : null, roadDisabledReason: roadDisabledReason(), confirmBuffer: env.TRACKING_ROAD_CONFIRM_BUFFER },
     totals: {
       sessions: items.length, persons: new Set(items.map((i) => `${i.person.id}:${i.person.type}`)).size,
       // Person-session time added together (two people working one hour = 2 h); not the elapsed project time.
