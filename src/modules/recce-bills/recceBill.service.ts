@@ -46,8 +46,10 @@ export const editMeta = z.object({
   keepFiles: z.array(objectId).max(MAX_FILES_PER_BILL).default([]),
   keepVoice: z.array(objectId).max(MAX_VOICE_PER_BILL).default([]),
 });
-export const reviewBody = z.object({ expectedVersion: z.number().int().min(1) });
-export const rejectBody = reviewBody.extend({ reason: z.string().trim().min(5, 'Enter the reason (at least 5 characters)').max(500) });
+const versionOnly = z.object({ expectedVersion: z.number().int().min(1) });
+/** 2026-12-24: amount = part approval (the amount to approve, at most the claimed amount; reason required when it changes). */
+export const reviewBody = versionOnly.extend({ amount: billAmount.optional(), reason: z.string().trim().max(500).optional() });
+export const rejectBody = versionOnly.extend({ reason: z.string().trim().min(5, 'Enter the reason (at least 5 characters)').max(500) });
 export const reviewListQuery = z.object({
   projectId: objectId,
   // 2026-12-16: TO_VERIFY / VERIFIED (with Operations), WITH_HEAD, WITH_CMD, REJECTED_ABOVE (by the Head or CMD).
@@ -144,6 +146,9 @@ function present(b: BillLean, names: Map<string, { name: string; role: string }>
     resubmitted: b.status === 'PENDING' && lastEvent?.action === 'RESUBMITTED',
     currentVersion: b.currentVersion,
     amount: toRupees(b.amountPaise),
+    // 2026-12-24 part approval: what the person claimed and the rejected part (null = nothing cut).
+    claimedAmount: (b as { claimedPaise?: number }).claimedPaise != null ? toRupees((b as { claimedPaise?: number }).claimedPaise!) : null,
+    cutAmount: (b as { claimedPaise?: number }).claimedPaise != null ? toRupees((b as { claimedPaise?: number }).claimedPaise! - b.amountPaise) : null,
     description: cur.description ?? '',
     files: (cur.files ?? []).map(fileView),
     voice: (cur.voice ?? []).map(fileView),
@@ -152,7 +157,7 @@ function present(b: BillLean, names: Map<string, { name: string; role: string }>
     updatedAt: b.updatedAt,
     // 2026-12-15: whose turn a pending bill is; it can be changed only before Operations approved it.
     stage: (b.status === 'PENDING' ? ((b as { stage?: string }).stage ?? 'OPS') : null) as 'OPS' | 'HEAD' | 'CMD' | null,
-    editable: b.status === 'REJECTED' || (b.status === 'PENDING' && ((b as { stage?: string }).stage ?? 'OPS') === 'OPS'),
+    editable: b.status === 'REJECTED' || (b.status === 'PENDING' && ((b as { stage?: string }).stage ?? 'OPS') === 'OPS' && (b as { claimedPaise?: number }).claimedPaise == null),
     verified: !!(b as { opsVerifiedAt?: Date }).opsVerifiedAt && b.status === 'PENDING' && ((b as { stage?: string }).stage ?? 'OPS') === 'OPS',
     step: stepOf(b),
     opsApproval: (b as { opsApprovedAt?: Date }).opsApprovedAt ? { by: n((b as { opsApprovedBy?: unknown }).opsApprovedBy), at: (b as { opsApprovedAt?: Date }).opsApprovedAt! } : null,
@@ -162,7 +167,7 @@ function present(b: BillLean, names: Map<string, { name: string; role: string }>
     settledAt: b.settledAt ?? null,
     settlementRef: b.settlementRef ?? null,
     versions: b.versions.map((v) => ({ version: v.version, amount: toRupees(v.amountPaise), description: v.description ?? '', files: (v.files ?? []).map(fileView), voice: (v.voice ?? []).map(fileView), submittedAt: v.submittedAt })),
-    events: b.events.map((e) => ({ at: e.at, action: e.action, version: e.version ?? null, amount: e.amountPaise != null ? toRupees(e.amountPaise) : null, reason: e.reason ?? null, by: n(e.by) })),
+    events: b.events.map((e) => ({ at: e.at, action: e.action, version: e.version ?? null, amount: e.amountPaise != null ? toRupees(e.amountPaise) : null, fromAmount: (e as { fromPaise?: number }).fromPaise != null ? toRupees((e as { fromPaise?: number }).fromPaise!) : null, reason: e.reason ?? null, by: n(e.by) })),
   };
 }
 
@@ -190,10 +195,16 @@ function overview(bills: BillLean[]) {
   const by = (s: RecceBillStatus[]) => bills.filter((b) => s.includes(b.status as RecceBillStatus));
   const sum = (l: BillLean[]) => toRupees(l.reduce((n, b) => n + b.amountPaise, 0));
   const open = by(['PENDING', 'SETTLING']);
+  // 2026-12-24 part approval: a rejected bill counts its claimed amount; the cut part of the other bills is rejected too.
+  const claimedOf = (b: BillLean) => (b as { claimedPaise?: number }).claimedPaise ?? b.amountPaise;
+  const cut = bills.filter((b) => b.status !== 'REJECTED' && claimedOf(b) > b.amountPaise);
+  const cutPaise = cut.reduce((n, b) => n + claimedOf(b) - b.amountPaise, 0);
+  const rejectedPaise = by(['REJECTED']).reduce((n, b) => n + claimedOf(b), 0);
   return {
     total: { count: bills.length, amount: sum(bills) },
     pending: { count: open.length, amount: sum(open) },
-    rejected: { count: by(['REJECTED']).length, amount: sum(by(['REJECTED'])) },
+    // 2026-12-24: a part-cut bill counts as one rejected bill too ("1 bill · ₹100").
+    rejected: { count: by(['REJECTED']).length + cut.length, amount: toRupees(rejectedPaise + cutPaise), partCut: { count: cut.length, amount: toRupees(cutPaise) } },
     settled: { count: by(['SETTLED']).length, amount: sum(by(['SETTLED'])) },
     // Approved by Recce Operations (approve = settle): settled plus the short SETTLING step, each bill once, its current version only.
     approved: { count: by(['SETTLING', 'SETTLED']).length, amount: sum(by(['SETTLING', 'SETTLED'])) },
@@ -307,6 +318,8 @@ export async function editBill(actor: Actor, projectId: string, billId: string, 
   await assertNotCancelled(projectId);
   if (b.status !== 'PENDING' && b.status !== 'REJECTED') throw AppError.conflict('A settled bill cannot be changed');
   if (b.status === 'PENDING' && (b.stage ?? 'OPS') !== 'OPS') throw AppError.conflict('This bill is already approved by Operations and is with the Operation Head / CMD. It cannot be changed now');
+  // 2026-12-24: once a reviewer cut the amount (part approval) the person cannot change the pending bill.
+  if (b.status === 'PENDING' && b.claimedPaise != null) throw AppError.conflict('Operations changed the amount of this bill (part approval). It cannot be changed now');
   if (b.currentVersion !== meta.expectedVersion) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
   const stray = uploads.find((u) => u.fieldname !== 'file' && u.fieldname !== 'voice');
   if (stray) throw AppError.badRequest(`Unexpected file field ${stray.fieldname}`);
@@ -329,7 +342,7 @@ export async function editBill(actor: Actor, projectId: string, billId: string, 
     { _id: b._id, rev: b.rev, currentVersion: b.currentVersion, status: { $in: ['PENDING', 'REJECTED'] } },
     {
       $set: { status: 'PENDING', stage: 'OPS', currentVersion: version, amountPaise: paise },
-      $unset: { rejectedBy: 1, rejectedAt: 1, rejectionReason: 1, rejectedVersion: 1, rejectedStage: 1, opsVerifiedBy: 1, opsVerifiedAt: 1, opsApprovedBy: 1, opsApprovedAt: 1, headApprovedBy: 1, headApprovedAt: 1 },
+      $unset: { claimedPaise: 1, rejectedBy: 1, rejectedAt: 1, rejectionReason: 1, rejectedVersion: 1, rejectedStage: 1, opsVerifiedBy: 1, opsVerifiedAt: 1, opsApprovedBy: 1, opsApprovedAt: 1, headApprovedBy: 1, headApprovedAt: 1 },
       $inc: { rev: 1 },
       $push: {
         versions: { version, amountPaise: paise, description: meta.description, files: [...keepFiles, ...stored.files], voice: [...keepVoice, ...stored.voice], submittedAt: now, submittedBy: actor.id },
@@ -435,12 +448,45 @@ export async function reviewBillFile(actor: Actor, billId: string, fileId: strin
 export async function approveBill(actor: Actor, billId: string, body: z.infer<typeof reviewBody>) {
   const b = await reviewerBill(actor, billId);
   // 2026-12-16: Operations verifies the bill here; "Move to Operation Head" sends the verified bills together.
-  return verifyOne(actor, b, body.expectedVersion);
+  return verifyOne(actor, b, body.expectedVersion, body.amount, body.reason);
 }
 
-async function verifyOne(actor: Actor, b: InstanceType<typeof RecceBill>, expectedVersion: number) {
+/**
+ * 2026-12-24 part approval: Operations / Operation Head / CMD set the amount to approve, from ₹0.01 up to what the person claimed for
+ * this version (a later step may raise it back), with a reason. The rest counts as rejected. Settle / overflow use the new amount.
+ */
+async function setAmount(actor: Actor, b: InstanceType<typeof RecceBill>, stage: BillStage, amount: number | undefined, reason: string | undefined) {
+  if (amount == null) return b;
+  const paise = toPaise(amount);
+  if (paise === b.amountPaise) return b;
+  const claimed = b.claimedPaise ?? b.amountPaise;
+  if (paise > claimed) throw AppError.badRequest(`The approved amount cannot be more than the claimed ₹${toRupees(claimed)}`);
+  if ((reason?.trim().length ?? 0) < 5) throw AppError.badRequest('Enter the reason for the amount change (at least 5 characters)');
+  const now = new Date();
+  const res = await RecceBill.updateOne(
+    { _id: b._id, rev: b.rev, status: 'PENDING', currentVersion: b.currentVersion },
+    {
+      ...(paise === claimed ? { $set: { amountPaise: paise }, $unset: { claimedPaise: 1 } } : { $set: { amountPaise: paise, claimedPaise: claimed } }),
+      $inc: { rev: 1 },
+      $push: { events: { at: now, by: actor.id, action: `AMOUNT_CHANGED_${stage}`, version: b.currentVersion, amountPaise: paise, fromPaise: b.amountPaise, reason: reason!.trim() } },
+    },
+  );
+  if (!res.modifiedCount) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
+  const who = stage === 'OPS' ? 'Operations' : stage === 'HEAD' ? 'the Operation Head' : 'CMD';
+  await recordAudit({ actor, action: 'RECCE_BILL_AMOUNT_CHANGE', entity: 'RecceBill', entityId: b._id, project: String(b.project), reason: `${b.billNo} v${b.currentVersion} (${stage}) ₹${toRupees(b.amountPaise)} → ₹${toRupees(paise)}: ${reason!.trim()}` });
+  const p = await Project.findById(b.project).select('code').lean();
+  void notify({
+    recipients: [String(b.user)], kind: 'COST_APPROVAL', title: 'Bill amount changed',
+    body: `${b.billNo}: ${who} set the amount to approve ₹${toRupees(paise)} of the claimed ₹${toRupees(claimed)}${claimed > paise ? ` (₹${toRupees(claimed - paise)} rejected)` : ''}: ${reason!.trim()}`,
+    project: p ? { _id: p._id, code: p.code } : undefined, actorId: actor.id, dedupe: (r) => `recce-bill-amount:${b._id}:${b.rev}:${r}`,
+  });
+  return (await RecceBill.findById(b._id))!;
+}
+
+async function verifyOne(actor: Actor, b: InstanceType<typeof RecceBill>, expectedVersion: number, amount?: number, reason?: string) {
   if (b.status !== 'PENDING' || (b.stage ?? 'OPS') !== 'OPS') throw AppError.conflict(b.status === 'PENDING' ? 'This bill is already with the Operation Head / CMD' : b.status === 'REJECTED' ? 'This bill is rejected' : 'This bill is already settled');
   if (b.currentVersion !== expectedVersion) throw AppError.conflict('The bill was changed after you opened it. Review the new version');
+  b = await setAmount(actor, b, 'OPS', amount, reason);
   if (b.opsVerifiedAt) return reviewOne(b._id);
   const now = new Date();
   const res = await RecceBill.updateOne(
@@ -503,9 +549,10 @@ export async function moveToHead(actor: Actor, body: z.infer<typeof moveBody>) {
 
 
 /** One approval step: OPS -> HEAD, HEAD -> CMD. */
-async function passBill(actor: Actor, b: InstanceType<typeof RecceBill>, stage: 'OPS' | 'HEAD', expectedVersion: number) {
+async function passBill(actor: Actor, b: InstanceType<typeof RecceBill>, stage: 'OPS' | 'HEAD', expectedVersion: number, amount?: number, reason?: string) {
   if (b.status !== 'PENDING' || (b.stage ?? 'OPS') !== stage) throw AppError.conflict(b.status === 'PENDING' ? 'This bill is not waiting for you' : b.status === 'REJECTED' ? 'This bill is rejected' : 'This bill is already settled');
   if (b.currentVersion !== expectedVersion) throw AppError.conflict('The bill was changed after you opened it. Review the new version');
+  b = await setAmount(actor, b, stage, amount, reason);
   const now = new Date();
   const next = stage === 'OPS' ? 'HEAD' : 'CMD';
   const res = await RecceBill.updateOne(
@@ -531,6 +578,7 @@ async function settleBill(actor: Actor, b: InstanceType<typeof RecceBill>, body:
   if (b.status !== 'PENDING') throw AppError.conflict('Only a bill waiting for review can be approved');
   if (b.stage !== 'CMD') throw AppError.conflict('This bill is not waiting for CMD');
   if (b.currentVersion !== body.expectedVersion) throw AppError.conflict('The bill was changed after you opened it. Review the new version');
+  b = await setAmount(actor, b, 'CMD', body.amount, body.reason);
   const lock = await RecceBill.updateOne({ _id: b._id, rev: b.rev, status: 'PENDING', stage: 'CMD', currentVersion: body.expectedVersion }, { $set: { status: 'SETTLING' }, $inc: { rev: 1 } });
   if (!lock.modifiedCount) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
   const ref = `${b.billNo}-v${b.currentVersion}`;
@@ -561,7 +609,7 @@ async function settleBill(actor: Actor, b: InstanceType<typeof RecceBill>, body:
   const p = await Project.findById(b.project).select('code').lean();
   void notify({
     recipients: [String(b.user)], kind: 'COST_APPROVAL', title: 'Bill approved',
-    body: `${b.billNo} (₹${toRupees(b.amountPaise)}) was approved and settled${extra ? ` (${extra})` : ''}.`, project: p ? { _id: p._id, code: p.code } : undefined, actorId: actor.id,
+    body: `${b.billNo} (₹${toRupees(b.amountPaise)}${b.claimedPaise != null && b.claimedPaise > b.amountPaise ? ` of the claimed ₹${toRupees(b.claimedPaise)}, ₹${toRupees(b.claimedPaise - b.amountPaise)} rejected` : ''}) was approved and settled${extra ? ` (${extra})` : ''}.`, project: p ? { _id: p._id, code: p.code } : undefined, actorId: actor.id,
     dedupe: (r) => `recce-bill-settled:${b._id}:${r}`,
   });
   return reviewOne(b._id);
@@ -611,7 +659,7 @@ export const approverListQuery = z.object({
   projectId: objectId.optional(),
   userId: objectId.optional(),
 });
-export const approverDecision = z.object({ expectedVersion: z.number().int().min(1), decision: z.enum(['APPROVE', 'REJECT']), reason: z.string().trim().max(500).optional() })
+export const approverDecision = z.object({ expectedVersion: z.number().int().min(1), decision: z.enum(['APPROVE', 'REJECT']), reason: z.string().trim().max(500).optional(), amount: billAmount.optional() })
   .refine((v) => v.decision !== 'REJECT' || (v.reason?.length ?? 0) >= 5, { path: ['reason'], message: 'Enter the reason (at least 5 characters)' });
 export const approverBulk = z.object({ items: z.array(z.object({ id: objectId, expectedVersion: z.number().int().min(1) })).min(1).max(200) });
 
@@ -691,7 +739,8 @@ async function approverBill(billId: string) {
 export async function approverDecide(actor: Actor, stage: 'HEAD' | 'CMD', billId: string, body: z.infer<typeof approverDecision>) {
   const b = await approverBill(billId);
   if (body.decision === 'REJECT') return refuseBill(actor, b, stage, { expectedVersion: body.expectedVersion, reason: body.reason! });
-  return stage === 'HEAD' ? passBill(actor, b, 'HEAD', body.expectedVersion) : settleBill(actor, b, { expectedVersion: body.expectedVersion });
+  // 2026-12-24: amount = part approval (reason required when it changes).
+  return stage === 'HEAD' ? passBill(actor, b, 'HEAD', body.expectedVersion, body.amount, body.reason) : settleBill(actor, b, { expectedVersion: body.expectedVersion, amount: body.amount, reason: body.reason });
 }
 
 export async function approverBulkApprove(actor: Actor, stage: 'HEAD' | 'CMD', body: z.infer<typeof approverBulk>) {

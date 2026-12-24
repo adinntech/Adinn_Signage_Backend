@@ -32,14 +32,33 @@ async function unadjusted(filter: Record<string, unknown>) {
   // 2026-12-20: only what is still to take off (a bill may be partly taken off an earlier release).
   for (const r of rows) m.set(key(r.project, r.user), (m.get(key(r.project, r.user)) ?? 0) + Math.max(0, r.adjustPaise - (r.adjustDonePaise ?? 0)));
   // 2026-12-24 (Stage E): CMD-approved petrol paid from the pending release counts the same way.
-  for (const r of await petrolAdjustOpen(filter)) m.set(key(r.project, r.user), (m.get(key(r.project, r.user)) ?? 0) + Math.max(0, r.approval.adjustPaise - (r.approval.adjustDonePaise ?? 0)));
+  for (const p of await petrolPays(filter)) if (p.adjust > 0 && !p.adjustedAt) m.set(key(p.project, p.user), (m.get(key(p.project, p.user)) ?? 0) + Math.max(0, p.adjust - p.adjustDone));
   return m;
 }
 
-/** 2026-12-24: CMD-approved petrol claims with a pending-release part not settled yet. */
-function petrolAdjustOpen(filter: Record<string, unknown>) {
-  return TravelRecord.find({ ...filter, 'approval.stage': 'APPROVED', 'approval.adjustPaise': { $gt: 0 }, 'approval.adjustedAt': null }).select('project user approval').lean<Row[]>();
+/** One CMD-approved petrol batch and how it is paid (paise). batchId null = an older approval kept in approval.* (no batches). */
+interface PetrolPay { recordId: Types.ObjectId; batchId: Types.ObjectId | null; no: number; project: Types.ObjectId; user: Types.ObjectId; approved: number; within: number; adjust: number; adjustDone: number; adjustedAt: Date | null; pay: number; paidAt: Date | null; cmdAt: Date | null }
+
+/** 2026-12-24 batches: every CMD-approved petrol batch of the filter (older approvals without batches too), oldest first. */
+async function petrolPays(filter: Record<string, unknown>): Promise<PetrolPay[]> {
+  const recs = await TravelRecord.find({ ...filter, $or: [{ 'batches.0': { $exists: true } }, { 'approval.stage': 'APPROVED' }] }).select('project user review approval batches').lean<Row[]>();
+  const out: PetrolPay[] = [];
+  for (const r of recs) {
+    const base = { recordId: r._id, project: r.project, user: r.user };
+    if (r.batches?.length) {
+      for (const b of r.batches) out.push({ ...base, batchId: b._id, no: b.no, approved: b.approvedPaise ?? 0, within: b.withinPaise ?? 0, adjust: b.adjustPaise ?? 0, adjustDone: b.adjustDonePaise ?? 0, adjustedAt: b.adjustedAt ?? null, pay: b.payPaise ?? 0, paidAt: b.paidAt ?? null, cmdAt: b.cmdAt ?? null });
+    } else if (r.approval?.stage === 'APPROVED') {
+      const a = r.approval;
+      out.push({ ...base, batchId: null, no: 1, approved: r.review?.verifiedAmountPaise ?? 0, within: a.withinPaise ?? 0, adjust: a.adjustPaise ?? 0, adjustDone: a.adjustDonePaise ?? 0, adjustedAt: a.adjustedAt ?? null, pay: a.payPaise ?? 0, paidAt: a.paidAt ?? null, cmdAt: a.cmdAt ?? null });
+    }
+  }
+  return out.sort((x, y) => (x.cmdAt?.getTime() ?? 0) - (y.cmdAt?.getTime() ?? 0));
 }
+/** Where a petrol batch is updated: the batch element, or approval.* for an older approval. */
+const petrolPath = (p: PetrolPay, field: string) => (p.batchId ? `batches.$.${field}` : `approval.${field}`);
+const petrolWhere = (p: PetrolPay, extra: Record<string, unknown>) => (p.batchId
+  ? { _id: p.recordId, batches: { $elemMatch: { _id: p.batchId, ...extra } } }
+  : { _id: p.recordId, ...Object.fromEntries(Object.entries(extra).map(([k, v]) => [`approval.${k}`, v])) });
 
 /** Released cash still free and allocation not released yet (less the approved adjustments), per project#user (paise). */
 async function states(filter: Record<string, unknown>) {
@@ -127,10 +146,9 @@ export async function overflowMoney(projectId: string, userId?: string) {
   }
   // 2026-12-24 (Stage E): CMD-approved petrol (from the pending release / above the allocation) in the same totals, and on its own.
   const petrol = { adjust: 0, pay: 0, paid: 0, within: 0 };
-  for (const r of await TravelRecord.find({ ...filter, 'approval.stage': 'APPROVED' }).select('approval').lean<Row[]>()) {
-    const a = r.approval ?? {};
-    const adj = toRupees(a.adjustPaise ?? 0), pay = toRupees(a.payPaise ?? 0);
-    petrol.within += toRupees(a.withinPaise ?? 0); petrol.adjust += adj; petrol.pay += pay;
+  for (const a of await petrolPays(filter)) {
+    const adj = toRupees(a.adjust), pay = toRupees(a.pay);
+    petrol.within += toRupees(a.within); petrol.adjust += adj; petrol.pay += pay;
     if (adj) { t.count += 1; if (a.adjustedAt) t.adjusted += adj; else t.adjustPending += adj; }
     if (pay) { if (!adj) t.count += 1; if (a.paidAt) { t.paid += pay; petrol.paid += pay; } else t.payApproved += pay; }
   }
@@ -204,23 +222,22 @@ export async function settleAdjustments(userId: string, projectId: string, maxPa
     }
   }
   // 2026-12-24 (Stage E): then the CMD-approved petrol paid from the pending release, oldest first.
-  const petrol = await TravelRecord.find({ user: userId, project: projectId, 'approval.stage': 'APPROVED', 'approval.adjustPaise': { $gt: 0 }, 'approval.adjustedAt': null }).sort({ 'approval.cmdAt': 1, _id: 1 });
-  for (const r of petrol) {
+  // 2026-12-24 batches: each approved batch on its own.
+  const petrol = (await petrolPays({ user: new Types.ObjectId(userId), project: new Types.ObjectId(projectId) })).filter((p) => p.adjust > 0 && !p.adjustedAt);
+  for (const p of petrol) {
     if (done >= maxPaise) break;
-    const total = (r.get('approval.adjustPaise') as number) ?? 0;
-    const before = (r.get('approval.adjustDonePaise') as number | undefined) ?? 0;
-    const paise = Math.min(total - before, maxPaise - done);
+    const paise = Math.min(p.adjust - p.adjustDone, maxPaise - done);
     if (paise <= 0) continue;
     try {
-      const parts = await settleFromBill({ userId, projectId, paise, ref: `PETROL-${String(r._id)}-adjust${before ? `-${before}` : ''}`, actor });
+      const parts = await settleFromBill({ userId, projectId, paise, ref: `PETROL-${String(p.recordId)}-b${p.no}-adjust${p.adjustDone ? `-${p.adjustDone}` : ''}`, actor });
       const now = new Date();
       await TravelRecord.updateOne(
-        { _id: r._id, 'approval.adjustedAt': null },
-        { $set: { 'approval.adjustDonePaise': before + paise, ...(before + paise >= total ? { 'approval.adjustedAt': now } : {}) }, $push: { 'approval.settlement': { $each: parts }, history: { $each: [{ at: now, by: new Types.ObjectId(actor.id), role: actor.role, action: 'PETROL_ADJUSTED', amountPaise: paise }], $slice: -300 } }, $inc: { rev: 1 } },
+        petrolWhere(p, { adjustedAt: null }),
+        { $set: { [petrolPath(p, 'adjustDonePaise')]: p.adjustDone + paise, ...(p.adjustDone + paise >= p.adjust ? { [petrolPath(p, 'adjustedAt')]: now } : {}) }, $push: { [petrolPath(p, 'settlement')]: { $each: parts }, history: { $each: [{ at: now, by: new Types.ObjectId(actor.id), role: actor.role, action: 'PETROL_ADJUSTED', amountPaise: paise }], $slice: -300 } }, $inc: { rev: 1 } },
       );
       done += paise;
     } catch (e) {
-      console.error('petrol adjustment failed', { record: String(r._id) }, e);
+      console.error('petrol adjustment failed', { record: String(p.recordId), batch: p.no }, e);
       break;
     }
   }
@@ -235,8 +252,7 @@ export async function overflowPayouts(projectId: string, userId?: string) {
   const filter: Record<string, unknown> = { project: new Types.ObjectId(projectId), ...(userId ? { user: new Types.ObjectId(userId) } : {}) };
   const bills = await RecceBill.find({ ...filter, status: 'SETTLED', payPaise: { $gt: 0 }, paidAt: null }).sort({ approvedAt: 1, _id: 1 }).select('user billNo amountPaise payPaise approvedAt').lean<Row[]>();
   // 2026-12-24 (Stage E): CMD-approved petrol above the allocation, shown as one more line of the person.
-  const petrol = await TravelRecord.find({ ...filter, 'approval.stage': 'APPROVED', 'approval.payPaise': { $gt: 0 }, 'approval.paidAt': null }).select('user review approval').lean<Row[]>();
-  for (const r of petrol) bills.push({ _id: r._id, user: r.user, billNo: 'Petrol claim', amountPaise: r.review?.verifiedAmountPaise ?? r.approval.payPaise, payPaise: r.approval.payPaise, approvedAt: r.approval.cmdAt ?? null, petrol: true });
+  for (const p of (await petrolPays(filter)).filter((x) => x.pay > 0 && !x.paidAt)) bills.push({ _id: p.batchId ?? p.recordId, user: p.user, billNo: p.no > 1 ? `Petrol claim · batch ${p.no}` : 'Petrol claim', amountPaise: p.approved || p.pay, payPaise: p.pay, approvedAt: p.cmdAt, petrol: true });
   if (!bills.length) return [];
   const [st, approved] = await Promise.all([
     states(filter),
@@ -259,18 +275,17 @@ export async function overflowPayouts(projectId: string, userId?: string) {
 /** 2026-12-20: Operations release the CMD-approved overflow of one person: each bill is marked paid. Accounts mail: content to come. */
 export async function releaseOverflow(projectId: string, userId: string, actor: Actor) {
   const bills = await RecceBill.find({ project: projectId, user: userId, status: 'SETTLED', payPaise: { $gt: 0 }, paidAt: null }).select('billNo payPaise');
-  const petrol = await TravelRecord.find({ project: projectId, user: userId, 'approval.stage': 'APPROVED', 'approval.payPaise': { $gt: 0 }, 'approval.paidAt': null }).select('approval');
+  const petrol = (await petrolPays({ project: new Types.ObjectId(projectId), user: new Types.ObjectId(userId) })).filter((x) => x.pay > 0 && !x.paidAt);
   if (!bills.length && !petrol.length) throw AppError.conflict('No approved overflow is waiting for this person');
   const now = new Date();
   let paise = 0; const released: string[] = [];
   // 2026-12-24 (Stage E): the petrol overflow is released with the bills.
-  for (const r of petrol) {
-    const pay = r.get('approval.payPaise') as number;
+  for (const p of petrol) {
     const res = await TravelRecord.updateOne(
-      { _id: r._id, 'approval.paidAt': null },
-      { $set: { 'approval.paidAt': now, 'approval.paidBy': new Types.ObjectId(actor.id) }, $push: { history: { $each: [{ at: now, by: new Types.ObjectId(actor.id), role: actor.role, action: 'PETROL_OVERFLOW_PAID', amountPaise: pay }], $slice: -300 } }, $inc: { rev: 1 } },
+      petrolWhere(p, { paidAt: null }),
+      { $set: { [petrolPath(p, 'paidAt')]: now, [petrolPath(p, 'paidBy')]: new Types.ObjectId(actor.id) }, $push: { history: { $each: [{ at: now, by: new Types.ObjectId(actor.id), role: actor.role, action: 'PETROL_OVERFLOW_PAID', amountPaise: p.pay }], $slice: -300 } }, $inc: { rev: 1 } },
     );
-    if (res.modifiedCount) { paise += pay; released.push('Petrol claim'); }
+    if (res.modifiedCount) { paise += p.pay; released.push(p.no > 1 ? `Petrol claim · batch ${p.no}` : 'Petrol claim'); }
   }
   for (const b of bills) {
     const res = await RecceBill.updateOne(
@@ -280,6 +295,6 @@ export async function releaseOverflow(projectId: string, userId: string, actor: 
     if (res.modifiedCount) { paise += b.get('payPaise') as number; released.push(b.billNo); }
   }
   if (!released.length) throw AppError.conflict('This overflow was just released');
-  await recordAudit({ actor, action: 'RECCE_OVERFLOW_RELEASE', entity: bills.length ? 'RecceBill' : 'TravelRecord', entityId: (bills[0] ?? petrol[0])!._id, project: projectId, reason: `Overflow ₹${toRupees(paise)} released (${released.join(', ')})` });
+  await recordAudit({ actor, action: 'RECCE_OVERFLOW_RELEASE', entity: bills.length ? 'RecceBill' : 'TravelRecord', entityId: (bills[0]?._id ?? petrol[0]!.recordId), project: projectId, reason: `Overflow ₹${toRupees(paise)} released (${released.join(', ')})` });
   return { released: toRupees(paise), bills: released, mail: { sent: 0, pending: true as const } };
 }

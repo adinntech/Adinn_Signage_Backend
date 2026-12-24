@@ -90,6 +90,8 @@ const historySchema = new Schema(
     reason: String,
     evidenceVersion: Number,
     amountPaise: Number,
+    /** 2026-12-24: AMOUNT_CHANGED_*: the approved amount before the change (amountPaise = after). */
+    fromPaise: Number,
   },
   { _id: false },
 );
@@ -153,6 +155,26 @@ const travelRecordSchema = new Schema(
       paidAt: Date,
       paidBy: { type: Schema.Types.ObjectId, ref: 'User' },
       settlement: { type: [Schema.Types.Mixed], default: undefined },
+    },
+    /**
+     * 2026-12-24 batches: each CMD final approval locks the journeys it covered as one batch and keeps how that batch is paid
+     * (WITHIN from cash / ADJUST from the pending release / PAY above the allocation, released by CMD). Journeys after it make a
+     * new claim (only the journeys no batch covers), verified and approved again. The approval.* money fields above are legacy.
+     */
+    batches: {
+      type: [{
+        no: { type: Number, required: true },
+        journeys: { type: [Schema.Types.ObjectId], default: [] },
+        evidenceVersion: Number,
+        claimedPaise: Number,
+        approvedPaise: Number,
+        headBy: { type: Schema.Types.ObjectId, ref: 'User' }, headAt: Date,
+        cmdBy: { type: Schema.Types.ObjectId, ref: 'User' }, cmdAt: Date,
+        withinPaise: Number, adjustPaise: Number, adjustDonePaise: Number, adjustedAt: Date,
+        payPaise: Number, paidAt: Date, paidBy: { type: Schema.Types.ObjectId, ref: 'User' },
+        settlement: { type: [Schema.Types.Mixed], default: undefined },
+      }],
+      default: undefined,
     },
     history: { type: [historySchema], default: [] },
     rev: { type: Number, default: 0 },
