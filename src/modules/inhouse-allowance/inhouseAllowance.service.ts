@@ -287,7 +287,19 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   // One person: the usual layout. Several: `people` (the PHP template draws a block per person and the grand total).
   // Project block: every line's shops and the whole recce period (not the first person's only).
   const projectBlock = mailData({ rows: people.flatMap((p) => p.rows), total: grand, account: {}, projectCode: project.code, projectName: project.name, shopCount, employee: '', employeeId: null, requestedBy: cmdName }).project;
-  const allowance = groups.length === 1 ? { ...dataOf(groups[0]!), project: projectBlock } : { project: projectBlock, requestedBy: cmdName, total: rupees(grand), people: groups.map(dataOf) };
+  // Part release: the mail shows the approved amount and the release plan (approved / release now / on hold) per person, so the
+  // negative "Less: balance" row (kept in the saved record) is not sent as an allowance line.
+  const holds = new Map<string, number>();
+  for (const p of people) if (p.item.releaseAmount != null && p.item.releaseAmount < p.item.amount) holds.set(String(p.userId), r2((holds.get(String(p.userId)) ?? 0) + p.item.amount - p.item.releaseAmount));
+  const held = r2([...holds.values()].reduce((n, x) => n + x, 0));
+  const mailOf = (p: (typeof people)[number]) => {
+    const hold = holds.get(String(p.userId)) ?? 0;
+    return { ...dataOf({ ...p, rows: p.rows.filter((r) => r.amount >= 0), total: r2(p.total + hold) }), ...(held ? { releaseNowValue: p.total } : {}) };
+  };
+  const release = held ? { release: { releaseNowValue: grand, holdValue: held } } : {};
+  const allowance = groups.length === 1
+    ? { ...mailOf(groups[0]!), project: projectBlock, ...release }
+    : { project: projectBlock, requestedBy: cmdName, total: rupees(r2(grand + held)), totalValue: r2(grand + held), people: groups.map(mailOf), ...release };
   const record = (p: (typeof people)[number], n: number, status: 'SENT' | 'FAILED', error?: string) => ({
     requestId: people.length === 1 ? requestId : `${requestId}-${n + 1}`, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name,
     ...(p.shops != null ? { shopCount: p.shops } : {}), user: p.userId, userName: p.name, ...(p.employeeId ? { employeeId: p.employeeId } : {}),
@@ -410,6 +422,51 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: import('mo
   }
   await InhouseAllowanceRequest.create({ ...base, status: 'SENT', sentAt: new Date(), idempotencyKey: key }).catch((x) => console.error('allowance record failed', x));
   return { sent: 1 };
+}
+
+/**
+ * Excess return mail: released 1,000, approved bills 500 -> the person returns 500. One mail per project with each in-house
+ * person worked out separately and an overall summary. Only approved bills and recorded returns count, so it is refused
+ * while a bill of the project is still waiting.
+ */
+export async function mailExcessReturn(projectId: string, actor: Actor) {
+  const [project, rows, waiting, routing] = await Promise.all([
+    Project.findById(projectId).select('code name').lean(),
+    Suspense.find({ project: projectId, status: { $in: ['ISSUED', 'SETTLED'] } }).lean(),
+    RecceBill.countDocuments({ project: projectId, status: { $in: OPEN_BILL_STATUSES } }),
+    routingOf('INHOUSE_ALLOWANCE'),
+  ]);
+  if (!project) throw AppError.notFound('Project not found');
+  if (waiting) throw AppError.conflict(`${waiting} bill(s) of this project are still waiting for approval. Send the return mail after they are decided`);
+  const sums = new Map<string, { approved: number; released: number; bills: number; returned: number }>();
+  for (const r of rows) {
+    const t = sums.get(String(r.user)) ?? { approved: 0, released: 0, bills: 0, returned: 0 };
+    t.approved += r.amountPaise; t.released += r.issuedPaise; t.bills += r.settledPaise; t.returned += r.returnedPaise;
+    sums.set(String(r.user), t);
+  }
+  const backOf = (t: { released: number; bills: number; returned: number }) => Math.max(0, t.released - t.bills - t.returned);
+  const totalBack = [...sums.values()].reduce((n, t) => n + backOf(t), 0) / 100;
+  if (!totalBack) throw AppError.conflict('Nothing has to be returned on this project');
+  if (!routing.to.length) throw AppError.badRequest('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
+  const users = await User.find({ _id: { $in: [...sums.keys()] } }).select('name employeeId').lean();
+  const userOf = new Map(users.map((u) => [String(u._id), u]));
+  const people = [...sums].map(([id, t]) => ({
+    employee: { name: userOf.get(id)?.name ?? 'Person', employeeId: userOf.get(id)?.employeeId ?? '' },
+    approvedValue: t.approved / 100, releasedValue: t.released / 100, billsValue: t.bills / 100, returnedValue: t.returned / 100,
+  }));
+  const requestId = await newRequestId('INHOUSE_ALLOWANCE');
+  try {
+    await postSignageMail({
+      mailtype: 'allowance_balance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}),
+      subject: `Action Required - Inhouse Allowance Excess Amount Return - ${project.code} - ${requestId}`.slice(0, 200),
+      requestId, requestDate: new Date().toISOString(), source: 'Recce Operations', ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
+      settlement: { kind: 'recover', project: { code: project.code, name: project.name }, people }, attachments: [],
+    });
+  } catch (e) {
+    throw new AppError(502, 'MAIL_FAILED', `The return mail could not be sent: ${e instanceof Error ? e.message.slice(0, 300) : 'Sending failed'}`);
+  }
+  await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: projectId, project: projectId, reason: `Excess return mail ${requestId} sent for ${project.code}: ${rupees(totalBack)} to be returned`, changes: [] });
+  return { requestId, totalToReturn: totalBack, people: people.length };
 }
 
 /** Same, never throwing: the approval is already saved. */

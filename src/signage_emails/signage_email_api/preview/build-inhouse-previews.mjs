@@ -100,14 +100,14 @@ const balanceMail = (file, s) => {
   const cfg = kind === 'extra'
     ? { title: 'Inhouse Allowance - Extra Amount Approval', sub: 'The verified bills are above the amount approved by CMD. Please approve the extra amount.', type: 'Extra Amount', label: 'Extra Amount Requested', head: extra, bg: '#fff7e6', bd: '#f5d9a3' }
     : kind === 'recover'
-      ? { title: 'Inhouse Allowance - Excess Release Adjustment', sub: 'The verified bills are lower than the amount already released. The excess has to be adjusted.', type: 'Excess Adjustment', label: 'Excess to be Adjusted', head: recover, bg: '#fdf2f2', bd: '#f3c9cc' }
+      ? { title: 'Inhouse Allowance - Excess Amount Return', sub: 'The verified bills are lower than the amount already released. The excess has to be returned.', type: 'Excess Return', label: 'Amount to Return', head: recover, bg: '#fdf2f2', bd: '#f3c9cc' }
       : { title: 'Inhouse Allowance - Balance Release Request', sub: 'The bills are verified. Please release the balance that was kept on hold.', type: 'Balance Release', label: 'Balance to Release', head: balanceDue, bg: '#e8f5ec', bd: '#bfe3c9' };
   const who = ` (${employee.name})`;
   const tile = (l, v, bg = '#f7f7f7', bd = '#e5e5e5', col = NAVY) => `<td width="25%" valign="top" style="background:${bg};border:1px solid ${bd};border-radius:8px;padding:11px 12px"><div style="font-size:10.5px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:${MUTED}">${esc(l)}</div><div style="font-size:17px;font-weight:700;margin-top:3px;color:${col}">${esc(v)}</div></td>`;
   const line = (l, v, total = false, note = '') => `<tr><td style="padding:9px 10px;border-bottom:1px solid #ececec;font-size:12.5px;color:${INK};${total ? 'background:#f2f2f2;font-weight:700;' : ''}">${esc(l)}${note ? `<div style="font-size:11px;font-weight:400;color:${MUTED}">${esc(note)}</div>` : ''}</td><td align="right" valign="top" style="padding:9px 10px;border-bottom:1px solid #ececec;font-size:12.5px;color:${total ? ACCENT : INK};${total ? 'background:#f2f2f2;font-weight:700;' : ''}">${esc(v)}</td></tr>`;
   let sum = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0">';
   if (kind === 'extra') sum += line('Approved by CMD', inr(approved)) + line('Bills verified', inr(billsTotal)) + line('Balance on hold (already approved)', inr(heldLeft), false, `Approved earlier, kept on hold after the first release of ${inr(released)}`) + line('Extra over the approved amount', inr(extra), false, 'Needs CMD approval') + line('Total to release after approval', inr(heldLeft + extra), true);
-  else if (kind === 'recover') sum += line('Released earlier', inr(released)) + line('Bills verified', inr(billsTotal)) + line('Excess released', inr(recover), true, 'To be adjusted against the next payment or recovered') + (closed > 0 ? line('Approved but not needed', inr(closed), false, 'Closed, no payment') : '');
+  else if (kind === 'recover') sum += line('Released earlier', inr(released)) + line('Bills verified', inr(billsTotal)) + line('Amount to be returned', inr(recover), true, 'Released amount minus the amount spent') + (closed > 0 ? line('Approved but not needed', inr(closed), false, 'Closed, no payment') : '');
   else sum += line('Approved by CMD', inr(approved)) + line('Bills verified', inr(billsTotal)) + line('Eligible amount', inr(within), false, 'Lower of the approved amount and the verified bills') + line('Less: released earlier', inr(-released)) + line('Balance to release now', inr(balanceDue), true) + (closed > 0 ? line('Approved but not needed', inr(closed), false, 'Closed, no payment') : '');
   sum += '</table>';
 
@@ -117,7 +117,7 @@ const balanceMail = (file, s) => {
   const ask = kind === 'extra'
     ? choices('Please reply to this email with exactly one of the following:') + noteBar(`APPROVED releases the extra ${inr(extra)} together with the balance on hold. NOT APPROVED releases only the approved balance. Please keep the Request ID in the subject.`)
     : kind === 'recover'
-      ? infoBox('#fdf2f2', '#f3c9cc', '#7f1d1d', `Excess released: ${esc(inr(recover))}`, 'Please adjust it against the next payment or recover it, and keep the Request ID in the confirmation reply.')
+      ? infoBox('#fdf2f2', '#f3c9cc', '#7f1d1d', `${esc(employee.name)} has to return ${esc(inr(recover))}`, `Released ${esc(inr(released))}, spent ${esc(inr(billsTotal))}. Please check that the amount is received and reply to this email with the confirmation, keeping the Request ID.`)
       : infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Approved by CMD. Balance of ${esc(inr(balanceDue))} to be released under Suspense Account.`, 'Please process the payment and keep the Request ID in the payment confirmation reply.');
 
   writeFileSync(join(out, file),
@@ -163,9 +163,11 @@ const vendorMail = (file, s) => {
   const workTotal = work.reduce((a, w) => a + w.amount, 0);
   const within = Math.min(workTotal, approved), extra = Math.max(0, workTotal - approved), heldLeft = Math.max(0, approved - released);
   const balanceDue = Math.max(0, within - released), closed = Math.max(0, approved - Math.max(workTotal, released)), recover = Math.max(0, released - workTotal);
-  const relNow = s.releaseNow || 0, relHold = Math.max(0, approved - relNow);
+  const percent = s.workPercent || 0;
+  const relNow = s.releaseNow ?? Math.max(0, approved * percent / 100 - released), relHold = Math.max(0, approved - released - relNow);
   const cfg = {
     advance: { title: 'Vendor Payment - Advance Release Request', sub: 'The vendor cost is approved. Please release only a part now; the rest stays on hold until the work is verified.', type: 'Advance Payment' },
+    full: { title: 'Vendor Payment - Full Amount Release Request', sub: '', type: 'Full Payment', label: 'Amount to Release', head: heldLeft, bg: '#e8f5ec', bd: '#bfe3c9' },
     balance: { title: 'Vendor Payment - Balance Release Request', sub: 'The work is verified. Please release the balance that was kept on hold.', type: 'Balance Payment', label: 'Balance to Release', head: balanceDue, bg: '#e8f5ec', bd: '#bfe3c9' },
     extra: { title: 'Vendor Payment - Extra Amount Approval', sub: 'The verified work is above the approved vendor cost. Please approve the extra amount.', type: 'Extra Amount', label: 'Extra Amount Requested', head: extra, bg: '#fff7e6', bd: '#f5d9a3' },
     recover: { title: 'Vendor Payment - Excess Payment Adjustment', sub: 'The verified work is lower than the amount already paid. The excess has to be adjusted.', type: 'Excess Adjustment', label: 'Excess to be Adjusted', head: recover, bg: '#fdf2f2', bd: '#f3c9cc' },
@@ -177,9 +179,10 @@ const vendorMail = (file, s) => {
     : tile('Approved Amount', inr(approved), 25) + tile('Paid so far', inr(released), 25) + tile('Work Verified', inr(workTotal), 25) + tile(cfg.label, inr(cfg.head), 25, cfg.bg, cfg.bd, ACCENT);
   const line = (l, v, total = false, note = '') => `<tr><td style="padding:9px 10px;border-bottom:1px solid #ececec;font-size:12.5px;color:${INK};${total ? 'background:#f2f2f2;font-weight:700;' : ''}">${esc(l)}${note ? `<div style="font-size:11px;font-weight:400;color:${MUTED}">${esc(note)}</div>` : ''}</td><td align="right" valign="top" style="padding:9px 10px;border-bottom:1px solid #ececec;font-size:12.5px;color:${total ? ACCENT : INK};${total ? 'background:#f2f2f2;font-weight:700;' : ''}">${esc(v)}</td></tr>`;
   let sum = '<table role="presentation" width="100%" cellpadding="0" cellspacing="0">';
-  if (kind === 'advance') sum += line('Approved vendor cost', inr(approved)) + line('On hold', inr(relHold), false, 'Released after the work is verified') + line('Release now', inr(relNow), true);
+  if (kind === 'full') sum += line('Approved vendor cost', inr(approved)) + line('Full amount to release', inr(heldLeft), true);
+  else if (kind === 'advance') sum += line('Approved vendor cost', inr(approved)) + (percent ? line('Work completed', percent + '%') : '') + line('On hold', inr(relHold), false, 'Released after the work is verified') + line('Release now', inr(relNow), true);
   else if (kind === 'extra') sum += line('Approved vendor cost', inr(approved)) + line('Work verified', inr(workTotal)) + line('Balance on hold (already approved)', inr(heldLeft), false, `Approved earlier, kept on hold after the first payment of ${inr(released)}`) + line('Extra over the approved cost', inr(extra), false, 'Needs approval') + line('Total to pay after approval', inr(heldLeft + extra), true);
-  else if (kind === 'recover') sum += line('Paid earlier', inr(released)) + line('Work verified', inr(workTotal)) + line('Excess paid', inr(recover), true, 'To be adjusted against the next payment to the vendor') + (closed > 0 ? line('Approved but not needed', inr(closed), false, 'Closed, no payment') : '');
+  else if (kind === 'recover') sum += line('Paid earlier', inr(released)) + line('Work verified', inr(workTotal)) + line('Amount to be returned', inr(recover), true, 'Paid amount minus the verified work') + (closed > 0 ? line('Approved but not needed', inr(closed), false, 'Closed, no payment') : '');
   else sum += line('Approved vendor cost', inr(approved)) + line('Work verified', inr(workTotal)) + line('Eligible amount', inr(within), false, 'Lower of the approved cost and the verified work') + line('Less: paid earlier', inr(-released)) + line('Balance to release now', inr(balanceDue), true) + (closed > 0 ? line('Approved but not needed', inr(closed), false, 'Closed, no payment') : '');
   sum += '</table>';
 
@@ -188,13 +191,16 @@ const vendorMail = (file, s) => {
   const ask = kind === 'extra'
     ? choices('Please reply to this email with exactly one of the following:') + noteBar(`APPROVED pays the extra ${inr(extra)} together with the balance on hold. NOT APPROVED pays only the approved balance. Please keep the Request ID in the subject.`)
     : kind === 'recover'
-      ? infoBox('#fdf2f2', '#f3c9cc', '#7f1d1d', `Excess paid: ${esc(inr(recover))}`, 'Please adjust it against the next payment to the vendor, and keep the Request ID in the confirmation reply.')
+      ? infoBox('#fdf2f2', '#f3c9cc', '#7f1d1d', `Vendor has to return ${esc(inr(recover))}`, 'Please check that the amount is received (or adjust it in the next vendor payment) and reply with the confirmation, keeping the Request ID.')
       : kind === 'advance'
         ? infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Release ${esc(inr(relNow))} now under Suspense Account. ${esc(inr(relHold))} is on hold.`, 'Please process the payment and keep the Request ID in the payment confirmation reply.')
-        : infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Balance of ${esc(inr(balanceDue))} to be released under Suspense Account.`, 'Please process the payment and keep the Request ID in the payment confirmation reply.');
+        : kind === 'full'
+          ? infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Release the full amount of ${esc(inr(heldLeft))}.`, 'Please process the payment and keep the Request ID in the payment confirmation reply.')
+          : infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Balance of ${esc(inr(balanceDue))} to be released under Suspense Account.`, 'Please process the payment and keep the Request ID in the payment confirmation reply.');
 
   writeFileSync(join(out, file),
     start(cfg.title, '', s.id) +
+    (kind === 'advance' && percent ? para(`<strong>${percent}% of the work is completed.</strong> Please release the advance amount below.`) : '') +
     card('Project Details', rows([['Client', project.client], ['Project Code', project.code], ['Order No.', project.orderNo], ['Work Period', project.period], ['Total Shops', project.shops], ['Project', project.name]])) +
     card('Vendor Details', rows(vendor)) +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:0 -6px 8px;width:calc(100% + 12px)"><tr>${tiles}</tr></table>` +
@@ -217,4 +223,26 @@ vendorMail('vendor-payment-extra.html', { kind: 'extra', id: 'Adn-Signage-VenPay
 // V5. Work lower than what is already paid: adjust the excess
 vendorMail('vendor-payment-excess-adjustment.html', { kind: 'recover', id: 'Adn-Signage-VenPay-19122604', approved: 40000, released: 20000, work: [w('Ariyalur', 8, 1500), w('Perambalur', 4, 1500)] });
 
-console.log('Wrote 5 inhouse + 5 vendor payment preview .html files in', out);
+// Vendor: advance after 85% of the work, and the full amount at once
+vendorMail('vendor-payment-advance-85.html', { kind: 'advance', id: 'Adn-Signage-VenPay-24122601', approved: 10000, released: 0, workPercent: 85 });
+vendorMail('vendor-payment-full.html', { kind: 'full', id: 'Adn-Signage-VenPay-24122602', approved: 10000, released: 0, work: [w('Ariyalur', 10, 1000)] });
+
+// ---------- Two in-house persons on one project: each one separately + overall ----------
+const grid = (head, body, total) => `<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>${head.map((h, i) => th(h, i ? 'right' : 'left')).join('')}</tr>${body.concat(total ? [total] : []).map((r) => `<tr>${r.map((c, i) => td(c, i ? 'right' : 'left', r === total ? 'font-weight:700' : '')).join('')}</tr>`).join('')}</table>`;
+const sumBy = (l, k) => l.reduce((n, x) => n + x[k], 0);
+const two = [{ name: 'Ravi Kumar', approved: 1000, released: 1000, bills: 500 }, { name: 'Suresh M', approved: 2000, released: 1000, bills: 2000 }]
+  .map((p) => ({ ...p, give: Math.max(0, Math.min(p.bills, p.approved) - p.released), back: Math.max(0, p.released - p.bills) }));
+writeFileSync(join(out, 'inhouse-two-persons-return.html'),
+  start('Inhouse Allowance - Excess Amount Return', '', 'Adn-Signage-AllowAdj-24122601') + projectCard() +
+  two.map((p, i) => card(`${i + 1}. ${p.name}`, grid(['Released', 'Spent (Bills)', 'To Release', 'To Return'], [[inr(p.released), inr(p.bills), inr(p.give), inr(p.back)]]) + (p.back ? `<div style="padding:9px 8px;font-size:12.5px;color:#7f1d1d"><strong>${esc(p.name)} has to return ${inr(p.back)}.</strong></div>` : ''))).join('') +
+  card('Overall Amount Summary', grid(['Person', 'Approved', 'Released', 'Spent', 'To Release', 'To Return'], two.map((p) => [p.name, ...['approved', 'released', 'bills', 'give', 'back'].map((k) => inr(p[k]))]), ['Overall Total', ...['approved', 'released', 'bills', 'give', 'back'].map((k) => inr(sumBy(two, k)))])) +
+  noteBar(`Total to release: ${inr(sumBy(two, 'give'))}. Total to be returned: ${inr(sumBy(two, 'back'))}. Please check and confirm by replying to this email, keeping the Request ID in the subject.`) +
+  end('Regards,', 'Recce Operations Team'));
+const part = [{ name: 'Ravi Kumar', approved: 10000, now: 5000 }, { name: 'Suresh M', approved: 6000, now: 3000 }].map((p) => ({ ...p, hold: p.approved - p.now }));
+writeFileSync(join(out, 'inhouse-two-persons-part-release.html'),
+  start('Recce Allowance - Payment Approved', '', 'Adn-Signage-Allowance-24122601') + projectCard() +
+  card('Person-wise Summary', grid(['Person', 'Approved', 'Release Now', 'On Hold'], part.map((p) => [p.name, inr(p.approved), inr(p.now), inr(p.hold)]), ['Overall Total', inr(sumBy(part, 'approved')), inr(sumBy(part, 'now')), inr(sumBy(part, 'hold'))])) +
+  infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Release ${inr(sumBy(part, 'now'))} now under Suspense Account. ${inr(sumBy(part, 'hold'))} is on hold.`, 'Please process the payment and retain the Request ID in the payment confirmation reply.') +
+  end('Regards,', 'Recce Operations Team'));
+
+console.log('Wrote the inhouse and vendor payment preview .html files in', out);

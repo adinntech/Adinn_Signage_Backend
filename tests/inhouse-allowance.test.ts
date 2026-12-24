@@ -152,6 +152,28 @@ describe('allowance request mail', () => {
   });
 });
 
+describe('excess return mail', () => {
+  const post = () => api().post('/api/v1/inhouse-allowance/return-mail').set(as('OPS')).send({ projectId });
+
+  it('1000 released, 500 spent: asks that person only for 500, both persons listed', async () => {
+    const { Suspense } = await import('../src/modules/suspense/suspense.model');
+    const { User } = await import('../src/modules/users/user.model');
+    expect((await post()).status).toBe(409); // nothing released yet
+    const other = await User.create({ name: 'Suresh', email: 'suresh@t.com', role: 'RECCE_EXECUTIVE', passwordHash: 'x' });
+    const base = { project: projectId, shopCount: 1, estimatedPaise: 100000, amountPaise: 100000, issuedPaise: 100000, status: 'ISSUED' };
+    await Suspense.create([{ ...base, user: userId, legKey: 'a', settledPaise: 50000 }, { ...base, user: other._id, legKey: 'b', settledPaise: 100000 }]);
+    const r = await post();
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.data).toMatchObject({ totalToReturn: 500, people: 2 });
+  });
+
+  it('counts an amount already returned', async () => {
+    const { Suspense } = await import('../src/modules/suspense/suspense.model');
+    await Suspense.updateOne({ project: projectId, legKey: 'a' }, { $set: { returnedPaise: 50000 } });
+    expect((await post()).status).toBe(409);
+  });
+});
+
 describe('project delete', () => {
   it('removes the allowance requests with the project', async () => {
     const { PROJECT_OWNED } = await import('../src/modules/projects/project.cascade');

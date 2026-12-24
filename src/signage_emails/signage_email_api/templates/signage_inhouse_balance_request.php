@@ -41,14 +41,52 @@ $extra=max(0.0,$billsTotal-$approved);              /* bills above the approval 
 $heldLeft=max(0.0,$approved-$released);             /* approved but still on hold */
 $balanceDue=max(0.0,$within-$released);             /* release now (balance) */
 $closed=max(0.0,$approved-max($billsTotal,$released)); /* approved but not needed: closed */
-$recover=max(0.0,$released-$billsTotal);            /* paid more than the bills show */
+$returned=$num($s['returnedValue']??0);              /* already given back by the person */
+$recover=max(0.0,$released-$billsTotal-$returned);   /* still to be returned */
+
+/* Several inhouse persons on one project: settlement.people = [{employee, account, approvedValue, releasedValue, billsValue, returnedValue}].
+   Each person is worked out separately (never netted against another person), then an overall summary. */
+$people=array_values(array_filter(is_array($s['people']??null)?$s['people']:[],'is_array'));
+if($people){
+ $rowsSum=[];$tot=['approved'=>0.0,'released'=>0.0,'bills'=>0.0,'give'=>0.0,'back'=>0.0];
+ foreach($people as $one){
+  $e=is_array($one['employee']??null)?$one['employee']:[];
+  $ap=$num($one['approvedValue']??0);$rl=$num($one['releasedValue']??0);$bl=$num($one['billsValue']??0);
+  $give=($kind==='extra'&&$bl>$ap)?max(0.0,$bl-$rl):max(0.0,min($bl,$ap)-$rl);
+  $back=max(0.0,$rl-$bl-$num($one['returnedValue']??0));
+  $rowsSum[]=['name'=>(string)($e['name']??''),'id'=>(string)($e['employeeId']??''),'approved'=>$ap,'released'=>$rl,'bills'=>$bl,'give'=>$give,'back'=>$back,'over'=>$kind==='extra'?0.0:max(0.0,$bl-$ap),'account'=>is_array($one['account']??null)?$one['account']:[]];
+  $tot['approved']+=$ap;$tot['released']+=$rl;$tot['bills']+=$bl;$tot['give']+=$give;$tot['back']+=$back;
+ }
+ $titles=['balance'=>'Inhouse Allowance - Balance Release Request','extra'=>'Inhouse Allowance - Extra Amount Approval','recover'=>'Inhouse Allowance - Excess Amount Return'];
+ pageStart($titles[$kind],'',$config,'tag',(string)($data['requestId']??''));
+ noteBlock($data,'Message');
+ echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','Recce Period',$p['period']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??'']]));
+ $cell=function(string $t,bool $head=false,string $al='right',string $col=MAIL_INK):string{return '<td align="'.$al.'" valign="top" style="padding:9px 6px;border-bottom:1px solid #ececec;font-size:'.($head?'10.5px;font-weight:700;text-transform:uppercase;background:#f5f5f5':'12px').';color:'.$col.'">'.esc($t).'</td>';};
+ foreach($rowsSum as $i=>$r){
+  $b='<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'.$cell('Released',true,'left').$cell('Spent (Bills)',true).$cell('To Release',true).$cell('To Return',true).'</tr><tr>'.$cell(inr($r['released']),false,'left').$cell(inr($r['bills'])).$cell(inr($r['give']),false,'right','#166534').$cell(inr($r['back']),false,'right',MAIL_ACCENT).'</tr></table>';
+  if($r['back']>0)$b.='<div style="padding:9px 8px;font-size:12.5px;color:#7f1d1d"><strong>'.esc($r['name']).' has to return '.esc(inr($r['back'])).'.</strong></div>';
+  if($r['over']>0)$b.='<div style="padding:9px 8px;font-size:12px;color:#b45309">Bills are '.esc(inr($r['over'])).' above the approved amount. This needs a separate approval.</div>';
+  $acc=$r['account'];
+  if($r['give']>0)$b.=rowsHtml([['','Bank',$acc['bank']??''],['','Account Holder',$acc['holder']??''],['','Account Number',$acc['number']??''],['','IFSC Code',$acc['ifsc']??''],['','Mobile Number',$acc['mobile']??'']]);
+  echo card(($i+1).'. '.$r['name'].($r['id']!==''?' ('.$r['id'].')':''),$b);
+ }
+ $o='<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'.$cell('Person',true,'left').$cell('Approved',true).$cell('Released',true).$cell('Spent',true).$cell('To Release',true).$cell('To Return',true).'</tr>';
+ foreach($rowsSum as $r)$o.='<tr>'.$cell($r['name'],false,'left').$cell(inr($r['approved'])).$cell(inr($r['released'])).$cell(inr($r['bills'])).$cell(inr($r['give'])).$cell(inr($r['back'])).'</tr>';
+ $o.='<tr>'.$cell('Overall Total',true,'left').$cell(inr($tot['approved']),true).$cell(inr($tot['released']),true).$cell(inr($tot['bills']),true).$cell(inr($tot['give']),true,'right','#166534').$cell(inr($tot['back']),true,'right',MAIL_ACCENT).'</tr></table>';
+ echo card('Overall Amount Summary',$o);
+ attachmentsCard($data,'Attachments','','','Bills and the verification sheet');
+ if($kind==='extra')replyChoices();
+ noteBar('Total to release: '.inr($tot['give']).'. Total to be returned: '.inr($tot['back']).'. Please check and confirm by replying to this email, keeping the Request ID in the subject.');
+ pageEnd('Regards,','Recce Operations Team',$config);
+ return;
+}
 
 if($kind==='extra'){
  $title='Inhouse Allowance - Extra Amount Approval';$sub='The verified bills are above the amount approved by CMD. Please approve the extra amount.';
  $typeLabel='Extra Amount';$headLabel='Extra Amount Requested';$headline=$extra;$headBg='#fff7e6';$headBd='#f5d9a3';
 }elseif($kind==='recover'){
- $title='Inhouse Allowance - Excess Release Adjustment';$sub='The verified bills are lower than the amount already released. The excess has to be adjusted.';
- $typeLabel='Excess Adjustment';$headLabel='Excess to be Adjusted';$headline=$recover;$headBg='#fdf2f2';$headBd='#f3c9cc';
+ $title='Inhouse Allowance - Excess Amount Return';$sub='The verified bills are lower than the amount already released. The excess has to be returned.';
+ $typeLabel='Excess Return';$headLabel='Amount to Return';$headline=$recover;$headBg='#fdf2f2';$headBd='#f3c9cc';
 }else{
  $title='Inhouse Allowance - Balance Release Request';$sub='The bills are verified. Please release the balance that was kept on hold.';
  $typeLabel='Balance Release';$headLabel='Balance to Release';$headline=$balanceDue;$headBg='#e8f5ec';$headBd='#bfe3c9';
@@ -96,7 +134,8 @@ if($kind==='extra'){
 }elseif($kind==='recover'){
  $sum.=$line('Released earlier',inr($released));
  $sum.=$line('Bills verified',inr($billsTotal));
- $sum.=$line('Excess released',inr($recover),true,'To be adjusted against the next payment or recovered');
+ if($returned>0)$sum.=$line('Less: already returned',inr(-$returned));
+ $sum.=$line('Amount to be returned',inr($recover),true,'Released amount minus the amount spent');
  if($closed>0)$sum.=$line('Approved but not needed',inr($closed),false,'Closed, no payment');
 }else{
  $sum.=$line('Approved by CMD',inr($approved));
@@ -142,7 +181,7 @@ if($kind==='extra'){
  replyChoices('Please reply to this email with exactly one of the following:');
  noteBar('APPROVED releases the extra '.inr($extra).' together with the balance on hold. NOT APPROVED releases only the approved balance. Please keep the Request ID in the subject.');
 }elseif($kind==='recover'){
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#7f1d1d"><div style="font-size:14px;font-weight:700">Excess released: '.esc(inr($recover)).'</div>Please adjust it against the next payment or recover it, and keep the Request ID in the confirmation reply.</td></tr></table>';
+ echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#7f1d1d"><div style="font-size:14px;font-weight:700">'.esc((string)($emp['name']??'The employee')).' has to return '.esc(inr($recover)).'</div>Released '.esc(inr($released)).', spent '.esc(inr($billsTotal)).'. Please check that the amount is received and reply to this email with the confirmation, keeping the Request ID.</td></tr></table>';
 }else{
  echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Approved by CMD. Balance of '.esc(inr($balanceDue)).' to be released under Suspense Account.</div>Please process the payment and keep the Request ID in the payment confirmation reply.</td></tr></table>';
 }

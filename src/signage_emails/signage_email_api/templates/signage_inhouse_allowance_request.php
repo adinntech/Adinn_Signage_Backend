@@ -65,6 +65,18 @@ if($relNow!==null){
  $note=trim((string)($rel['holdNote']??''));if($note==='')$note='The remaining amount is on hold for now. It will be released on a separate request after the bills are verified.';
  echo card('Release Plan','<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:4px -6px 0;width:calc(100% + 12px)"><tr>'.$t('Approved by CMD',inr($grand),'#f7f7f7','#e5e5e5',MAIL_NAVY).$t('Release Now',inr($relNow),'#e8f5ec','#bfe3c9','#166534').$t('On Hold',inr($relHold),'#fff7e6','#f5d9a3','#b45309').'</tr></table><div style="font-size:12px;line-height:1.6;color:'.MAIL_INK.';padding:8px 8px 6px"><strong>Please release only '.esc(inr($relNow)).' now.</strong> '.esc($note).'</div>');
 }
+/* 2c. Several persons: each one's own amount, then the overall total. people[i].releaseNowValue is used for a part release. */
+if($count>1){
+ $anyRel=false;foreach($people as $one){if(isset($one['releaseNowValue'])&&is_numeric($one['releaseNowValue']))$anyRel=true;}
+ $sumNow=0.0;
+ $o='<table role="presentation" width="100%" cellpadding="0" cellspacing="0"><tr>'.$th('Person','left').$th('Approved').($anyRel?$th('Release Now').$th('On Hold'):'').'</tr>';
+ foreach($people as $i=>$one){
+  $now=isset($one['releaseNowValue'])&&is_numeric($one['releaseNowValue'])?min((float)$one['releaseNowValue'],$calc[$i]['total']):$calc[$i]['total'];$sumNow+=$now;
+  $o.='<tr>'.$td($names[$i],'left').$td(inr($calc[$i]['total'])).($anyRel?$td(inr($now)).$td(inr($calc[$i]['total']-$now)):'').'</tr>';
+ }
+ $o.='<tr>'.$td('Overall Total','left','font-weight:700').$td(inr($grand),'right','font-weight:700').($anyRel?$td(inr($sumNow),'right','font-weight:700').$td(inr($grand-$sumNow),'right','font-weight:700'):'').'</tr></table>';
+ echo card('Person-wise Summary',$o);
+}
 /* 3. One card per person: who, what is payable, the account details and that person's own from / to lines */
 foreach($people as $i=>$one){
  $emp=is_array($one['employee']??null)?$one['employee']:[];
