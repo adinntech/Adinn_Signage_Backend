@@ -69,6 +69,7 @@ import { eligibleRoutePoints, onSessionEndedRoute, roadDisabledReason, roadRoute
 import { RoadRouteRequest } from './road-route.model';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { timelineOf } from './timeline';
+import { labelEpisodes, placeContext, radiusFor } from './places';
 import { analyticsOf, sessionDistances } from './analytics.service';
 
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -284,15 +285,20 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
   const trust = trustedFixes(s, raw);
   const r = routeOf(trust.fixes);
   const now = new Date();
-  const timeline = timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null });
+  const radiusM = radiusFor(s);
+  const t0 = timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null, radiusM });
+  // Additive: each stay carries `place` (ADINN Factory / Head Office / assigned shop / ambiguous / null). Display context only.
+  const places = await placeContext([s]);
+  const timeline = { ...t0, episodes: labelEpisodes(t0.episodes, places.shopsFor(s), places.openedFor(s._id)) };
   const notes = await TrackingHeartbeat.find({ sessions: s._id }).select('at motionState eventId gpsAt').sort({ at: 1 }).lean();
   return {
     // Additive (Session Capture Period View): Stationary / Movement / Unknown periods with accepted-point counts (derived, never stored).
     ...periodsFor(s, trust.fixes, r.points, timeline.intervals, notes, now),
     sessionId: String(s._id), status: s.endedAt ? 'ENDED' : 'ACTIVE', startedAt: s.startedAt, endedAt: s.endedAt ?? null,
     points: sample(r.points, MAX_ROUTE_POINTS).map((p) => ({ at: p.capturedAt, receivedAt: p.receivedAt, lat: p.lat, lng: p.lng, accuracy: p.accuracy, source: p.source, legM: Math.round(p.legM), sync: +p.receivedAt - +p.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME', verification: p.verification, quality: (p as { quality?: string | null }).quality ?? null })),
-    stationary: stationaryOf(r.points, { now, active: !s.endedAt }),
-    missingIntervals: stationaryOf(r.points, { now }).missingIntervals,
+    stationary: stationaryOf(r.points, { now, active: !s.endedAt, radiusM }),
+    missingIntervals: stationaryOf(r.points, { now, radiusM }).missingIntervals,
+    trackingConfigVersion: s.trackingConfigVersion ?? 1, stationaryRadiusM: radiusM,
     sessionDurationMs: fullMs(s, now),
     latestAccepted: r.points.length ? { at: r.points[r.points.length - 1]!.capturedAt, lat: r.points[r.points.length - 1]!.lat, lng: r.points[r.points.length - 1]!.lng, accuracy: r.points[r.points.length - 1]!.accuracy } : null,
     totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
@@ -311,7 +317,7 @@ const roadOff = () => !roadRouteOn();
 async function roadInputs(s: Awaited<ReturnType<typeof sessionOf>>) {
   // Same eligibility as the batch trigger (`eligibleRoutePoints`: owner rule + route rules), then the cleaned path (stationary jitter
   // collapsed to one place, single outliers left out): no request is spent on GPS noise.
-  const pts = timelineOf((await eligibleRoutePoints(s)).points, { sessionId: String(s._id) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
+  const pts = timelineOf((await eligibleRoutePoints(s)).points, { sessionId: String(s._id), radiusM: radiusFor(s) }).path.map((p) => ({ lat: p.lat, lng: p.lng, capturedAt: p.at, accuracy: p.accuracy }));
   const first = pts[0], last = pts[pts.length - 1];
   const grace = 5 * 60_000;
   const journeys = first && last
@@ -633,7 +639,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
     const fresh = positionFreshness(at, s.endedAt ? null : gpsLivenessAt(s.tracking), now);
     const stale = fresh.stale;
     const route = routeOf(trust.fixes);
-    const st = stationaryOf(route.points, { now, active: !s.endedAt });
+    const st = stationaryOf(route.points, { now, active: !s.endedAt, radiusM: radiusFor(s) });
     const label = s.endedAt ? 'Last known location — Session ended' : s.tracking?.health === 'INTERRUPTED' ? 'Last known location — Tracking interrupted' : stale ? 'Last known location — Not recent' : fresh.stationary ? 'Current location — Stationary' : 'Current location';
     const hasShop = shopRow?.lat != null && shopRow?.lng != null;
     return {
@@ -740,12 +746,15 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
     const by = (st: string) => jobAgg.find((a) => String(a._id.s) === sid && a._id.st === st)?.n ?? 0;
     return { pending: by('PENDING'), processing: by('PROCESSING'), ready: by('READY'), retryPending: by('RETRY_PENDING'), failed: by('FAILED'), finalized: by('FINALIZED') };
   };
+  const places = await placeContext(sessions);
   const items = sessions.map((s) => {
     const mine = bySession.get(String(s._id)) ?? [];
     const trust = trustedFixes(s, mine);
     const r = routeOf(trust.fixes);
-    const st = stationaryOf(r.points, { now, active: !s.endedAt });
-    const timeline = timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null });
+    const radiusM = radiusFor(s);
+    const st = stationaryOf(r.points, { now, active: !s.endedAt, radiusM });
+    const t0 = timelineOf(r.points, { sessionId: String(s._id), startedAt: s.startedAt, endedAt: s.endedAt ?? null, radiusM });
+    const timeline = { ...t0, episodes: labelEpisodes(t0.episodes, places.shopsFor(s), places.openedFor(s._id)) };
     const p = who.get(String(s.assignee));
     const fixed = trustedLast(s.tracking?.lastFixAt, mine, trust.fixes);
     const lastFix = fixed === undefined ? s.tracking?.lastFix : fixed;
@@ -762,6 +771,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       distanceM: Math.round(r.distanceM), acceptedPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy,
       stationaryMs: st.episodes.reduce((n, e) => n + e.durationMs, 0), missingIntervals: st.missingIntervals,
       analysis: analysisOf(timeline, MAX_POINTS_PER_SESSION),
+      trackingConfigVersion: s.trackingConfigVersion ?? 1, stationaryRadiusM: radiusM,
       // Additive (Session Capture Period View): derived periods with accepted-point counts; `points` below may be thinned.
       ...periodsFor(s, trust.fixes, r.points, timeline.intervals, notes.filter((h) => h.sessions.some((x) => String(x) === String(s._id))), now),
       totalPoints: r.points.length,

@@ -50,7 +50,9 @@ export const fixesBody = z.object({
     mock: z.boolean().optional(),
     fixAgeMs: z.number().int().min(0).max(24 * 3600_000).optional(),
     // ON_DEMAND: sent by the phone with its Current Location reading (additive; older values unchanged).
-    captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED', 'ON_DEMAND', 'AUTO_END_FINAL']).optional(), // AUTO_END_FINAL: the phone's last reading before the automatic End
+    // AUTO_END_FINAL: the phone's last reading before the automatic End. STAY_UPDATE (config v2): the newest 20 s stationary sample,
+    // sent about every 10 min while the person stays in one place (a real reading; sent only by phones holding a v2 grant).
+    captureReason: z.enum(['SCHEDULED', 'REFINED', 'RESUMED', 'ON_DEMAND', 'AUTO_END_FINAL', 'STAY_UPDATE']).optional(),
     motionState: z.enum(MOTION_STATES).optional(), // additive, informational
     captureMode: z.enum(CAPTURE_MODES).optional(), // additive (Phase 3): which capture mode produced the reading
 
@@ -114,8 +116,8 @@ export function routeOf<T extends { lat: number; lng: number; accuracy: number; 
  * Time counts only between consecutive in-stay points that are at most STATIONARY_MAX_GAP_MIN apart: a longer gap is MISSING, not stationary.
  * `current` stops growing when the last fix is stale (tracking interrupted) and is never "idle" evidence.
  */
-export function stationaryOf<T extends { lat: number; lng: number; accuracy: number; capturedAt: Date }>(points: T[], opts: { now?: Date; active?: boolean } = {}) {
-  const radius = env.STATIONARY_RADIUS_M;
+export function stationaryOf<T extends { lat: number; lng: number; accuracy: number; capturedAt: Date }>(points: T[], opts: { now?: Date; active?: boolean; radiusM?: number } = {}) {
+  const radius = opts.radiusM ?? env.STATIONARY_RADIUS_M;
   const maxGap = env.STATIONARY_MAX_GAP_MIN * MIN;
   const reliable = [...points].filter((p) => p.accuracy <= env.STATIONARY_MAX_ACCURACY_M).sort((a, b) => +a.capturedAt - +b.capturedAt);
   type Ep = { anchor: { lat: number; lng: number }; from: Date; to: Date; durationMs: number; points: number };

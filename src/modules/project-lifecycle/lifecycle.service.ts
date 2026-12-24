@@ -240,7 +240,7 @@ export async function startProject(actor: Actor, projectId: string, input: z.inf
   if (input.gps.accuracy > 200) flags.push('WEAK');
   const sid = new Types.ObjectId();
   try {
-    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey, deviceId: input.deviceId ?? null, assignedAtStart: { count: ev.ids.length, ids: ev.ids.map(oid) }, tracking: { health: 'TRACKING', lastFixAt: input.gps.deviceTime ?? new Date(), lastSyncAt: new Date(), lastFix: { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy }, fixCount: 1, boundDeviceId: env.trackingDeviceBound && input.deviceId ? input.deviceId : null } });
+    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey, deviceId: input.deviceId ?? null, trackingConfigVersion: env.TRACKING_CONFIG_VERSION === '2' ? 2 : null, assignedAtStart: { count: ev.ids.length, ids: ev.ids.map(oid) }, tracking: { health: 'TRACKING', lastFixAt: input.gps.deviceTime ?? new Date(), lastSyncAt: new Date(), lastFix: { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy }, fixCount: 1, boundDeviceId: env.trackingDeviceBound && input.deviceId ? input.deviceId : null } });
   } catch (e) {
     if ((e as { code?: number }).code === 11000) return myLifecycle(actor, projectId); // the same request arrived twice at once
     throw e;

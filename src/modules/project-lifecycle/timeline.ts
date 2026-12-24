@@ -32,8 +32,9 @@ export type Interval =
 
 type Item = { kind: 'P'; p: TPoint } | { kind: 'E'; members: TPoint[]; anchor: TPoint; outliers: number };
 
-export function timelineOf(raw: TPoint[], opts: { sessionId: string; startedAt?: Date | null; endedAt?: Date | null }) {
-  const radius = env.STATIONARY_RADIUS_M;
+export function timelineOf(raw: TPoint[], opts: { sessionId: string; startedAt?: Date | null; endedAt?: Date | null; radiusM?: number }) {
+  // The session's own radius (tracking config version); default = STATIONARY_RADIUS_M (unchanged for older sessions).
+  const radius = opts.radiusM ?? env.STATIONARY_RADIUS_M;
   const maxAcc = env.STATIONARY_MAX_ACCURACY_M;
   const maxGap = env.STATIONARY_MAX_GAP_MIN * 60_000;
   const pts = [...raw].sort((a, b) => +a.capturedAt - +b.capturedAt);

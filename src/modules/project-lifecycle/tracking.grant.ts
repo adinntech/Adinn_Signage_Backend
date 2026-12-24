@@ -24,8 +24,8 @@ export async function issueGrant(actor: Actor, deviceId: string) {
   // The mode is decided ONCE here and stored with the grant (Phase 3e), so a later setting change never re-labels it.
   const captureMode = captureModeFor(actor.id);
   await TrackingGrant.create({ tokenHash: sha(token), user: new Types.ObjectId(actor.id), deviceId, expiresAt, captureMode });
-  // Additive: older apps ignore captureMode and keep the 10-minute capture.
-  return { token, expiresAt, captureMode };
+  // Additive: older apps ignore captureMode and keep the 10-minute capture; older apps also ignore trackingConfigVersion.
+  return { token, expiresAt, captureMode, trackingConfigVersion: trackingConfigFor(captureMode) };
 }
 
 /**
@@ -35,6 +35,11 @@ export async function issueGrant(actor: Actor, deviceId: string) {
 export function captureModeFor(userId: string): 'INTERVAL' | 'MOTION' {
   if (env.TRACKING_CAPTURE_MODE !== 'MOTION') return 'INTERVAL';
   return env.trackingMotionUsers.size === 0 || env.trackingMotionUsers.has(userId) ? 'MOTION' : 'INTERVAL';
+}
+
+/** Tracking config version for a grant: 2 only for a MOTION grant while TRACKING_CONFIG_VERSION=2 (the v2 rules need MOTION). */
+export function trackingConfigFor(captureMode: 'INTERVAL' | 'MOTION'): 1 | 2 {
+  return captureMode === 'MOTION' && env.TRACKING_CONFIG_VERSION === '2' ? 2 : 1;
 }
 
 /** Sign out (and any other security event): every background-upload permission of the person stops at once. */

@@ -256,6 +256,16 @@ const schema = z
      * TRACKING_MOTION_USER_IDS (comma list of user ids) limits MOTION to those logins (staged rollout); empty = every field login.
      */
     TRACKING_CAPTURE_MODE: z.enum(['INTERVAL', 'MOTION']).default('INTERVAL'),
+    /**
+     * Tracking config version given to MOTION phones and stamped on new sessions at Start. 1 = original rules (default). 2 = approved
+     * 2026-12-24: 25 m movement / stationary radius, 20 s stationary GPS + network samples kept on the phone, 10-min STAY_UPDATE points.
+     * Older sessions keep the version they started with (null = 1), so their timeline is never re-computed with the new radius.
+     */
+    TRACKING_CONFIG_VERSION: z.enum(['1', '2']).default('1'),
+    /** Stationary radius for sessions with tracking config version 2 (older sessions keep STATIONARY_RADIUS_M). */
+    STATIONARY_RADIUS_V2_M: z.coerce.number().int().min(10).max(1000).default(25),
+    /** Place labels on stays: ADINN Factory / Head Office and assigned shops are matched within this radius of the stay centre. */
+    TRACKING_PLACE_RADIUS_M: z.coerce.number().int().min(10).max(500).default(50),
     TRACKING_MOTION_USER_IDS: z.string().default(''),
     /** Upload requests per minute per login on the tracking ingest routes (30 s tracking needs ~2; offline sync sends 100 fixes per request). */
     TRACKING_INGEST_RATE_PER_MIN: z.coerce.number().int().min(10).max(10000).default(120),
