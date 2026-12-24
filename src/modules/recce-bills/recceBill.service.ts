@@ -16,6 +16,7 @@ import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { projectMoney, settleFromBill, toPaise, toRupees } from '../suspense/suspense.service';
 import { Suspense } from '../suspense/suspense.model';
+import { Site } from '../sites/site.model';
 import { RecceBill, type BillStage, type RecceBillStatus } from './recceBill.model';
 import { overflowMoney, overflowOf, overflowPayouts, pendingReleases, releaseOverflow, splitOf, stateOf } from './recceBill.overflow';
 
@@ -380,8 +381,13 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery
   const all = await RecceBill.find(filter).sort({ submittedAt: -1, billNo: -1 }).lean();
   const shown = !q.status ? all : ['TO_VERIFY', 'VERIFIED', 'WITH_HEAD', 'WITH_CMD', 'REJECTED_ABOVE'].includes(q.status) ? all.filter((b) => stepOf(b as never) === q.status) : all.filter((b) => b.status === q.status);
   // 2026-12-16: the person list is every person with a bill on the project, whoever is picked in the filter.
-  const everyone = await RecceBill.distinct('user', { project: q.projectId });
-  const people = await namesOf(everyone.map((id) => new Types.ObjectId(String(id))));
+  // 2026-12-22: plus every in-house person assigned a shop of the project (with or without a bill yet).
+  const [billed, assigned] = await Promise.all([
+    RecceBill.distinct('user', { project: q.projectId }),
+    Site.distinct('assignedTo', { project: q.projectId, channel: 'IN_HOUSE', assignedTo: { $ne: null }, deletedAt: null }),
+  ]);
+  const everyone = [...new Set([...billed, ...assigned].filter(Boolean).map(String))];
+  const people = await namesOf(everyone.map((id) => new Types.ObjectId(id)));
   const releases = await pendingReleases(q.projectId, q.userId);
   const payouts = await overflowPayouts(q.projectId, q.userId);
   const releaseNames = await namesOf([...releases, ...payouts].map((r) => new Types.ObjectId(r.userId)));

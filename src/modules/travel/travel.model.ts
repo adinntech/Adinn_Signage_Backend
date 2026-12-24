@@ -127,6 +127,20 @@ const travelRecordSchema = new Schema(
       correctionJourney: { type: Schema.Types.ObjectId },
       correctionSide: { type: String, enum: ['START', 'END', 'BOTH', null], default: null },
     },
+    /**
+     * 2026-12-23: petrol approval chain after Operations verify the evidence: HEAD (waiting Operation Head) -> CMD (waiting CMD)
+     * -> APPROVED (CMD final). Null = not verified yet. A Head / CMD rejection sets review.status REJECTED and keeps rejectedStage.
+     */
+    approval: {
+      stage: { type: String, enum: ['HEAD', 'CMD', 'APPROVED', null], default: null },
+      headBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      headAt: Date,
+      headRemarks: String,
+      cmdBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      cmdAt: Date,
+      cmdRemarks: String,
+      rejectedStage: { type: String, enum: ['HEAD', 'CMD', null], default: null },
+    },
     history: { type: [historySchema], default: [] },
     rev: { type: Number, default: 0 },
   },

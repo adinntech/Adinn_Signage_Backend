@@ -15,6 +15,7 @@ import { ProjectLifecycle, ProjectWorkSession } from '../project-lifecycle/lifec
 import * as lifecycle from '../project-lifecycle/lifecycle.service';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
+import { permissionsFor } from '../roles/roles';
 import { BikeJourney, TRAVEL_MODES, TravelRecord, type TravelMode } from './travel.model';
 
 /* ------------------------------------------------------------------ rules */
@@ -87,6 +88,8 @@ export const reviewQuery = z.object({
   status: z.enum(['INCOMPLETE_TRAVEL', 'PENDING_VERIFICATION', 'VERIFIED', 'CORRECTION_REQUIRED', 'REJECTED', 'NOT_APPLICABLE']).optional(),
   from: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
   to: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
+  /** 2026-12-23: approval stage filter (HEAD / CMD waiting, APPROVED = CMD final). */
+  stage: z.enum(['HEAD', 'CMD', 'APPROVED']).optional(),
 }).strict();
 
 export function parseMeta<T>(schema: z.ZodType<T>, raw: unknown): T {
@@ -106,6 +109,16 @@ async function assertInhouse(actor: Actor, projectId: string) {
 async function assertReviewer(actor: Actor, projectId: string) {
   if (!REVIEW_ROLES.includes(actor.role)) throw AppError.forbidden();
   await assertProjectAccess(actor, projectId);
+}
+/** 2026-12-23: the Operation Head / CMD stage of an actor (approver permissions), or null. */
+function approverStage(actor: Actor): 'HEAD' | 'CMD' | null {
+  const have = (permissionsFor(actor.role as never) ?? []) as readonly string[];
+  return have.includes('inhouse:approve-head') ? 'HEAD' : have.includes('inhouse:approve-cmd') ? 'CMD' : null;
+}
+/** Reading the petrol claims: Operations as before, plus the Operation Head / CMD (every project, like their tracking page). */
+async function assertViewer(actor: Actor, projectId: string) {
+  if (approverStage(actor)) return;
+  await assertReviewer(actor, projectId);
 }
 async function projectInfo(projectId: string) {
   const p = await Project.findOne({ _id: projectId, deletedAt: null }).select('code name client clientDetails assignedTo').lean();
@@ -170,8 +183,12 @@ interface RecordLean {
   returnTravel?: { declared?: boolean; declaredAt?: Date; closedAt?: Date; noFurther?: boolean }; evidenceVersion: number; rev: number;
   review?: { status?: string | null; by?: Types.ObjectId; role?: string; at?: Date; remarks?: string; verifiedEvidenceVersion?: number; verifiedAmountPaise?: number; engineSnapshot?: { amountPaise?: number | null; source?: string; versionNo?: number }; correctionJourney?: Types.ObjectId; correctionSide?: string | null };
   history: { at: Date; by?: Types.ObjectId; role?: string; action: string; journey?: Types.ObjectId; reason?: string; evidenceVersion?: number; amountPaise?: number }[];
+  approval?: { stage?: 'HEAD' | 'CMD' | 'APPROVED' | null; headBy?: Types.ObjectId; headAt?: Date; headRemarks?: string; cmdBy?: Types.ObjectId; cmdAt?: Date; cmdRemarks?: string; rejectedStage?: 'HEAD' | 'CMD' | null };
   createdAt?: Date; updatedAt?: Date;
 }
+
+/** 2026-12-23: the approval stage shown with a claim; only a VERIFIED claim (current evidence) is in the chain. */
+const approvalStageOf = (r: RecordLean, status: string) => (status === 'VERIFIED' ? (r.approval?.stage ?? 'HEAD') : null);
 
 /** A record has bike travel when a session started with the bike, or any bike journey was recorded (e.g. Start without Bike, ride later). */
 const isBikeRecord = (r: RecordLean, journeys = 0) => journeys > 0 || r.sessions.some((s) => BIKE_MODES.includes(s.mode)) || BIKE_MODES.includes(r.mode);
@@ -226,7 +243,7 @@ async function presentRecord(r: RecordLean, withHistory = true) {
   const status = claimStatusOf(r, js, live);
   const odometerAmount = t.amountPaise;
   const comparable = !!engine && t.closedJourneys > 0 && status !== 'NOT_APPLICABLE';
-  const names = new Map((await User.find({ _id: { $in: [r.user, r.review?.by, ...r.history.map((h) => h.by)].filter(Boolean) } }).select('name role').lean()).map((u) => [String(u._id), u.name as string]));
+  const names = new Map((await User.find({ _id: { $in: [r.user, r.review?.by, r.approval?.headBy, r.approval?.cmdBy, ...r.history.map((h) => h.by)].filter(Boolean) } }).select('name role').lean()).map((u) => [String(u._id), u.name as string]));
   const rev = r.review ?? {};
   return {
     id: String(r._id), projectId: String(r.project), employee: { id: String(r.user), name: names.get(String(r.user)) ?? null },
@@ -239,6 +256,13 @@ async function presentRecord(r: RecordLean, withHistory = true) {
     // Informational only. Null (never zero) when the engine has no figure for this person or there is no closed journey yet.
     difference: comparable ? rupees(odometerAmount - engine!.amountPaise) : null,
     review: { status: rev.status ?? null, by: rev.by ? (names.get(String(rev.by)) ?? null) : null, role: rev.role ?? null, at: rev.at ?? null, remarks: rev.remarks ?? null, verifiedAmount: rev.verifiedAmountPaise != null ? rupees(rev.verifiedAmountPaise) : null, verifiedEvidenceVersion: rev.verifiedEvidenceVersion ?? null, correction: rev.status === 'CORRECTION_REQUIRED' ? { journeyId: rev.correctionJourney ? String(rev.correctionJourney) : null, side: rev.correctionSide ?? 'BOTH', reason: rev.remarks ?? '' } : null },
+    // 2026-12-23: Operations verify -> Operation Head -> CMD (final). stage null = not in the chain (not verified / rejected).
+    approval: {
+      stage: approvalStageOf(r, status),
+      head: r.approval?.headAt ? { by: r.approval.headBy ? (names.get(String(r.approval.headBy)) ?? null) : null, at: r.approval.headAt, remarks: r.approval.headRemarks ?? null } : null,
+      cmd: r.approval?.cmdAt ? { by: r.approval.cmdBy ? (names.get(String(r.approval.cmdBy)) ?? null) : null, at: r.approval.cmdAt, remarks: r.approval.cmdRemarks ?? null } : null,
+      rejectedStage: status === 'REJECTED' ? (r.approval?.rejectedStage ?? null) : null,
+    },
     journeys: js.map(journeyView),
     ...(withHistory ? { history: r.history.map((h) => ({ at: h.at, action: h.action, by: h.by ? (names.get(String(h.by)) ?? null) : null, role: h.role ?? null, journeyId: h.journey ? String(h.journey) : null, reason: h.reason ?? null, evidenceVersion: h.evidenceVersion ?? null, amount: h.amountPaise != null ? rupees(h.amountPaise) : null })) } : {}),
   };
@@ -252,7 +276,7 @@ async function bumpEvidence(recordId: Types.ObjectId, action: string, actor: Act
   const reopen = r?.review?.status === 'VERIFIED' || r?.review?.status === 'REJECTED';
   await TravelRecord.updateOne(
     { _id: recordId },
-    { $inc: { evidenceVersion: 1, rev: 1 }, ...(reopen ? { $set: { 'review.status': null } } : {}), $push: { history: { $each: [push(action, actor, journey ? { journey } : {}), ...(reopen ? [push('REVIEW_REOPENED_BY_NEW_EVIDENCE', null)] : [])], $slice: -300 } } },
+    { $inc: { evidenceVersion: 1, rev: 1 }, ...(reopen ? { $set: { 'review.status': null, 'approval.stage': null, 'approval.rejectedStage': null } } : {}), $push: { history: { $each: [push(action, actor, journey ? { journey } : {}), ...(reopen ? [push('REVIEW_REOPENED_BY_NEW_EVIDENCE', null)] : [])], $slice: -300 } } },
   );
 }
 
@@ -608,13 +632,14 @@ export async function myFile(actor: Actor, projectId: string, fileId: string) {
 /* ------------------------------------------------------------------ Recce Operations (web) */
 
 export async function reviewList(actor: Actor, q: z.infer<typeof reviewQuery>) {
-  await assertReviewer(actor, q.projectId);
+  await assertViewer(actor, q.projectId);
   const filter: Record<string, unknown> = { project: oid(q.projectId) };
   if (q.userId) filter.user = oid(q.userId);
   const recs = (await TravelRecord.find(filter).lean()) as unknown as RecordLean[];
   let rows = await Promise.all(recs.map((r) => presentRecord(r, false)));
   if (q.mode) rows = rows.filter((r) => r.mode === q.mode || r.sessions.some((s) => s.mode === q.mode));
   if (q.status) rows = rows.filter((r) => r.status === q.status);
+  if (q.stage) rows = rows.filter((r) => r.approval.stage === q.stage);
   if (q.from || q.to) {
     const lo = q.from ? new Date(`${q.from}T00:00:00+05:30`).getTime() : -Infinity;
     const hi = q.to ? new Date(`${q.to}T23:59:59.999+05:30`).getTime() : Infinity;
@@ -632,23 +657,25 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewQuery>) {
       engineAmount: engineRows.length ? sum(engineRows.map((r) => r.engine!.amount)) : null, engineUnavailable: bike.length - engineRows.length,
       odometerDistanceKm: sum(bike.map((r) => r.totals.distanceKm)), odometerAmount: sum(bike.map((r) => r.totals.amount)),
       difference: comparable.length ? sum(comparable.map((r) => r.difference!)) : null, comparableEmployees: comparable.length,
+      // 2026-12-23: the approval chain (verified amount when sent): waiting Operation Head, waiting CMD, CMD approved.
+      approval: Object.fromEntries((['HEAD', 'CMD', 'APPROVED'] as const).map((st) => { const xs = rows.filter((r) => r.approval.stage === st); return [st, { count: xs.length, amount: sum(xs.map((r) => r.review.verifiedAmount ?? r.totals.amount)) }]; })) as Record<'HEAD' | 'CMD' | 'APPROVED', { count: number; amount: number }>,
       counts: { pendingVerification: count('PENDING_VERIFICATION'), verified: count('VERIFIED'), correctionRequired: count('CORRECTION_REQUIRED'), rejected: count('REJECTED'), incompleteTravel: count('INCOMPLETE_TRAVEL') },
     },
     rows,
   };
 }
 
-async function reviewerRecord(actor: Actor, recordId: string) {
+async function reviewerRecord(actor: Actor, recordId: string, viewOnly = false) {
   const r = (await TravelRecord.findById(recordId).lean()) as unknown as RecordLean | null;
   if (!r) throw AppError.notFound('Travel record not found');
-  await assertReviewer(actor, String(r.project));
+  await (viewOnly ? assertViewer : assertReviewer)(actor, String(r.project));
   return r;
 }
 export async function reviewDetail(actor: Actor, recordId: string) {
-  return presentRecord(await reviewerRecord(actor, recordId), true);
+  return presentRecord(await reviewerRecord(actor, recordId, true), true);
 }
 export async function reviewFile(actor: Actor, recordId: string, fileId: string) {
-  const r = await reviewerRecord(actor, recordId);
+  const r = await reviewerRecord(actor, recordId, true);
   return streamFile(await findFile(r._id, fileId));
 }
 
@@ -666,6 +693,8 @@ async function decide(actor: Actor, recordId: string, expectedRev: number, to: '
   const t = totalsOf(js);
   const engine = to === 'VERIFIED' ? await engineFor(String(r.project), String(r.user)) : null;
   const set: Record<string, unknown> = { 'review.status': to, 'review.by': oid(actor.id), 'review.role': actor.role, 'review.at': new Date(), 'review.remarks': opts.remarks ?? null };
+  // 2026-12-23: Verify sends the claim to the Operation Head; a rejection / correction takes it out of the chain.
+  Object.assign(set, to === 'VERIFIED' ? { approval: { stage: 'HEAD', rejectedStage: null } } : { 'approval.stage': null, 'approval.rejectedStage': null });
   if (to === 'VERIFIED') Object.assign(set, { 'review.verifiedEvidenceVersion': r.evidenceVersion, 'review.verifiedAmountPaise': t.amountPaise, 'review.engineSnapshot': engine ? { amountPaise: engine.amountPaise, source: engine.source, versionNo: engine.versionNo } : null, 'review.correctionJourney': null, 'review.correctionSide': null });
   if (to === 'CORRECTION_REQUIRED') Object.assign(set, { 'review.correctionJourney': oid(opts.journeyId!), 'review.correctionSide': opts.side ?? 'BOTH' });
   const action = to === 'VERIFIED' ? 'EVIDENCE_VERIFIED' : to === 'REJECTED' ? 'EVIDENCE_REJECTED' : 'CORRECTION_REQUESTED';
@@ -685,3 +714,45 @@ export async function requestCorrection(actor: Actor, id: string, b: z.infer<typ
   if (!(await BikeJourney.exists({ _id: b.journeyId, record: r._id }))) throw AppError.notFound('Journey not found in this travel record');
   return decide(actor, id, b.expectedRev, 'CORRECTION_REQUIRED', { remarks: b.reason, journeyId: b.journeyId, side: b.side });
 }
+
+/* ------------------------------------------------------------------ Operation Head / CMD approval (2026-12-23) */
+
+export const approverApproveBody = z.object({ expectedRev: z.number().int().min(0), remarks: z.string().trim().max(500).optional() }).strict();
+
+/**
+ * Operation Head / CMD decision on a petrol claim Operations verified. HEAD approves -> waiting CMD; CMD approves -> APPROVED
+ * (final). A rejection at either stage rejects the claim (review REJECTED, rejectedStage kept) and tells the person.
+ */
+async function approverDecide(actor: Actor, recordId: string, expectedRev: number, to: 'APPROVE' | 'REJECT', remarks?: string) {
+  const stage = approverStage(actor);
+  if (!stage) throw AppError.forbidden();
+  const r = (await TravelRecord.findById(recordId).lean()) as unknown as RecordLean | null;
+  if (!r) throw AppError.notFound('Travel record not found');
+  const live = await activeSessionIds(r);
+  const js = (await BikeJourney.find({ record: r._id }).lean()) as unknown as JourneyLean[];
+  const status = claimStatusOf(r, js, live);
+  const at = approvalStageOf(r, status);
+  // A repeated click after the same decision answers with the current state.
+  if (to === 'APPROVE' && ((stage === 'HEAD' && (at === 'CMD' || at === 'APPROVED')) || (stage === 'CMD' && at === 'APPROVED'))) return presentRecord(r, true);
+  if (at !== stage) throw new AppError(409, 'PETROL_NOT_AT_STAGE', stage === 'HEAD' ? 'This petrol claim is not waiting for the Operation Head.' : 'This petrol claim is not waiting for CMD.');
+  if (r.rev !== expectedRev) throw new AppError(409, 'STALE_TRAVEL_RECORD', 'The travel record changed. Refresh and try again.');
+  const now = new Date();
+  const who = stage === 'HEAD' ? 'head' : 'cmd';
+  const set: Record<string, unknown> = to === 'APPROVE'
+    ? { 'approval.stage': stage === 'HEAD' ? 'CMD' : 'APPROVED', [`approval.${who}By`]: oid(actor.id), [`approval.${who}At`]: now, [`approval.${who}Remarks`]: remarks ?? null }
+    : { 'review.status': 'REJECTED', 'review.by': oid(actor.id), 'review.role': actor.role, 'review.at': now, 'review.remarks': remarks ?? null, 'approval.stage': null, 'approval.rejectedStage': stage };
+  const action = `${stage}_${to === 'APPROVE' ? 'APPROVED' : 'REJECTED'}`;
+  const amountPaise = r.review?.verifiedAmountPaise ?? totalsOf(js).amountPaise;
+  const won = await TravelRecord.findOneAndUpdate({ _id: r._id, rev: expectedRev }, { $set: set, $inc: { rev: 1 }, $push: { history: { $each: [push(action, actor, { ...(remarks ? { reason: remarks } : {}), evidenceVersion: r.evidenceVersion, amountPaise })], $slice: -300 } } }, { new: true }).lean();
+  if (!won) throw new AppError(409, 'STALE_TRAVEL_RECORD', 'Someone already acted on this petrol claim. Refresh.');
+  await recordAudit({ actor, action: `PETROL_${action}`, entity: 'TravelRecord', entityId: String(r._id), project: r.project, ...(remarks ? { reason: remarks } : {}) }).catch(() => undefined);
+  if (to === 'REJECT' || stage === 'CMD') {
+    const pj = await Project.findById(r.project).select('code').lean();
+    const who2 = stage === 'HEAD' ? 'the Operation Head' : 'CMD';
+    void notify({ recipients: [String(r.user)], kind: 'ACTIVITY', title: to === 'REJECT' ? 'Petrol claim rejected' : 'Petrol claim approved', body: `${pj?.code ?? 'Project'}: your petrol claim (₹${rupees(amountPaise)}) was ${to === 'REJECT' ? `rejected by ${who2}. ${remarks ?? ''}` : 'approved by CMD.'}`.trim(), ...(pj ? { project: { _id: pj._id, code: pj.code } } : {}), actorId: actor.id, dedupe: (u) => `petrol-${action}:${String(r._id)}:${r.rev}:${u}` });
+  }
+  return presentRecord(won as unknown as RecordLean, true);
+}
+
+export const approverApprove = (actor: Actor, id: string, b: z.infer<typeof approverApproveBody>) => approverDecide(actor, id, b.expectedRev, 'APPROVE', b.remarks);
+export const approverReject = (actor: Actor, id: string, b: z.infer<typeof reasonBody>) => approverDecide(actor, id, b.expectedRev, 'REJECT', b.reason);

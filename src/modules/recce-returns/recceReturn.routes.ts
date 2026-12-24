@@ -44,7 +44,9 @@ recceReturnRouter.get(`${P}/:returnId/files/:fileId`, ...inhouse, asyncHandler(a
 
 // Recce Operations / Coordinator (Super Admin passes requireRole); projects limited to their existing scope inside the service.
 const ops = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
-recceReturnRouter.get('/cost/recce-returns', ...ops, asyncHandler(async (req, res) => ok(res, await svc.reviewList(actorOf(req), svc.reviewListQuery.parse(req.query)))));
-recceReturnRouter.get('/cost/recce-returns/:id/files/:fileId', ...ops, asyncHandler(async (req, res) => { const p = reviewParam.extend({ fileId: objectId }).parse(req.params); sendFile(res, await svc.reviewReturnFile(actorOf(req), p.id, p.fileId)); }));
+// 2026-12-23: reading is also open to the Operation Head / CMD (view only); the service checks who may read. Approve / reject stay Operations only.
+const viewers = [authenticate];
+recceReturnRouter.get('/cost/recce-returns', ...viewers, asyncHandler(async (req, res) => ok(res, await svc.reviewList(actorOf(req), svc.reviewListQuery.parse(req.query)))));
+recceReturnRouter.get('/cost/recce-returns/:id/files/:fileId', ...viewers, asyncHandler(async (req, res) => { const p = reviewParam.extend({ fileId: objectId }).parse(req.params); sendFile(res, await svc.reviewReturnFile(actorOf(req), p.id, p.fileId)); }));
 recceReturnRouter.post('/cost/recce-returns/:id/approve', ...ops, asyncHandler(async (req, res) => ok(res, await svc.approveReturn(actorOf(req), reviewParam.parse(req.params).id, svc.reviewBody.parse(req.body)))));
 recceReturnRouter.post('/cost/recce-returns/:id/reject', ...ops, asyncHandler(async (req, res) => ok(res, await svc.rejectReturn(actorOf(req), reviewParam.parse(req.params).id, svc.rejectBody.parse(req.body)))));

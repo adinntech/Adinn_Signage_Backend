@@ -14,6 +14,10 @@ import type { StoredFile } from '../files/storedFile.schema';
 import { notify } from '../notifications/notification.service';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
+import { Site } from '../sites/site.model';
+import { RecceSubmission } from '../recce-review/recceReview.model';
+import { ShopRefusal } from '../shop-refusal/shopRefusal.model';
+import { permissionsFor } from '../roles/roles';
 import { billAmount, parseMeta } from '../recce-bills/recceBill.service';
 import { projectMoney, returnAvailability, returnFromRequest, toPaise, toRupees } from '../suspense/suspense.service';
 import { OPEN_RETURN_STATUSES, RecceReturn, type RecceReturnStatus } from './recceReturn.model';
@@ -84,7 +88,41 @@ async function assertReviewer(actor: Actor, projectId: string) {
   await assertProjectAccess(actor, projectId);
 }
 
-const exceeds = (paise: number, available: number) =>
+/**
+ * 2026-12-23: view only. Operations / Coordinator as above; the Operation Head and CMD (approver permissions, every project,
+ * like their project tracking page) may read the returns and their photos but never approve or reject them.
+ */
+async function assertViewer(actor: Actor, projectId: string) {
+  const have = (permissionsFor(actor.role as never) ?? []) as readonly string[];
+  if (have.includes('inhouse:approve-head') || have.includes('inhouse:approve-cmd')) return;
+  await assertReviewer(actor, projectId);
+}
+
+/**
+ * 2026-12-23: a cash return is allowed only after the person's recce on the project is done: every in-house shop assigned
+ * to them has a submitted recce (submitted, under review, approved or rejected) or an approved refusal; none is still not
+ * started, in progress or in rework.
+ */
+const RECCE_DONE = ['SUBMITTED', 'UNDER_REVIEW', 'APPROVED', 'REJECTED'];
+async function assertRecceDone(actor: Actor, projectId: string) {
+  const sites = await Site.find({ project: projectId, assignedTo: actor.id, channel: 'IN_HOUSE', deletedAt: null }).select('_id').lean();
+  if (!sites.length) return;
+  const ids = sites.map((s) => s._id);
+  const [subs, refused] = await Promise.all([
+    RecceSubmission.find({ project: projectId, site: { $in: ids } }).select('site status').lean(),
+    ShopRefusal.find({ site: { $in: ids }, active: true, status: 'APPROVED' }).select('site').lean(),
+  ]);
+  const done = new Set([
+    ...subs.filter((s) => RECCE_DONE.includes(String(s.status))).map((s) => String(s.site)),
+    ...refused.map((r) => String(r.site)),
+  ]);
+  const open = sites.filter((s) => !done.has(String(s._id))).length;
+  if (open) {
+    throw new AppError(409, 'RECCE_NOT_COMPLETED', `Finish the recce of all your shops first: ${open} of ${sites.length} shop(s) are not submitted yet`, { open, total: sites.length });
+  }
+}
+
+const exceeds =(paise: number, available: number) =>
   new AppError(409, 'RETURN_EXCEEDS_AVAILABLE', `The return (₹${toRupees(paise)}) is more than the amount you can return on this project (₹${toRupees(available)})`, { available: toRupees(available), amount: toRupees(paise) });
 
 async function storeRowFiles(actor: Actor, project: Awaited<ReturnType<typeof projectInfo>>, returnId: Types.ObjectId, files: UploadedFile[], voice: UploadedFile[]) {
@@ -184,6 +222,7 @@ export async function submitReturns(actor: Actor, projectId: string, meta: z.inf
     if (already.some((r) => String(r.project) !== projectId)) throw AppError.conflict('This idempotency key was used for another project');
     return { batchId: already[0]!.batchId, returns: await presentAll(already as never) };
   }
+  await assertRecceDone(actor, projectId);
   const keys = meta.returns.map((r) => r.key);
   if (new Set(keys).size !== keys.length) throw AppError.badRequest('Two returns have the same row key');
   const known = new Set(keys.flatMap((k) => [`file_${k}`, `voice_${k}`]));
@@ -324,7 +363,7 @@ export async function myReturnFile(actor: Actor, projectId: string, returnId: st
 /* ------------------------------------------------------------------ Recce Operations (web /recce-tracking) */
 
 export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery>) {
-  await assertReviewer(actor, q.projectId);
+  await assertViewer(actor, q.projectId);
   const filter: Record<string, unknown> = { project: q.projectId };
   if (q.userId) filter.user = q.userId;
   if (q.from || q.to) {
@@ -365,15 +404,15 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery
   };
 }
 
-async function reviewerReturn(actor: Actor, returnId: string) {
+async function reviewerReturn(actor: Actor, returnId: string, viewOnly = false) {
   const r = await RecceReturn.findById(returnId);
   if (!r) throw AppError.notFound('Return not found');
-  await assertReviewer(actor, String(r.project));
+  await (viewOnly ? assertViewer : assertReviewer)(actor, String(r.project));
   return r;
 }
 
 export async function reviewReturnFile(actor: Actor, returnId: string, fileId: string) {
-  const r = await reviewerReturn(actor, returnId);
+  const r = await reviewerReturn(actor, returnId, true);
   return streamOf(r.toObject() as never, fileId);
 }
 

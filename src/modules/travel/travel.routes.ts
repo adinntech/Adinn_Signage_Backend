@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { authenticate, requireRole } from '../../common/auth.middleware';
+import { authenticate, requireAnyPermission, requireRole } from '../../common/auth.middleware';
 import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
 import { env } from '../../config/env';
@@ -48,9 +48,15 @@ travelRouter.get(`${P}/files/:fileId`, ...inhouse, asyncHandler(async (req, res)
 
 // Recce Operations / Coordinator (Super Admin passes requireRole). Client Servicing, Finance, BD, Management: refused by the role gate.
 const ops = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
-travelRouter.get('/cost/petrol-claims', ...ops, asyncHandler(async (req, res) => ok(res, await svc.reviewList(A(req), svc.reviewQuery.parse(req.query)))));
-travelRouter.get('/cost/petrol-claims/:id', ...ops, asyncHandler(async (req, res) => ok(res, await svc.reviewDetail(A(req), idParam.parse(req.params).id))));
-travelRouter.get('/cost/petrol-claims/:id/files/:fileId', ...ops, asyncHandler(async (req, res) => { const p = idParam.extend({ fileId: objectId }).parse(req.params); sendFile(res, await svc.reviewFile(A(req), p.id, p.fileId)); }));
+// 2026-12-23: reading is also open to the Operation Head / CMD (the service checks who may read).
+const viewers = [authenticate];
+const approvers = [authenticate, requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd')];
+travelRouter.get('/cost/petrol-claims', ...viewers, asyncHandler(async (req, res) => ok(res, await svc.reviewList(A(req), svc.reviewQuery.parse(req.query)))));
+travelRouter.get('/cost/petrol-claims/:id', ...viewers, asyncHandler(async (req, res) => ok(res, await svc.reviewDetail(A(req), idParam.parse(req.params).id))));
+travelRouter.get('/cost/petrol-claims/:id/files/:fileId', ...viewers, asyncHandler(async (req, res) => { const p = idParam.extend({ fileId: objectId }).parse(req.params); sendFile(res, await svc.reviewFile(A(req), p.id, p.fileId)); }));
 travelRouter.post('/cost/petrol-claims/:id/verify', ...ops, asyncHandler(async (req, res) => ok(res, await svc.verifyEvidence(A(req), idParam.parse(req.params).id, svc.reviewBody.parse(req.body)))));
 travelRouter.post('/cost/petrol-claims/:id/request-correction', ...ops, asyncHandler(async (req, res) => ok(res, await svc.requestCorrection(A(req), idParam.parse(req.params).id, svc.correctionRequestBody.parse(req.body)))));
 travelRouter.post('/cost/petrol-claims/:id/reject', ...ops, asyncHandler(async (req, res) => ok(res, await svc.rejectEvidence(A(req), idParam.parse(req.params).id, svc.reasonBody.parse(req.body)))));
+// 2026-12-23: Operation Head -> CMD approval of a verified petrol claim (stage from the approver's permission).
+travelRouter.post('/cost/petrol-claims/:id/approver-approve', ...approvers, asyncHandler(async (req, res) => ok(res, await svc.approverApprove(A(req), idParam.parse(req.params).id, svc.approverApproveBody.parse(req.body)))));
+travelRouter.post('/cost/petrol-claims/:id/approver-reject', ...approvers, asyncHandler(async (req, res) => ok(res, await svc.approverReject(A(req), idParam.parse(req.params).id, svc.reasonBody.parse(req.body)))));
