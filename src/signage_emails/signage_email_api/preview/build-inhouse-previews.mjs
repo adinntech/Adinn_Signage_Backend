@@ -22,8 +22,8 @@ const inr = (v) => {
   return (neg ? '-' : '') + '₹' + (rest ? rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',') + ',' : '') + last + '.' + d;
 };
 
-const hello = () => para('Dear Finance Team,') + para('The payment details are furnished below for your processing.');
-const closing = (t) => para(esc(t + ' Please quote the Request ID in your confirmation reply.')) + para('Thank you.');
+const hello = () => para('Dear Finance Team,');
+const closing = () => '';
 const start = (title, sub = '', requestId = '') =>
   `<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet"><title>${esc(title)} (preview)</title></head>` +
   `<body style="margin:0;padding:0;background:#f2f2f2;font-family:${F};color:${INK}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f2f2f2"><tr><td align="center" style="padding:20px 8px">` +
@@ -248,3 +248,13 @@ writeFileSync(join(out, 'inhouse-two-persons-part-release.html'),
   end('Regards,', 'Recce Operations Team'));
 
 console.log('Wrote the inhouse and vendor payment preview .html files in', out);
+
+// Vendor advance / full payment: the short approval mail with one table (mirror of the advance/full branch of the PHP template)
+const approvalMail = (file, what, column, amount, balance, status) => {
+  const cell = (v, x = '') => `<td style="border:1px solid #000;padding:9px 10px;font-size:13px;text-align:center${x}">${esc(v)}</td>`;
+  const head = ['S.No', 'Project No', 'Vendor', 'Client', 'PO No', 'Bill Value', column, 'Balance Amount', 'Work', 'Work Status'].map((h) => `<th style="border:1px solid #000;background:#ccccff;padding:9px 10px;font-size:13px">${esc(h)}</th>`).join('');
+  writeFileSync(join(out, file), `<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>${what} (preview)</title></head><body style="margin:0;padding:16px;font-family:Arial,Helvetica,sans-serif;color:#222"><p style="font-size:14px">Dear Sir,</p><p style="font-size:14px">Please approve to provide <strong>Rs.${amount}/-</strong> ${what} against the PO for the mentioned work.</p><table cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:14px 0"><tr>${head}</tr><tr>${cell('1')}${cell('22070277')}${cell('Gk Digital')}${cell('Amul - Dindigul')}${cell('51165')}${cell('10,500.00')}${cell(amount, ';color:#e00000;font-weight:700')}${cell(balance)}${cell('Signage Recce Work')}${cell(status)}</tr></table><p style="font-size:14px">Kindly approve.</p><p style="font-size:13px;line-height:1.8;margin-top:28px">Thanks &amp; Regards,<br>Kathirmani S<br>6383616704</p></body></html>`);
+};
+approvalMail('vendor-payment-advance.html', 'Vendor Advance', '1st Advance Required Amount*', '4,550', '5,950.00', '85% Complete');
+approvalMail('vendor-payment-advance-85.html', 'Vendor Advance', '1st Advance Required Amount*', '4,550', '5,950.00', '85% Complete');
+approvalMail('vendor-payment-full.html', 'Vendor Full Payment', 'Full Payment Required Amount*', '10,500', '0.00', '100% Complete');

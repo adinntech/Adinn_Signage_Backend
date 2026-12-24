@@ -32,7 +32,7 @@ if(strtoupper((string)($a['kind']??''))==='OVERFLOW'){
  $cell=function(string $t,string $al='left',string $x=''):string{return '<td align="'.$al.'" valign="top" style="padding:9px 8px;border-bottom:1px solid #ececec;font-size:12.5px;color:'.MAIL_INK.';'.$x.'">'.esc($t).'</td>';};
  pageStart('Recce Allowance - Overflow Payment','',$config,'tag',(string)($data['requestId']??''));
  if(!empty($data['bodyHtml']))echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';
- financeGreeting($data,'The approved bills have exceeded the amount issued. The overflow payment details are furnished below for your processing.');
+ financeGreeting($data);
  echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','Recce Period',$p['period']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??''],['','Project Allocation',$p['projectAllocation']??'']]));
  $pay=0.0;
  foreach($people as $one){
@@ -53,11 +53,8 @@ if(strtoupper((string)($a['kind']??''))==='OVERFLOW'){
    echo card('Overflow Bills',$t.'</table>');
   }
   echo card('Bank Details',rowsHtml([['','Bank',$acc['bank']??''],['','Account Holder',$acc['holder']??''],['','Account Number',$acc['number']??''],['','IFSC Code',$acc['ifsc']??''],['','Mobile Number',$acc['mobile']??'']]));
-  $ap=is_array($one['approval']??null)?$one['approval']:[];
-  if($ap)echo card('Approval',rowsHtml([['','Operations',$ap['operations']??''],['','Operation Head',$ap['operationHead']??''],['','CMD',$ap['cmd']??''],['','Released By',$ap['releasedBy']??''],['','Released At',$ap['releasedAt']??'']]));
  }
  attachmentsCard($data,'Attachments');
- financeClosing('Kindly arrange the overflow payment of '.inr($pay).'.');
  pageEnd('Regards,','Recce Operations Team',$config);
  return;
 }
@@ -95,7 +92,7 @@ pageStart('Recce Allowance - Payment Approved','',$config,'tag',(string)($data['
 /* The message written on the CRM mail screen (cleaned to simple tags by index_signage.php); the default wording is the fallback. */
 if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
 
-financeGreeting($data,'The recce allowance has been approved. The payment details are furnished below for your processing.');
+financeGreeting($data);
 
 /* 1. Project details */
 echo card('Project Details',rowsHtml([
@@ -159,5 +156,4 @@ foreach($people as $i=>$one){
 echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;background:#f2f2f2;border:1px solid #dddddd;border-radius:9px"><tr><td style="padding:13px 16px"><div style="font-size:15px;font-weight:700;color:'.MAIL_NAVY.'">Grand Total</div><div style="font-size:12px;color:'.MAIL_MUTED.'">Payment for '.esc($count.' employee'.($count===1?'':'s')).'</div></td><td align="right" style="padding:13px 16px;font-size:22px;font-weight:700;color:'.MAIL_ACCENT.'">'.esc(inr($grand)).'</td></tr></table>';
 
 attachmentsCard($data,'Attachments');
-financeClosing('Kindly process the payment'.($relNow!==null?' of '.inr($relNow):'').' under the Suspense Account.');
 pageEnd('Regards,','Recce Operations Team',$config);

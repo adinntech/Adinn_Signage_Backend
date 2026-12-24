@@ -269,7 +269,6 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
     else m.set(String(p.userId), { ...p, rows: [...p.rows] });
     return m;
   }, new Map<string, (typeof people)[number]>()).values()];
-  const who = groups.map((p) => escapeHtml(p.name)).join(', ');
   // 2026-12-15: an added share. Add-on (2026-12-16): only the added shops; merged: the parts.
   const notes = people.flatMap((p) => {
     const i = p.item;
@@ -282,7 +281,7 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   });
   const releases = people.filter((p) => p.item.releaseAmount != null && p.item.releaseAmount < p.item.amount)
     .map((p) => `<li><strong>${escapeHtml(p.name)}</strong>: approved ${rupees(p.item.amount)} · <strong>1st release now ${rupees(p.item.releaseAmount!)}</strong> · balance ${rupees(r2(p.item.amount - p.item.releaseAmount!))} after the bills of the 1st release are approved</li>`);
-  const body = `<p>Dear Finance Team,</p><p>CMD (${escapeHtml(cmdName)}) has approved the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>: <strong>${who}</strong>${shopCount ? ` = <strong>${shopCount} shop${shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(grand)}</strong>.</p><p>The allowance lines and the account details are given below.</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}${notes.length ? `<p>Added shops:</p><ul>${notes.join('')}</ul>` : ''}${releases.length ? `<p>Released in two parts:</p><ul>${releases.join('')}</ul>` : ''}`;
+  const body = `<p>Dear Finance Team,</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}${notes.length ? `<p>Added shops:</p><ul>${notes.join('')}</ul>` : ''}${releases.length ? `<p>Released in two parts:</p><ul>${releases.join('')}</ul>` : ''}`;
   const dataOf = (p: (typeof people)[number]) => mailData({ rows: p.rows, total: p.total, account: p.account, projectCode: project.code, projectName: project.name, shopCount: p.shops, employee: p.name, employeeId: p.employeeId, requestedBy: cmdName });
   // One person: the usual layout. Several: `people` (the PHP template draws a block per person and the grand total).
   // Project block: every line's shops and the whole recce period (not the first person's only).

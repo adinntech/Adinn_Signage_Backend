@@ -51,6 +51,33 @@ $percent=min(100.0,max(0.0,$num($s['workPercent']??0)));
 $relNow=isset($s['releaseNowValue'])?min($num($s['releaseNowValue']),$heldLeft):max(0.0,round($approved*$percent/100,2)-$released);
 $relHold=isset($s['holdValue'])?$num($s['holdValue']):max(0.0,$approved-$released-$relNow);
 
+/* Advance and full payment: a short approval mail with one table (the format the team already uses). */
+if($kind==='advance'||$kind==='full'){
+ $amount=$kind==='advance'?$relNow:$heldLeft;
+ $bill=isset($s['billValue'])?$num($s['billValue']):$approved;
+ $balance=max(0.0,$bill-$released-$amount);
+ $plain=function(float $n):string{return str_replace('₹','',inr($n));};
+ $status=trim((string)($s['workStatus']??''));
+ if($status===''&&($percent>0||$kind==='full'))$status=($percent>0?$percent:100).'% Complete';
+ $what=$kind==='advance'?'Vendor Advance':'Vendor Full Payment';
+ $by=is_array($s['requestedBy']??null)?$s['requestedBy']:[];
+ $f="font-family:Arial,Helvetica,sans-serif;color:#222222;";
+ $head=['S.No','Project No','Vendor','Client','PO No','Bill Value',$kind==='advance'?'1st Advance Required Amount*':'Full Payment Required Amount*','Balance Amount','Work','Work Status'];
+ $vals=['1',(string)($p['code']??''),(string)($v['vendorName']??''),(string)($p['client']??''),(string)($s['poNo']??''),$plain($bill),$plain($amount),$plain($balance),(string)($s['workName']??''),$status];
+ echo '<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>'.esc($what).'</title></head><body style="margin:0;padding:16px;background:#ffffff;'.$f.'">';
+ if(!empty($data['bodyHtml']))echo '<div style="font-size:14px;line-height:1.7">'.$data['bodyHtml'].'</div>';
+ else echo '<p style="font-size:14px">Dear Sir,</p><p style="font-size:14px">Please approve to provide <strong>Rs.'.esc(preg_replace('/\.00$/','',$plain($amount))).'/-</strong> '.esc($what).' against the PO for the mentioned work.</p>';
+ echo '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:14px 0;'.$f.'"><tr>';
+ foreach($head as $h)echo '<th style="border:1px solid #000000;background:#ccccff;padding:9px 10px;font-size:13px;text-align:center">'.esc($h).'</th>';
+ echo '</tr><tr>';
+ foreach($vals as $i=>$val)echo '<td style="border:1px solid #000000;padding:9px 10px;font-size:13px;text-align:center'.($i===6?';color:#e00000;font-weight:700':'').'">'.esc($val).'</td>';
+ echo '</tr></table>';
+ echo '<p style="font-size:14px">Kindly approve.</p>';
+ echo '<p style="font-size:13px;line-height:1.8;margin-top:28px">Thanks &amp; Regards,<br>'.esc((string)($by['name']??'Recce Operations Team')).((($by['mobile']??'')!=='')?'<br>'.esc($by['mobile']):'').'</p>';
+ echo '<p style="font-size:11px;color:#888888">Request ID: '.esc($data['requestId']??'').'</p></body></html>';
+ return;
+}
+
 if($kind==='advance'){
  $title='Vendor Payment - Advance Release Request';$sub='The vendor cost is approved. Please release only a part now; the rest stays on hold until the work is verified.';
  $typeLabel='Advance Payment';
@@ -68,8 +95,7 @@ if($kind==='advance'){
  $typeLabel='Balance Payment';$headLabel='Balance to Release';$headline=$balanceDue;$headBg='#e8f5ec';$headBd='#bfe3c9';
 }
 pageStart($title,'',$config,'tag',(string)($data['requestId']??''));
-$intro=['advance'=>($percent>0?$percent.'% of the work has been completed. ':'').'The vendor advance payment details are furnished below for your processing.','full'=>'The vendor payment details are furnished below for release of the full approved amount.','balance'=>'The work has been verified. The vendor balance payment details are furnished below for your processing.','extra'=>'The verified work exceeds the approved vendor cost. The details are furnished below for approval.','recover'=>'The verified work is lower than the amount paid. The excess amount details are furnished below.'];
-financeGreeting($data,$intro[$kind]);
+financeGreeting($data);
 
 /* A message written on the CRM mail screen (cleaned to simple tags by index_signage.php); no default text under the title. */
 if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
@@ -179,12 +205,8 @@ if($kind==='extra'){
  replyChoices('Please reply to this email with exactly one of the following:');
  noteBar('APPROVED pays the extra '.inr($extra).' together with the balance on hold. NOT APPROVED pays only the approved balance. Please keep the Request ID in the subject.');
 }elseif($kind==='recover'){
- financeClosing('Kindly verify the receipt of '.inr($recover).' from the vendor, or adjust it against the next payment.');
 }elseif($kind==='advance'){
- financeClosing('Kindly process the advance payment of '.inr($relNow).' under the Suspense Account.');
 }elseif($kind==='full'){
- financeClosing('Kindly process the payment of '.inr($heldLeft).'.');
 }else{
- financeClosing('Kindly process the balance payment of '.inr($balanceDue).' under the Suspense Account.');
 }
 pageEnd('Regards,','Recce Operations Team',$config);

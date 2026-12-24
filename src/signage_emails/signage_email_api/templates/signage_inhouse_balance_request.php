@@ -60,7 +60,7 @@ if($people){
  $titles=['balance'=>'Inhouse Allowance - Balance Release Request','extra'=>'Inhouse Allowance - Extra Amount Approval','recover'=>'Inhouse Allowance - Excess Amount Return'];
  pageStart($titles[$kind],'',$config,'tag',(string)($data['requestId']??''));
  noteBlock($data,'Message');
- financeGreeting($data,$kind==='recover'?'The bill settlement for the persons below has been completed, and the unspent amount is to be returned.':'The allowance settlement details for the persons below are furnished for your processing.');
+ financeGreeting($data);
  echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','Recce Period',$p['period']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??'']]));
  $cell=function(string $t,bool $head=false,string $al='right',string $col=MAIL_INK):string{return '<td align="'.$al.'" valign="top" style="padding:9px 6px;border-bottom:1px solid #ececec;font-size:'.($head?'10.5px;font-weight:700;text-transform:uppercase;background:#f5f5f5':'12px').';color:'.$col.'">'.esc($t).'</td>';};
  foreach($rowsSum as $i=>$r){
@@ -77,7 +77,6 @@ if($people){
  echo card('Overall Amount Summary',$o);
  attachmentsCard($data,'Attachments','','','Bills and the verification sheet');
  if($kind==='extra')replyChoices();
- financeClosing('Total amount to be released: '.inr($tot['give']).'. Total amount to be returned: '.inr($tot['back']).'. Kindly verify and process accordingly.');
  pageEnd('Regards,','Recce Operations Team',$config);
  return;
 }
@@ -97,7 +96,7 @@ pageStart($title,'',$config,'tag',(string)($data['requestId']??''));
 /* A message written on the CRM mail screen (cleaned to simple tags by index_signage.php); no default text under the title. */
 if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
 
-financeGreeting($data,$kind==='recover'?'The bills have been verified and the unspent amount is to be returned. The details are furnished below.':($kind==='extra'?'The verified bills exceed the approved amount. The details are furnished below for approval.':'The bills have been verified. The balance payment details are furnished below for your processing.'));
+financeGreeting($data);
 
 /* 1. Project details */
 echo card('Project Details',rowsHtml([
@@ -184,8 +183,6 @@ if($kind==='extra'){
  replyChoices('Please reply to this email with exactly one of the following:');
  noteBar('APPROVED releases the extra '.inr($extra).' together with the balance on hold. NOT APPROVED releases only the approved balance. Please keep the Request ID in the subject.');
 }elseif($kind==='recover'){
- financeClosing('Kindly verify the receipt of '.inr($recover).' from '.(string)($emp['name']??'the employee').'.');
 }else{
- financeClosing('Kindly process the balance payment of '.inr($balanceDue).' under the Suspense Account.');
 }
 pageEnd('Regards,','Recce Operations Team',$config);
