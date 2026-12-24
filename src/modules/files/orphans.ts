@@ -5,6 +5,7 @@ import { DeleteObjectsCommand, ListObjectsV2Command, S3Client } from '@aws-sdk/c
 import { env } from '../../config/env';
 import { Project } from '../projects/project.model';
 import { getStorageFor } from './storage';
+import { safeSegment } from './file.categories';
 import { sweepOrphanRecords } from '../projects/project.cascade';
 
 /**
@@ -13,6 +14,17 @@ import { sweepOrphanRecords } from '../projects/project.cascade';
  */
 const OWNED = ['BD/Client_Details/', 'Recce/', 'Operations/'];
 const owned = (key: string) => OWNED.some((p) => key.startsWith(p));
+
+/**
+ * 2026-12-24: files of a project that still exists are never swept, whatever record holds them (odometer photos, recce bills,
+ * returns, refusals ... live in their own records, not in project.files). Only a deleted project's files go.
+ * The project folder of a key: Recce/<client>/<code>/..., Operations/<client>/<code>/..., BD/Client_Details/<client>/<code>/...
+ */
+const projectFolderOf = (key: string) => key.split('/')[key.startsWith('BD/') ? 3 : 2] ?? '';
+async function liveProjectFolders(): Promise<Set<string>> {
+  const codes = (await Project.distinct('code')) as unknown[];
+  return new Set(codes.filter(Boolean).map((c) => safeSegment(String(c), 'Project')));
+}
 
 /** Every storage key some project still records (including hidden evidence, whose object is kept on purpose). */
 export async function recordedKeys(): Promise<Set<string>> {
@@ -30,12 +42,12 @@ async function walk(dir: string): Promise<string[]> {
   return out;
 }
 
-async function sweepLocal(recorded: Set<string>, cutoff: number, apply: boolean): Promise<string[]> {
+async function sweepLocal(recorded: Set<string>, live: Set<string>, cutoff: number, apply: boolean): Promise<string[]> {
   const root = path.resolve(process.cwd(), env.LOCAL_UPLOAD_PATH);
   const found: string[] = [];
   for (const f of await walk(root)) {
     const key = path.relative(root, f).split(path.sep).join('/');
-    if (!owned(key) || recorded.has(key) || (await fs.stat(f)).mtimeMs > cutoff) continue;
+    if (!owned(key) || recorded.has(key) || live.has(projectFolderOf(key)) || (await fs.stat(f)).mtimeMs > cutoff) continue;
     found.push(key);
     if (apply) await fs.rm(f, { force: true });
   }
@@ -47,7 +59,7 @@ async function sweepLocal(recorded: Set<string>, cutoff: number, apply: boolean)
 
 const spacesConfigured = () => !!(env.DO_SPACES_BUCKET && env.DO_SPACES_ENDPOINT && env.DO_SPACES_REGION && env.DO_SPACES_KEY && env.DO_SPACES_SECRET);
 
-async function sweepSpaces(recorded: Set<string>, cutoff: number, apply: boolean): Promise<string[]> {
+async function sweepSpaces(recorded: Set<string>, live: Set<string>, cutoff: number, apply: boolean): Promise<string[]> {
   const c = new S3Client({ region: env.DO_SPACES_REGION!, endpoint: env.DO_SPACES_ENDPOINT!, credentials: { accessKeyId: env.DO_SPACES_KEY!, secretAccessKey: env.DO_SPACES_SECRET! } });
   const prefix = `${env.STORAGE_PREFIX}/`; // only this app's folder; other apps sharing the bucket are never touched
   const found: string[] = [];
@@ -55,7 +67,8 @@ async function sweepSpaces(recorded: Set<string>, cutoff: number, apply: boolean
   do {
     const r = await c.send(new ListObjectsV2Command({ Bucket: env.DO_SPACES_BUCKET!, Prefix: prefix, ContinuationToken: token }));
     for (const o of r.Contents ?? []) {
-      if (!o.Key || !owned(o.Key.slice(prefix.length)) || recorded.has(o.Key.slice(prefix.length)) || (o.LastModified?.getTime() ?? 0) > cutoff) continue;
+      const k = o.Key?.slice(prefix.length) ?? '';
+      if (!o.Key || !owned(k) || recorded.has(k) || live.has(projectFolderOf(k)) || (o.LastModified?.getTime() ?? 0) > cutoff) continue;
       found.push(o.Key);
     }
     token = r.NextContinuationToken;
@@ -71,10 +84,10 @@ async function sweepSpaces(recorded: Set<string>, cutoff: number, apply: boolean
  * Automated tests never touch the real bucket.
  */
 export async function sweepOrphans(opts: { apply: boolean; graceMs: number }): Promise<string[]> {
-  const recorded = await recordedKeys();
+  const [recorded, live] = await Promise.all([recordedKeys(), liveProjectFolders()]);
   const cutoff = Date.now() - opts.graceMs;
-  const found = await sweepLocal(recorded, cutoff, opts.apply);
-  if (spacesConfigured() && env.NODE_ENV !== 'test') found.push(...(await sweepSpaces(recorded, cutoff, opts.apply)));
+  const found = await sweepLocal(recorded, live, cutoff, opts.apply);
+  if (spacesConfigured() && env.NODE_ENV !== 'test') found.push(...(await sweepSpaces(recorded, live, cutoff, opts.apply)));
   return found;
 }
 

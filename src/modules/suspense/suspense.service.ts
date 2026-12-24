@@ -9,6 +9,7 @@ import { User } from '../users/user.model';
 import { Suspense, SuspenseBalance } from './suspense.model';
 import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
 import { OPEN_RETURN_STATUSES, RecceReturn } from '../recce-returns/recceReturn.model';
+import { TravelRecord } from '../travel/travel.model';
 
 /* ---------- money: integer paise inside, rupees (2 decimals max) outside ---------- */
 export const toPaise = (rupees: number) => Math.round(rupees * 100);
@@ -87,15 +88,18 @@ export async function returnAvailability(userId: string, projectId: string, excl
   const project = new Types.ObjectId(projectId);
   const rFilter: Record<string, unknown> = { user, project, status: { $in: OPEN_RETURN_STATUSES } };
   if (excludeReturnId) rFilter._id = { $ne: new Types.ObjectId(excludeReturnId) };
-  const [rows, bills, returns] = await Promise.all([
+  const [rows, bills, returns, petrol] = await Promise.all([
     Suspense.find({ user, project, status: 'ISSUED' }).select('status issuedPaise settledPaise returnedPaise').lean() as unknown as Promise<Row[]>,
     RecceBill.find({ user, project, status: { $in: OPEN_BILL_STATUSES } }).select('amountPaise').lean(),
     RecceReturn.find(rFilter).select('amountPaise').lean(),
+    // 2026-12-24 (Stage E): a petrol claim Operations verified and still with the Operation Head / CMD is paid from this cash first.
+    TravelRecord.find({ user, project, 'review.status': 'VERIFIED', 'approval.stage': { $in: ['HEAD', 'CMD', null] } }).select('review.verifiedAmountPaise').lean(),
   ]);
   const outstanding = rows.reduce((n, r) => n + outstandingOf(r), 0);
   const openBills = bills.reduce((n, b) => n + (b.amountPaise as number), 0);
   const openReturns = returns.reduce((n, b) => n + (b.amountPaise as number), 0);
-  return { outstanding, openBills, openReturns, available: Math.max(0, outstanding - openBills - openReturns) };
+  const openPetrol = petrol.reduce((n, r) => n + ((r.review as { verifiedAmountPaise?: number } | undefined)?.verifiedAmountPaise ?? 0), 0);
+  return { outstanding, openBills, openReturns, openPetrol, available: Math.max(0, outstanding - openBills - openPetrol - openReturns) };
 }
 /** Additive return keys (existing keys keep their meaning). `available` is in paise or undefined when not computed. */
 const returnKeys = (t: ReturnTotals | undefined, available?: number) => ({

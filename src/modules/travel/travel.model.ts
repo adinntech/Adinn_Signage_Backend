@@ -90,6 +90,8 @@ const historySchema = new Schema(
     reason: String,
     evidenceVersion: Number,
     amountPaise: Number,
+    /** 2026-12-24: AMOUNT_CHANGED_*: the approved amount before the change (amountPaise = after). */
+    fromPaise: Number,
   },
   { _id: false },
 );
@@ -126,6 +128,53 @@ const travelRecordSchema = new Schema(
       engineSnapshot: { amountPaise: Number, source: String, versionNo: Number },
       correctionJourney: { type: Schema.Types.ObjectId },
       correctionSide: { type: String, enum: ['START', 'END', 'BOTH', null], default: null },
+    },
+    /**
+     * 2026-12-23: petrol approval chain after Operations verify the evidence: HEAD (waiting Operation Head) -> CMD (waiting CMD)
+     * -> APPROVED (CMD final). Null = not verified yet. A Head / CMD rejection sets review.status REJECTED and keeps rejectedStage.
+     */
+    approval: {
+      stage: { type: String, enum: ['HEAD', 'CMD', 'APPROVED', null], default: null },
+      headBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      headAt: Date,
+      headRemarks: String,
+      cmdBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      cmdAt: Date,
+      cmdRemarks: String,
+      rejectedStage: { type: String, enum: ['HEAD', 'CMD', null], default: null },
+      /**
+       * 2026-12-24 (Stage E): at CMD's final approval the petrol amount is paid like a bill: WITHIN = settled from the cash the
+       * person holds; ADJUST = from the pending release (paid back with it, settled when it is released); PAY = above the
+       * allocation (petrol overflow), released by CMD ("Release overflow amount") and then marked paid. Paise.
+       */
+      withinPaise: Number,
+      adjustPaise: Number,
+      adjustDonePaise: Number,
+      adjustedAt: Date,
+      payPaise: Number,
+      paidAt: Date,
+      paidBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      settlement: { type: [Schema.Types.Mixed], default: undefined },
+    },
+    /**
+     * 2026-12-24 batches: each CMD final approval locks the journeys it covered as one batch and keeps how that batch is paid
+     * (WITHIN from cash / ADJUST from the pending release / PAY above the allocation, released by CMD). Journeys after it make a
+     * new claim (only the journeys no batch covers), verified and approved again. The approval.* money fields above are legacy.
+     */
+    batches: {
+      type: [{
+        no: { type: Number, required: true },
+        journeys: { type: [Schema.Types.ObjectId], default: [] },
+        evidenceVersion: Number,
+        claimedPaise: Number,
+        approvedPaise: Number,
+        headBy: { type: Schema.Types.ObjectId, ref: 'User' }, headAt: Date,
+        cmdBy: { type: Schema.Types.ObjectId, ref: 'User' }, cmdAt: Date,
+        withinPaise: Number, adjustPaise: Number, adjustDonePaise: Number, adjustedAt: Date,
+        payPaise: Number, paidAt: Date, paidBy: { type: Schema.Types.ObjectId, ref: 'User' },
+        settlement: { type: [Schema.Types.Mixed], default: undefined },
+      }],
+      default: undefined,
     },
     history: { type: [historySchema], default: [] },
     rev: { type: Number, default: 0 },

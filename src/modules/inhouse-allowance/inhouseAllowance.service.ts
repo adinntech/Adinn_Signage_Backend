@@ -344,7 +344,8 @@ export async function balanceReleases() {
 
 /**
  * Releases the balance of one in-house suspense (only once the first release is cleared and no bill of the person is waiting) and
- * mails Accounts. 2026-12-19: approved overflow above the first release is taken off: the person gets the balance less it.
+ * mails Accounts. 2026-12-24: the whole balance is paid; approved overflow above the first release (inside the allocation) is
+ * the person's own money already spent, reimbursed in it and settled against those bills.
  */
 export async function releaseBalance(id: string, actor: Actor) {
   const r = await Suspense.findById(id);
@@ -361,17 +362,18 @@ export async function releaseBalance(id: string, actor: Actor) {
   const adjust = Math.round((info?.adjust ?? 0) * 100);
   const done = await Suspense.findOneAndUpdate(
     { _id: r._id, issuedPaise: first, status: r.status },
-    { $set: { issuedPaise: r.amountPaise, status: 'ISSUED', balanceReleasedAt: new Date(), balanceReleasedBy: actor.id }, $push: { history: { by: actor.id, action: 'BALANCE_RELEASED', note: `Balance ₹${bal / 100} released (first ₹${first / 100} cleared)${adjust ? `, overflow ₹${adjust / 100} taken off: ₹${(bal - adjust) / 100} to pay` : ''}` } } },
+    { $set: { issuedPaise: r.amountPaise, status: 'ISSUED', balanceReleasedAt: new Date(), balanceReleasedBy: actor.id }, $push: { history: { by: actor.id, action: 'BALANCE_RELEASED', note: `Balance ₹${bal / 100} released (first ₹${first / 100} cleared)${adjust ? `, of it ₹${adjust / 100} pays back the overflow the person already spent` : ''}` } } },
     { returnDocument: 'after' },
   );
   if (!done) throw AppError.conflict('This balance was just released');
   // The overflow already spent is settled against the released balance; the person's free cash is the rest.
   let adjusted = adjust ? await settleAdjustments(String(r.user), String(r.project), adjust, actor) : 0;
-  // 2026-12-20: one retry (a bill changed meanwhile); the person is never paid for overflow already spent, so net = balance - adjust.
+  // 2026-12-20: one retry (a bill changed meanwhile).
   if (adjusted < adjust) adjusted += await settleAdjustments(String(r.user), String(r.project), adjust - adjusted, actor);
   if (adjusted < adjust) console.error('overflow adjustment left over after release', { suspense: String(r._id), left: adjust - adjusted });
-  const net = bal - adjust;
-  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}${adjust ? ` (overflow ₹${adjust / 100} taken off, ₹${net / 100} to pay)${adjusted < adjust ? `; ₹${(adjust - adjusted) / 100} of it still to settle against the bills` : ''}` : ''}` });
+  // 2026-12-24: the whole balance is paid to the person; the overflow they already spent (own money) is reimbursed in it, not cut.
+  const net = bal;
+  await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}${adjust ? ` (₹${net / 100} to pay, of it ₹${adjust / 100} reimburses overflow already spent)${adjusted < adjust ? `; ₹${(adjust - adjusted) / 100} of it still to settle against the bills` : ''}` : ''}` });
   const mail = net > 0
     ? await mailBalance(done, first / 100, net / 100, actor, adjust / 100).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }))
     : { sent: 0 };
@@ -391,10 +393,10 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: import('mo
   const total = s.amountPaise / 100;
   const account = (profile?.bank?.accountNumber ? profile.bank : {}) as Record<string, string | undefined>;
   const today = todayIst();
-  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared${adjusted ? `, overflow ${rupees(adjusted)} already spent taken off` : ''})`, days: 1, perDay: bal, amount: bal }];
+  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared${adjusted ? `, includes ${rupees(adjusted)} the person already spent above the 1st release` : ''})`, days: 1, perDay: bal, amount: bal }];
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
   const subject = `${defaultSubject(project.code)} · balance`.slice(0, 200);
-  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li>${adjusted ? `<li>Overflow already spent above the 1st release (approved by CMD), taken off: ${rupees(adjusted)}</li>` : ''}<li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)}${adjusted ? ` + overflow ${rupees(adjusted)}` : ''} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
+  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li>${adjusted ? `<li>Of it, reimbursement of the amount the person already spent from own money above the 1st release (approved bills): ${rupees(adjusted)}</li>` : ''}<li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
   const allowance = mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' });
   const base = {
     requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, user: s.user, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}),

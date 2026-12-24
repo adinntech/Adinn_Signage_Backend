@@ -37,6 +37,8 @@ const eventSchema = new Schema(
     action: { type: String, required: true }, // SUBMITTED | EDITED | RESUBMITTED | REJECTED | SETTLED
     version: Number,
     amountPaise: Number,
+    /** 2026-12-24: AMOUNT_CHANGED_*: the amount before the change (amountPaise = after). */
+    fromPaise: Number,
     reason: String,
   },
   { _id: false },
@@ -67,6 +69,12 @@ const recceBillSchema = new Schema(
     rejectedStage: { type: String, enum: BILL_STAGES },
     currentVersion: { type: Number, required: true, default: 1 },
     amountPaise: { type: Number, required: true, min: 1 },
+    /**
+     * 2026-12-24 part approval: Operations / Operation Head / CMD may set the amount to approve (reason required); amountPaise is then
+     * that amount (settle / overflow / totals use it) and claimedPaise keeps what the person claimed for this version. The difference
+     * is the rejected part. Missing = nothing cut. Cleared when the person edits / resubmits the bill.
+     */
+    claimedPaise: Number,
     /** Compare-and-set counter: every change moves it, so a stale edit / approval / rejection is refused. */
     rev: { type: Number, default: 0 },
     versions: { type: [versionSchema], default: [] },
