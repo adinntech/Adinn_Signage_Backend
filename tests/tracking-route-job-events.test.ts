@@ -183,7 +183,7 @@ describe('route-job events with the road service OFF (isolated DB, no provider c
 
     const r = await api().get(`${base(projectId)}/overall-route`).set(as('OPS'));
     expect(r.status).toBe(200);
-    expect(r.body.data.routing).toEqual({ roadRouteEnabled: false, routeJobsEnabled: true });
+    expect(r.body.data.routing).toEqual({ roadRouteEnabled: false, routeJobsEnabled: true, roadProvider: null, confirmBuffer: 2 }); // roadProvider + confirmBuffer: additive (progressive road route)
     const byId = new Map((r.body.data.sessions as { id: string; person: { id: string }; points: { lat: number }[]; routeJobs: Record<string, number>; tracking: Record<string, unknown> }[]).map((s) => [s.id, s]));
     expect(byId.get(a)!.person.id).toBe(uid.EXEC);
     expect(byId.get(b)!.person.id).toBe(uid.EXEC2);

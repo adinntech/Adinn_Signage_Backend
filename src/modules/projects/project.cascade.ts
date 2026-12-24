@@ -16,6 +16,7 @@ import { ShopRefusal } from '../shop-refusal/shopRefusal.model';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
 import { RoadRouteRequest } from '../project-lifecycle/road-route.model';
+import { RoadSegmentOutcome } from '../project-lifecycle/road-route.outcome.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert, CaptureRequest } from '../project-lifecycle/lifecycle.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
@@ -55,6 +56,7 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'Tracking alerts', model: TrackingAlert, field: 'project' },
   { name: 'Capture requests', model: CaptureRequest, field: 'project' },
   { name: 'Road route requests', model: RoadRouteRequest, field: 'project' },
+  { name: 'Road route pair outcomes', model: RoadSegmentOutcome, field: 'project' },
   { name: 'Shop interaction events', model: ShopInteraction, field: 'project' },
   { name: 'Recce trip claims', model: RecceTrip, field: 'project' },
   { name: 'Vendor recce costs', model: VendorRecceCost, field: 'project' },

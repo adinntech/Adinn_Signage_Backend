@@ -64,6 +64,11 @@ const sessionSchema = new Schema(
     startedBy: { type: Schema.Types.ObjectId, ref: 'User', required: true },
     startGps: { type: gpsSchema, required: true },
     startKey: { type: String, required: true },
+    /**
+     * Tracking config version stamped by the server at Start (additive). 2 = approved 2026-12-24 rules (25 m stationary radius for the
+     * timeline). Null (every older session) = version 1: its timeline keeps STATIONARY_RADIUS_M and is never re-computed with 25 m.
+     */
+    trackingConfigVersion: { type: Number, default: null },
     endedAt: { type: Date, default: null },
     endedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     endKind: { type: String, enum: ['END', 'COMPLETE_END', 'FORCE_END', 'AUTO_END', null], default: null },

@@ -92,3 +92,19 @@ roadRouteRequestSchema.index({ 'job.status': 1, 'job.nextRetryAt': 1, createdAt:
 // Diagnostics only: removed after 90 days (the GPS readings themselves are untouched by this).
 roadRouteRequestSchema.index({ createdAt: 1 }, { expireAfterSeconds: 90 * 24 * 3600 });
 export const RoadRouteRequest = model('RoadRouteRequest', roadRouteRequestSchema);
+
+/**
+ * Shared daily budget of road-service requests: ONE document per UTC day, incremented atomically (`$inc` guarded by `requests < budget`).
+ * Survives restarts and is shared by every API instance. Counter only: no geometry, no coordinates, no person.
+ */
+const roadRouteBudgetSchema = new Schema(
+  {
+    /** UTC day 'YYYY-MM-DD' (tests may add a suffix so each test starts from zero; production never does). */
+    day: { type: String, required: true, unique: true },
+    requests: { type: Number, default: 0 },
+    createdAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false },
+);
+roadRouteBudgetSchema.index({ createdAt: 1 }, { expireAfterSeconds: 45 * 24 * 3600 });
+export const RoadRouteBudget = model('RoadRouteBudget', roadRouteBudgetSchema);

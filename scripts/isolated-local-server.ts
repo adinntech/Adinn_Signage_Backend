@@ -7,10 +7,12 @@
  *   clean-up + email retry, Zoho sync, IMAP reply poller, orphan clean-up / watch).
  * - Every outside service is switched off through real environment variables (they always win over .env files):
  *   SMTP / PHP / signage mail, IMAP, FCM + web push, Zoho, GST lookup, Google Maps key, OSRM / Nominatim, Spaces.
- *   Files go to a local folder. TRACKING_ROAD_ROUTE=OFF.
+ *   Files go to a local folder. TRACKING_ROAD_ROUTE=OFF, or MOCK with ISOLATED_ROAD_ROUTE=MOCK (deterministic fake road geometry,
+ *   no network request; the Google key stays empty either way).
  * - Nothing secret is printed.
  *
- * Run: npx tsx scripts/isolated-local-server.ts   (ISOLATED_UPLOAD_DIR optional, default = OS temp folder)
+ * Run: npx tsx scripts/isolated-local-server.ts   (ISOLATED_UPLOAD_DIR optional, default = OS temp folder;
+ *      ISOLATED_ROAD_ROUTE=MOCK for the mock road provider)
  */
 import os from 'node:os';
 import path from 'node:path';
@@ -56,7 +58,7 @@ const OVERRIDES: Record<string, string> = {
   DO_SPACES_BUCKET: '', DO_SPACES_ENDPOINT: '', DO_SPACES_REGION: '', DO_SPACES_KEY: '', DO_SPACES_SECRET: '', DO_SPACES_CDN_BASE: '',
   STORAGE_ORPHAN_WATCH: 'false', STORAGE_ORPHAN_CLEANUP_HOURS: '0',
   SESSION_AUTO_END_ENABLED: 'false', START_REMINDER_ENABLED: 'false', GPS_RETENTION_PURGE: 'false',
-  TRACKING_ROAD_ROUTE: 'OFF', GOOGLE_MAPS_API_KEY: '', ROUTING_URL: '', GEOCODER_URL: '',
+  TRACKING_ROAD_ROUTE: process.env.ISOLATED_ROAD_ROUTE === 'MOCK' ? 'MOCK' : 'OFF', GOOGLE_MAPS_API_KEY: '', ROUTING_URL: '', GEOCODER_URL: '',
   SMTP_HOST: '', SMTP_USER: '', SMTP_PASS: '', MAIL_FROM: '', MAIL_FROM_IDENTITIES: '', MAIL_SEND_LIVE: 'false',
   PHP_MAIL_URL: '', PHP_MAIL_KEY: '', SIGNAGE_MAIL_URL: '', SIGNAGE_MAIL_KEY: '', SIGNAGE_MAIL_API_URL: '', SIGNAGE_MAIL_API_KEY: '',
   CODE_REQUEST_CLIENT_RECIPIENTS: '', CODE_REQUEST_PROJECT_RECIPIENTS: '', VENDOR_REGISTRATION_RECIPIENTS: '',
@@ -80,7 +82,8 @@ export async function connectIsolated(opts: { quiet?: boolean } = {}) {
   // The parsed config must still point at the local database (proves no .env value replaced it).
   assertLocalUri(env.MONGODB_URI);
   if (env.STORAGE_TYPE !== 'local') fail('storage must be local');
-  if (env.TRACKING_ROAD_ROUTE !== 'OFF') fail('TRACKING_ROAD_ROUTE must be OFF');
+  if (env.TRACKING_ROAD_ROUTE !== 'OFF' && env.TRACKING_ROAD_ROUTE !== 'MOCK') fail('TRACKING_ROAD_ROUTE must be OFF or MOCK');
+  if (env.GOOGLE_MAPS_API_KEY) fail('GOOGLE_MAPS_API_KEY must be empty');
 
   // Any later connect / createConnection to another URI is refused as well.
   const mongoose = (await import('mongoose')).default;
@@ -107,7 +110,7 @@ export async function connectIsolated(opts: { quiet?: boolean } = {}) {
     'Zoho sync': env.zohoEnabled ? 'ON' : 'OFF',
     'Workers started': 'none (tracking sweep, retention, automation, notification clean-up/retry, Zoho, IMAP, orphans)',
   };
-  const bad = Object.entries(summary).filter(([k, v]) => !['MongoDB host', 'Database', 'Storage', 'Workers started'].includes(k) && !['OFF', 'EMPTY'].includes(v));
+  const bad = Object.entries(summary).filter(([k, v]) => !['MongoDB host', 'Database', 'Storage', 'Workers started'].includes(k) && !(['OFF', 'EMPTY'].includes(v) || (k === 'Google Routes (tracking)' && v === 'MOCK')));
   if (!opts.quiet) console.table(summary);
   if (bad.length) fail(`not isolated: ${bad.map(([k]) => k).join(', ')}`);
 
@@ -132,7 +135,7 @@ async function main() {
   initTrackingSocket(initConnectSocket(server));
   // Opt-in (Phase 3e local validation): the route-job worker only (metadata; it never calls the road service). Needs TRACKING_ROUTE_JOBS=true.
   if (process.env.ISOLATED_ROUTE_JOBS === '1') {
-    if (env.TRACKING_ROAD_ROUTE !== 'OFF') fail('route jobs in isolated mode need TRACKING_ROAD_ROUTE=OFF');
+    if (env.TRACKING_ROAD_ROUTE === 'GOOGLE') fail('route jobs in isolated mode need TRACKING_ROAD_ROUTE=OFF or MOCK');
     const { startRouteJobs } = await import('../src/modules/project-lifecycle/road-route.jobs');
     console.log(`[isolated] route-job worker ${startRouteJobs() ? 'started (metadata only, no road service)' : 'not started (TRACKING_ROUTE_JOBS is not true)'}`);
   }

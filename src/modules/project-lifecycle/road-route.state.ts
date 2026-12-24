@@ -11,8 +11,12 @@ import { emitRouteJob, emitRouteState } from './tracking.bus';
  * Road-route state (Phase 2): metadata records + `tracking:route-state` events. Every event is sent only AFTER its record was written,
  * and a COMPLETED event only after the road service really answered. No Google content is stored or emitted here.
  */
-export const roadRouteOn = () => env.TRACKING_ROAD_ROUTE !== 'OFF' && !!env.GOOGLE_MAPS_API_KEY;
+/** GOOGLE needs the server key; MOCK (local testing, refused in production) needs none and never calls the network. */
+export const roadRouteOn = () => env.TRACKING_ROAD_ROUTE === 'MOCK' || (env.TRACKING_ROAD_ROUTE === 'GOOGLE' && !!env.GOOGLE_MAPS_API_KEY);
 /** Batch metadata is recorded when the road service is on, or when the route-job queue is switched on by itself (no provider calls). */
+/** Non-secret reason why road routes are off (null when on). Never contains the key. */
+export const roadDisabledReason = (): 'PROVIDER_OFF' | 'API_KEY_MISSING' | null =>
+  roadRouteOn() ? null : env.TRACKING_ROAD_ROUTE === 'GOOGLE' ? 'API_KEY_MISSING' : 'PROVIDER_OFF';
 export const routeJobsOn = () => roadRouteOn() || env.TRACKING_ROUTE_JOBS === 'true';
 const oid = (id: string) => new Types.ObjectId(id);
 /** A VIEW build still PENDING after this long was interrupted (process restart): shown as FAILED / INTERRUPTED, never as running. */
@@ -64,7 +68,7 @@ export const buildStatus = (b: RoadBuild): RouteRequestStatus => (b.issueCode ? 
  * Runs one road build with its metadata record. The same `key` (session + scope + points) while one is running shares that run: one
  * record, one set of provider calls (in-flight deduplication inside this process; several API instances do not share it).
  */
-export function trackedRoadBuild(key: string, meta: ViewMeta, run: () => Promise<RoadBuild>) {
+export function trackedRoadBuild(key: string, meta: ViewMeta, run: (requestId: string) => Promise<RoadBuild>) {
   const running = tracked.get(key);
   if (running) return running;
   const job = (async () => {
@@ -74,7 +78,7 @@ export function trackedRoadBuild(key: string, meta: ViewMeta, run: () => Promise
     emit(doc.toObject() as Doc);
     let build: RoadBuild;
     try {
-      build = await run();
+      build = await run(requestId);
     } catch (e) {
       await finish(requestId, 'FAILED', { failureReason: 'SERVICE_FAILED' });
       throw e;
