@@ -60,6 +60,7 @@ if($people){
  $titles=['balance'=>'Inhouse Allowance - Balance Release Request','extra'=>'Inhouse Allowance - Extra Amount Approval','recover'=>'Inhouse Allowance - Excess Amount Return'];
  pageStart($titles[$kind],'',$config,'tag',(string)($data['requestId']??''));
  noteBlock($data,'Message');
+ financeGreeting($data,$kind==='recover'?'The bill settlement for the persons below has been completed, and the unspent amount is to be returned.':'The allowance settlement details for the persons below are furnished for your processing.');
  echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','Recce Period',$p['period']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??'']]));
  $cell=function(string $t,bool $head=false,string $al='right',string $col=MAIL_INK):string{return '<td align="'.$al.'" valign="top" style="padding:9px 6px;border-bottom:1px solid #ececec;font-size:'.($head?'10.5px;font-weight:700;text-transform:uppercase;background:#f5f5f5':'12px').';color:'.$col.'">'.esc($t).'</td>';};
  foreach($rowsSum as $i=>$r){
@@ -76,7 +77,7 @@ if($people){
  echo card('Overall Amount Summary',$o);
  attachmentsCard($data,'Attachments','','','Bills and the verification sheet');
  if($kind==='extra')replyChoices();
- noteBar('Total to release: '.inr($tot['give']).'. Total to be returned: '.inr($tot['back']).'. Please check and confirm by replying to this email, keeping the Request ID in the subject.');
+ financeClosing('Total amount to be released: '.inr($tot['give']).'. Total amount to be returned: '.inr($tot['back']).'. Kindly verify and process accordingly.');
  pageEnd('Regards,','Recce Operations Team',$config);
  return;
 }
@@ -95,6 +96,8 @@ pageStart($title,'',$config,'tag',(string)($data['requestId']??''));
 
 /* A message written on the CRM mail screen (cleaned to simple tags by index_signage.php); no default text under the title. */
 if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
+
+financeGreeting($data,$kind==='recover'?'The bills have been verified and the unspent amount is to be returned. The details are furnished below.':($kind==='extra'?'The verified bills exceed the approved amount. The details are furnished below for approval.':'The bills have been verified. The balance payment details are furnished below for your processing.'));
 
 /* 1. Project details */
 echo card('Project Details',rowsHtml([
@@ -181,8 +184,8 @@ if($kind==='extra'){
  replyChoices('Please reply to this email with exactly one of the following:');
  noteBar('APPROVED releases the extra '.inr($extra).' together with the balance on hold. NOT APPROVED releases only the approved balance. Please keep the Request ID in the subject.');
 }elseif($kind==='recover'){
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#7f1d1d"><div style="font-size:14px;font-weight:700">'.esc((string)($emp['name']??'The employee')).' has to return '.esc(inr($recover)).'</div>Released '.esc(inr($released)).', spent '.esc(inr($billsTotal)).'. Please check that the amount is received and reply to this email with the confirmation, keeping the Request ID.</td></tr></table>';
+ financeClosing('Kindly verify the receipt of '.inr($recover).' from '.(string)($emp['name']??'the employee').'.');
 }else{
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Approved by CMD. Balance of '.esc(inr($balanceDue)).' to be released under Suspense Account.</div>Please process the payment and keep the Request ID in the payment confirmation reply.</td></tr></table>';
+ financeClosing('Kindly process the balance payment of '.inr($balanceDue).' under the Suspense Account.');
 }
 pageEnd('Regards,','Recce Operations Team',$config);

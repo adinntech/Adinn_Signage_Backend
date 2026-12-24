@@ -22,6 +22,8 @@ const inr = (v) => {
   return (neg ? '-' : '') + '₹' + (rest ? rest.replace(/\B(?=(\d{2})+(?!\d))/g, ',') + ',' : '') + last + '.' + d;
 };
 
+const hello = () => para('Dear Finance Team,') + para('The payment details are furnished below for your processing.');
+const closing = (t) => para(esc(t + ' Please quote the Request ID in your confirmation reply.')) + para('Thank you.');
 const start = (title, sub = '', requestId = '') =>
   `<!doctype html><html lang="en"><head><meta charset="UTF-8"><meta name="viewport" content="width=device-width,initial-scale=1"><link href="https://fonts.googleapis.com/css2?family=Montserrat:wght@400;500;600;700&display=swap" rel="stylesheet"><title>${esc(title)} (preview)</title></head>` +
   `<body style="margin:0;padding:0;background:#f2f2f2;font-family:${F};color:${INK}"><table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="background:#f2f2f2"><tr><td align="center" style="padding:20px 8px">` +
@@ -58,7 +60,7 @@ const end = (g, team) =>
 
 const th = (t, a = 'right') => `<td align="${a}" style="padding:9px 8px;font-size:11px;font-weight:700;letter-spacing:.3px;text-transform:uppercase;color:${MUTED};background:#f5f5f5;border-bottom:1px solid #d1d5db">${esc(t)}</td>`;
 const td = (t, a = 'left', x = '') => `<td align="${a}" valign="top" style="padding:9px 8px;border-bottom:1px solid #f0f1f3;font-size:12.5px;color:${INK};${x}">${esc(t)}</td>`;
-const infoBox = (bg, bd, col, head, text) => `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:${bg};border:1px solid ${bd};border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:${col}"><div style="font-size:14px;font-weight:700">${head}</div>${text}</td></tr></table>`;
+const infoBox = (bg, bd, col, head, text) => closing(head);
 const statusLabel = (t) => `<div style="margin:0 0 12px"><span style="display:inline-block;background:#e8f5ec;border:1px solid #bfe3c9;color:#166534;font-size:12px;font-weight:700;border-radius:14px;padding:5px 12px">${esc(t)}</span></div>`;
 
 const project = { client: 'Dalmia Cement (Bharat) Ltd', code: 'ADN-PRJ-20261', orderNo: '20261112ORD#3', period: '14 Dec 2026 - 18 Dec 2026', shops: '24', name: 'Dalmia Dealer Boards - Ariyalur' };
@@ -80,9 +82,9 @@ const allowanceMail = (file, partial) => {
     `<tr><td colspan="6" align="right" style="padding:10px 8px;font-size:12.5px;font-weight:700;background:#fdf2f2">Total ${esc(employee.name)}</td><td align="right" style="padding:10px 8px;font-size:13px;font-weight:700;color:${ACCENT};background:#fdf2f2">${esc(inr(approved))}</td></tr></table>`;
   writeFileSync(join(out, file),
     start('Recce Allowance - Payment Approved', '', 'Adn-Signage-Allowance-17122601') +
-    projectCard() +
+    hello() + projectCard() +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:16px 18px"><div style="font-size:12px;font-weight:700;color:${NAVY}">${partial ? 'Total Amount Approved by CMD' : 'Total Amount Payable'}</div><div style="font-size:28px;font-weight:700;line-height:1.3;color:${ACCENT}">${esc(inr(approved))}</div><div style="font-size:12px;color:${MUTED}">1 employee &nbsp;|&nbsp; ${project.shops} shops</div></td></tr></table>` +
-    (partial ? card('Release Plan', `<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:4px -6px 0;width:calc(100% + 12px)"><tr>${t3('Approved by CMD', inr(approved), '#f7f7f7', '#e5e5e5', NAVY)}${t3('Release Now', inr(now), '#e8f5ec', '#bfe3c9', '#166534')}${t3('On Hold', inr(hold), '#fff7e6', '#f5d9a3', '#b45309')}</tr></table><div style="font-size:12px;line-height:1.6;color:${INK};padding:8px 8px 6px"><strong>Please release only ${esc(inr(now))} now.</strong> The remaining amount is on hold for now. It will be released on a separate request after the bills are verified.</div>`) : '') +
+    (partial ? card('Release Plan', `<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:4px -6px 0;width:calc(100% + 12px)"><tr>${t3('Approved by CMD', inr(approved), '#f7f7f7', '#e5e5e5', NAVY)}${t3('Release Now', inr(now), '#e8f5ec', '#bfe3c9', '#166534')}${t3('On Hold', inr(hold), '#fff7e6', '#f5d9a3', '#b45309')}</tr></table>`) : '') +
     card(`${employee.name} - Bank & Allowance Details`, personBody) +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 14px;background:#f2f2f2;border:1px solid #dddddd;border-radius:9px"><tr><td style="padding:13px 16px"><div style="font-size:15px;font-weight:700;color:${NAVY}">Grand Total</div><div style="font-size:12px;color:${MUTED}">Payment for 1 employee</div></td><td align="right" style="padding:13px 16px;font-size:22px;font-weight:700;color:${ACCENT}">${esc(inr(approved))}</td></tr></table>` +
     (partial ? infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Release ${esc(inr(now))} now under Suspense Account. ${esc(inr(hold))} is on hold.`, 'Please process the payment and retain the Request ID in the payment confirmation reply.') : infoBox('#e8f5ec', '#bfe3c9', '#14532d', 'Approved for payment under Suspense Account.', 'Please process the payment and retain the Request ID in the payment confirmation reply.')) +
@@ -122,7 +124,7 @@ const balanceMail = (file, s) => {
 
   writeFileSync(join(out, file),
     start(cfg.title, '', s.id) +
-    projectCard([['Employee', employee.name], ['Employee ID', employee.id]]) +
+    hello() + projectCard([['Employee', employee.name], ['Employee ID', employee.id]]) +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:0 -6px 8px;width:calc(100% + 12px)"><tr>${tile('Approved by CMD', inr(approved))}${tile('Released so far', inr(released))}${tile('Bills Verified', inr(billsTotal))}${tile(cfg.label, inr(cfg.head), cfg.bg, cfg.bd, ACCENT)}</tr></table>` +
     card('Amount Details', sum) +
     (kind === 'extra' && reason ? card('Reason for Extra Amount', `<div style="font-size:13px;line-height:1.7;color:${INK};padding:8px 8px 4px">${esc(reason)}</div>`) : '') +
@@ -200,7 +202,7 @@ const vendorMail = (file, s) => {
 
   writeFileSync(join(out, file),
     start(cfg.title, '', s.id) +
-    (kind === 'advance' && percent ? para(`<strong>${percent}% of the work is completed.</strong> Please release the advance amount below.`) : '') +
+    hello() + (kind === 'advance' && percent ? para(`${percent}% of the work has been completed.`) : '') +
     card('Project Details', rows([['Client', project.client], ['Project Code', project.code], ['Order No.', project.orderNo], ['Work Period', project.period], ['Total Shops', project.shops], ['Project', project.name]])) +
     card('Vendor Details', rows(vendor)) +
     `<table role="presentation" width="100%" cellpadding="0" cellspacing="6" style="margin:0 -6px 8px;width:calc(100% + 12px)"><tr>${tiles}</tr></table>` +
@@ -233,14 +235,14 @@ const sumBy = (l, k) => l.reduce((n, x) => n + x[k], 0);
 const two = [{ name: 'Ravi Kumar', approved: 1000, released: 1000, bills: 500 }, { name: 'Suresh M', approved: 2000, released: 1000, bills: 2000 }]
   .map((p) => ({ ...p, give: Math.max(0, Math.min(p.bills, p.approved) - p.released), back: Math.max(0, p.released - p.bills) }));
 writeFileSync(join(out, 'inhouse-two-persons-return.html'),
-  start('Inhouse Allowance - Excess Amount Return', '', 'Adn-Signage-AllowAdj-24122601') + projectCard() +
+  start('Inhouse Allowance - Excess Amount Return', '', 'Adn-Signage-AllowAdj-24122601') + hello() + projectCard() +
   two.map((p, i) => card(`${i + 1}. ${p.name}`, grid(['Released', 'Spent (Bills)', 'To Release', 'To Return'], [[inr(p.released), inr(p.bills), inr(p.give), inr(p.back)]]) + (p.back ? `<div style="padding:9px 8px;font-size:12.5px;color:#7f1d1d"><strong>${esc(p.name)} has to return ${inr(p.back)}.</strong></div>` : ''))).join('') +
   card('Overall Amount Summary', grid(['Person', 'Approved', 'Released', 'Spent', 'To Release', 'To Return'], two.map((p) => [p.name, ...['approved', 'released', 'bills', 'give', 'back'].map((k) => inr(p[k]))]), ['Overall Total', ...['approved', 'released', 'bills', 'give', 'back'].map((k) => inr(sumBy(two, k)))])) +
   noteBar(`Total to release: ${inr(sumBy(two, 'give'))}. Total to be returned: ${inr(sumBy(two, 'back'))}. Please check and confirm by replying to this email, keeping the Request ID in the subject.`) +
   end('Regards,', 'Recce Operations Team'));
 const part = [{ name: 'Ravi Kumar', approved: 10000, now: 5000 }, { name: 'Suresh M', approved: 6000, now: 3000 }].map((p) => ({ ...p, hold: p.approved - p.now }));
 writeFileSync(join(out, 'inhouse-two-persons-part-release.html'),
-  start('Recce Allowance - Payment Approved', '', 'Adn-Signage-Allowance-24122601') + projectCard() +
+  start('Recce Allowance - Payment Approved', '', 'Adn-Signage-Allowance-24122601') + hello() + projectCard() +
   card('Person-wise Summary', grid(['Person', 'Approved', 'Release Now', 'On Hold'], part.map((p) => [p.name, inr(p.approved), inr(p.now), inr(p.hold)]), ['Overall Total', inr(sumBy(part, 'approved')), inr(sumBy(part, 'now')), inr(sumBy(part, 'hold'))])) +
   infoBox('#e8f5ec', '#bfe3c9', '#14532d', `Release ${inr(sumBy(part, 'now'))} now under Suspense Account. ${inr(sumBy(part, 'hold'))} is on hold.`, 'Please process the payment and retain the Request ID in the payment confirmation reply.') +
   end('Regards,', 'Recce Operations Team'));

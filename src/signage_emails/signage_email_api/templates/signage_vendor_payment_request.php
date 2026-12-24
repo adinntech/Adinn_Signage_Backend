@@ -68,7 +68,8 @@ if($kind==='advance'){
  $typeLabel='Balance Payment';$headLabel='Balance to Release';$headline=$balanceDue;$headBg='#e8f5ec';$headBd='#bfe3c9';
 }
 pageStart($title,'',$config,'tag',(string)($data['requestId']??''));
-if($kind==='advance'&&$percent>0)para('<strong>'.esc((string)$percent).'% of the work is completed.</strong> Please release the advance amount below.');
+$intro=['advance'=>($percent>0?$percent.'% of the work has been completed. ':'').'The vendor advance payment details are furnished below for your processing.','full'=>'The vendor payment details are furnished below for release of the full approved amount.','balance'=>'The work has been verified. The vendor balance payment details are furnished below for your processing.','extra'=>'The verified work exceeds the approved vendor cost. The details are furnished below for approval.','recover'=>'The verified work is lower than the amount paid. The excess amount details are furnished below.'];
+financeGreeting($data,$intro[$kind]);
 
 /* A message written on the CRM mail screen (cleaned to simple tags by index_signage.php); no default text under the title. */
 if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
@@ -178,12 +179,12 @@ if($kind==='extra'){
  replyChoices('Please reply to this email with exactly one of the following:');
  noteBar('APPROVED pays the extra '.inr($extra).' together with the balance on hold. NOT APPROVED pays only the approved balance. Please keep the Request ID in the subject.');
 }elseif($kind==='recover'){
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#7f1d1d"><div style="font-size:14px;font-weight:700">Vendor has to return '.esc(inr($recover)).'</div>Please check that the amount is received (or adjust it in the next vendor payment) and reply with the confirmation, keeping the Request ID.</td></tr></table>';
+ financeClosing('Kindly verify the receipt of '.inr($recover).' from the vendor, or adjust it against the next payment.');
 }elseif($kind==='advance'){
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Release '.esc(inr($relNow)).' now under Suspense Account. '.esc(inr($relHold)).' is on hold.</div>Please process the payment and keep the Request ID in the payment confirmation reply.</td></tr></table>';
+ financeClosing('Kindly process the advance payment of '.inr($relNow).' under the Suspense Account.');
 }elseif($kind==='full'){
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Release the full amount of '.esc(inr($heldLeft)).'.</div>Please process the payment and keep the Request ID in the payment confirmation reply.</td></tr></table>';
+ financeClosing('Kindly process the payment of '.inr($heldLeft).'.');
 }else{
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Balance of '.esc(inr($balanceDue)).' to be released under Suspense Account.</div>Please process the payment and keep the Request ID in the payment confirmation reply.</td></tr></table>';
+ financeClosing('Kindly process the balance payment of '.inr($balanceDue).' under the Suspense Account.');
 }
 pageEnd('Regards,','Recce Operations Team',$config);

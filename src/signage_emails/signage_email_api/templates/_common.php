@@ -65,6 +65,11 @@ function chips(array $data,string $typeLabel):void{
  echo '</tr></table>';
 }
 
+/* "Dear Finance Team," with one opening sentence; skipped when the CRM sends its own message (bodyHtml). */
+function financeGreeting(array $data,string $intro):void{if(empty($data['bodyHtml'])){para('Dear Finance Team,');para(esc($intro));}}
+/* Closing line of the payment mails. */
+function financeClosing(string $request):void{para(esc($request.' Please quote the Request ID in your confirmation reply.'));para('Thank you.');}
+
 /* Paragraph of body text. */
 function para(string $html):void{echo '<p style="font-size:13px;font-weight:400;line-height:1.7;color:'.MAIL_INK.';margin:0 0 12px">'.$html.'</p>';}
 
