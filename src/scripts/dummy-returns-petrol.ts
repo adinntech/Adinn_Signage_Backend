@@ -107,7 +107,7 @@ async function make(project: { _id: Types.ObjectId; code: string } & Record<stri
           const buffer = png(480, 320, side === 'start' ? [37, 99, 235] : [124, 58, 237]);
           const f = await storeEmbeddedFile({ category: 'RECCE_ODOMETER_PHOTO', clientName, folderKey: project.code, file: { originalname: `dummy-odometer-${side}.png`, mimetype: 'image/png', size: buffer.length, buffer }, actor, owner: { entity: 'BikeJourney', id: _id }, workflowAuthorized: true } as never);
           stored.push(f);
-          return { photo: f, kmHundredths: reading, capturedAt: when, receivedAt: when, gps: { lat: 11.0168 + i * 0.01, lng: 76.9558 + s * 0.01, accuracy: 12, provider: 'dummy', fixAt: when, mock: false }, flags: [] };
+          return { photo: f as never, kmHundredths: reading, capturedAt: when, receivedAt: when, gps: { lat: 11.0168 + i * 0.01, lng: 76.9558 + s * 0.01, accuracy: 12, provider: 'dummy', fixAt: when, mock: false }, flags: [] };
         };
         const start = await ev('start', odo, at);
         const end = incomplete ? null : await ev('end', odo + dist, new Date(at.getTime() + 90 * 60_000));
