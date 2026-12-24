@@ -65,8 +65,8 @@ function chips(array $data,string $typeLabel):void{
  echo '</tr></table>';
 }
 
-/* Greeting of the payment mails; skipped when the CRM sends its own message (bodyHtml). */
-function financeGreeting(array $data):void{if(empty($data['bodyHtml']))para('Dear Finance Team,');}
+/* Greeting of the payment mails. The CRM's own message (bodyHtml) is not printed: the cards below carry all the details. */
+function financeGreeting():void{para('Dear Finance Team,');}
 
 /* Paragraph of body text. */
 function para(string $html):void{echo '<p style="font-size:13px;font-weight:400;line-height:1.7;color:'.MAIL_INK.';margin:0 0 12px">'.$html.'</p>';}

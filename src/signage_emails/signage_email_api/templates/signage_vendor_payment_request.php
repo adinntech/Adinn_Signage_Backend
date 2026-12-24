@@ -51,30 +51,27 @@ $percent=min(100.0,max(0.0,$num($s['workPercent']??0)));
 $relNow=isset($s['releaseNowValue'])?min($num($s['releaseNowValue']),$heldLeft):max(0.0,round($approved*$percent/100,2)-$released);
 $relHold=isset($s['holdValue'])?$num($s['holdValue']):max(0.0,$approved-$released-$relNow);
 
-/* Advance and full payment: a short approval mail with one table (the format the team already uses). */
+/* Advance and full payment: sent after CMD approval. Project, vendor, one payment table and the bank details. */
 if($kind==='advance'||$kind==='full'){
  $amount=$kind==='advance'?$relNow:$heldLeft;
  $bill=isset($s['billValue'])?$num($s['billValue']):$approved;
  $balance=max(0.0,$bill-$released-$amount);
- $plain=function(float $n):string{return str_replace('₹','',inr($n));};
  $status=trim((string)($s['workStatus']??''));
  if($status===''&&($percent>0||$kind==='full'))$status=($percent>0?$percent:100).'% Complete';
- $what=$kind==='advance'?'Vendor Advance':'Vendor Full Payment';
- $by=is_array($s['requestedBy']??null)?$s['requestedBy']:[];
- $f="font-family:Arial,Helvetica,sans-serif;color:#222222;";
- $head=['S.No','Project No','Vendor','Client','PO No','Bill Value',$kind==='advance'?'1st Advance Required Amount*':'Full Payment Required Amount*','Balance Amount','Work','Work Status'];
- $vals=['1',(string)($p['code']??''),(string)($v['vendorName']??''),(string)($p['client']??''),(string)($s['poNo']??''),$plain($bill),$plain($amount),$plain($balance),(string)($s['workName']??''),$status];
- echo '<!doctype html><html lang="en"><head><meta charset="UTF-8"><title>'.esc($what).'</title></head><body style="margin:0;padding:16px;background:#ffffff;'.$f.'">';
- if(!empty($data['bodyHtml']))echo '<div style="font-size:14px;line-height:1.7">'.$data['bodyHtml'].'</div>';
- else echo '<p style="font-size:14px">Dear Sir,</p><p style="font-size:14px">Please approve to provide <strong>Rs.'.esc(preg_replace('/\.00$/','',$plain($amount))).'/-</strong> '.esc($what).' against the PO for the mentioned work.</p>';
- echo '<table cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:14px 0;'.$f.'"><tr>';
- foreach($head as $h)echo '<th style="border:1px solid #000000;background:#ccccff;padding:9px 10px;font-size:13px;text-align:center">'.esc($h).'</th>';
- echo '</tr><tr>';
- foreach($vals as $i=>$val)echo '<td style="border:1px solid #000000;padding:9px 10px;font-size:13px;text-align:center'.($i===6?';color:#e00000;font-weight:700':'').'">'.esc($val).'</td>';
- echo '</tr></table>';
- echo '<p style="font-size:14px">Kindly approve.</p>';
- echo '<p style="font-size:13px;line-height:1.8;margin-top:28px">Thanks &amp; Regards,<br>'.esc((string)($by['name']??'Recce Operations Team')).((($by['mobile']??'')!=='')?'<br>'.esc($by['mobile']):'').'</p>';
- echo '<p style="font-size:11px;color:#888888">Request ID: '.esc($data['requestId']??'').'</p></body></html>';
+ pageStart($kind==='advance'?'Vendor Advance Payment - Approved':'Vendor Full Payment - Approved','',$config,'tag',(string)($data['requestId']??''));
+ financeGreeting();
+ echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','PO No.',$s['poNo']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??'']]));
+ echo card('Vendor Details',rowsHtml([['','Vendor',$v['vendorName']??''],['','Vendor ID',$v['vendorNo']??''],['','Mobile',$v['mobile']??''],['','Email',$v['email']??''],['','PAN',$v['pan']??''],['','GST',$v['gstin']??'']]));
+ $head=['S.No','Project No','Vendor','Client','PO No','Bill Value',$kind==='advance'?'1st Advance Amount':'Full Payment Amount','Balance Amount','Work','Work Status'];
+ $vals=['1',(string)($p['code']??''),(string)($v['vendorName']??''),(string)($p['client']??''),(string)($s['poNo']??''),inr($bill),inr($amount),inr($balance),(string)($s['workName']??''),$status];
+ $t='<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:8px 0 4px"><tr>';
+ foreach($head as $h)$t.='<th style="border:1px solid #999999;background:#f5f5f5;padding:6px 3px;font-size:10px;font-weight:700;color:'.MAIL_NAVY.';text-align:center">'.esc($h).'</th>';
+ $t.='</tr><tr>';
+ foreach($vals as $i=>$val)$t.='<td style="border:1px solid #999999;padding:8px 3px;font-size:10.5px;text-align:center;color:'.($i===6?MAIL_ACCENT.';font-weight:700':MAIL_INK).'">'.esc($val).'</td>';
+ echo card('Payment Details',$t.'</tr></table>');
+ if(trim((string)($acc['number']??''))!=='')echo card('Vendor Bank Details',rowsHtml([['','Bank',$acc['bank']??''],['','Account Holder',$acc['holder']??''],['','Account Number',$acc['number']??''],['','IFSC Code',$acc['ifsc']??''],['','Mobile Number',$acc['mobile']??'']]));
+ attachmentsCard($data,'Attachments');
+ pageEnd('Regards,','Recce Operations Team',$config);
  return;
 }
 
@@ -95,10 +92,8 @@ if($kind==='advance'){
  $typeLabel='Balance Payment';$headLabel='Balance to Release';$headline=$balanceDue;$headBg='#e8f5ec';$headBd='#bfe3c9';
 }
 pageStart($title,'',$config,'tag',(string)($data['requestId']??''));
-financeGreeting($data);
+financeGreeting();
 
-/* A message written on the CRM mail screen (cleaned to simple tags by index_signage.php); no default text under the title. */
-if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
 
 /* 1. Project and vendor */
 echo card('Project Details',rowsHtml([

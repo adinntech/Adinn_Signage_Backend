@@ -59,8 +59,7 @@ if($people){
  }
  $titles=['balance'=>'Inhouse Allowance - Balance Release Request','extra'=>'Inhouse Allowance - Extra Amount Approval','recover'=>'Inhouse Allowance - Excess Amount Return'];
  pageStart($titles[$kind],'',$config,'tag',(string)($data['requestId']??''));
- noteBlock($data,'Message');
- financeGreeting($data);
+ financeGreeting();
  echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','Recce Period',$p['period']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??'']]));
  $cell=function(string $t,bool $head=false,string $al='right',string $col=MAIL_INK):string{return '<td align="'.$al.'" valign="top" style="padding:9px 6px;border-bottom:1px solid #ececec;font-size:'.($head?'10.5px;font-weight:700;text-transform:uppercase;background:#f5f5f5':'12px').';color:'.$col.'">'.esc($t).'</td>';};
  foreach($rowsSum as $i=>$r){
@@ -93,10 +92,8 @@ if($kind==='extra'){
 }
 pageStart($title,'',$config,'tag',(string)($data['requestId']??''));
 
-/* A message written on the CRM mail screen (cleaned to simple tags by index_signage.php); no default text under the title. */
-if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
 
-financeGreeting($data);
+financeGreeting();
 
 /* 1. Project details */
 echo card('Project Details',rowsHtml([

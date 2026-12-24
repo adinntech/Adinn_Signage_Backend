@@ -31,8 +31,7 @@ $money=function($v):float{return is_numeric($v)?(float)$v:(float)preg_replace('/
 if(strtoupper((string)($a['kind']??''))==='OVERFLOW'){
  $cell=function(string $t,string $al='left',string $x=''):string{return '<td align="'.$al.'" valign="top" style="padding:9px 8px;border-bottom:1px solid #ececec;font-size:12.5px;color:'.MAIL_INK.';'.$x.'">'.esc($t).'</td>';};
  pageStart('Recce Allowance - Overflow Payment','',$config,'tag',(string)($data['requestId']??''));
- if(!empty($data['bodyHtml']))echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';
- financeGreeting($data);
+ financeGreeting();
  echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','Recce Period',$p['period']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??''],['','Project Allocation',$p['projectAllocation']??'']]));
  $pay=0.0;
  foreach($people as $one){
@@ -89,10 +88,8 @@ $names=array_map(function($one){$e=is_array($one['employee']??null)?$one['employ
 /* Simple header: title with the Request ID at the top right; no subtitle, summary tiles or status label. */
 pageStart('Recce Allowance - Payment Approved','',$config,'tag',(string)($data['requestId']??''));
 
-/* The message written on the CRM mail screen (cleaned to simple tags by index_signage.php); the default wording is the fallback. */
-if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
 
-financeGreeting($data);
+financeGreeting();
 
 /* 1. Project details */
 echo card('Project Details',rowsHtml([
