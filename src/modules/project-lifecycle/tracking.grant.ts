@@ -7,7 +7,7 @@ import type { Actor } from '../../common/query';
 import { env } from '../../config/env';
 import { User } from '../users/user.model';
 import type { Role } from '../roles/roles';
-import { TrackingGrant } from './lifecycle.model';
+import { ProjectWorkSession, TrackingGrant } from './lifecycle.model';
 import { dropGrantSockets } from './tracking.bus';
 
 const FIELD_ROLES = ['VENDOR', 'RECCE_EXECUTIVE'];
@@ -22,10 +22,38 @@ export async function issueGrant(actor: Actor, deviceId: string) {
   await TrackingGrant.updateMany({ user: new Types.ObjectId(actor.id), deviceId, revokedAt: null }, { $set: { revokedAt: new Date(), revokedReason: 'REISSUED' } });
   dropGrantSockets(old.map((g) => String(g._id)));
   // The mode is decided ONCE here and stored with the grant (Phase 3e), so a later setting change never re-labels it.
-  const captureMode = captureModeFor(actor.id);
+  // F3: while the person has a running session, the phone gets THAT session's rules (fixed at Start), never today's setting, so a
+  // setting change in the middle of a session cannot make the phone and the server use different rules. A v2 session needs MOTION,
+  // so it keeps MOTION even if the person left the allow-list meanwhile; the new setting applies from the next session.
+  const active = await activeConfigVersion(actor.id);
+  const captureMode = active === 2 ? 'MOTION' : captureModeFor(actor.id);
   await TrackingGrant.create({ tokenHash: sha(token), user: new Types.ObjectId(actor.id), deviceId, expiresAt, captureMode });
   // Additive: older apps ignore captureMode and keep the 10-minute capture; older apps also ignore trackingConfigVersion.
-  return { token, expiresAt, captureMode, trackingConfigVersion: trackingConfigFor(captureMode) };
+  const trackingConfigVersion = active === undefined ? trackingConfigFor(captureMode) : active === 2 ? 2 : 1;
+  return { token, expiresAt, captureMode, trackingConfigVersion };
+}
+
+/**
+ * Version of the person's running session(s): undefined = none running; null/1 = original rules; 2 = v2. One phone runs ONE capture
+ * engine for all of the person's sessions, so the newest running session decides (all running sessions share it, see startVersion).
+ */
+export async function activeConfigVersion(userId: string): Promise<1 | 2 | undefined> {
+  const s = await ProjectWorkSession.findOne({ assignee: new Types.ObjectId(userId), endedAt: null }).sort({ startedAt: -1, _id: -1 }).select('trackingConfigVersion').lean();
+  if (!s) return undefined;
+  return s.trackingConfigVersion === 2 ? 2 : 1;
+}
+
+/**
+ * F3: the version stamped on a NEW session (stored once, never changed). 2 only when ALL hold:
+ * - the server switch is '2' and this person's phone gets a MOTION grant (the v2 rules need MOTION: same rule as the grant);
+ * - the app said it runs the v2 rules (`clientVersion` >= 2; an older app sends nothing and keeps v1);
+ * - no other session of the person is already running with v1 (one engine per phone: a running session keeps its rules).
+ * Everything else is null (= v1, the historical 50 m rules). The env switch alone never makes a session v2.
+ */
+export function startVersion(userId: string, clientVersion: number | undefined, active: 1 | 2 | undefined): 2 | null {
+  if (active !== undefined) return active === 2 && (clientVersion ?? 1) >= 2 ? 2 : null;
+  if (trackingConfigFor(captureModeFor(userId)) !== 2) return null;
+  return (clientVersion ?? 1) >= 2 ? 2 : null;
 }
 
 /**

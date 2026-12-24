@@ -17,6 +17,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { FAULT_REASONS, ProjectLifecycle, ProjectWorkSession, UploadIntent, type Lifecycle, type SessionState } from './lifecycle.model';
 import { recordLifecycleFix } from './tracking.service';
 import { onSessionEndedRoute } from './road-route.state';
+import { activeConfigVersion, startVersion } from './tracking.grant';
 
 type Channel = 'VENDOR' | 'IN_HOUSE';
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -36,6 +37,8 @@ export const startBody = z.object({
     deviceTime: z.coerce.date().optional(),
   }).strict(),
   deviceId: z.string().trim().min(1).max(80).optional(),
+  /** F3, additive: the highest tracking config version this app runs (an older app sends nothing = 1). The server decides the session's version. */
+  trackingConfigVersion: z.number().int().min(1).max(9).optional(),
 }).strict();
 const gpsIn = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), accuracy: z.number().min(0).max(100000), deviceTime: z.coerce.date().optional() }).strict();
 /** End: a fresh fix, or why there is none (never both; an older app sends neither). */
@@ -239,8 +242,9 @@ export async function startProject(actor: Actor, projectId: string, input: z.inf
   if (input.gps.accuracy > 50) flags.push('UNVERIFIED'); // the rule the photos already use
   if (input.gps.accuracy > 200) flags.push('WEAK');
   const sid = new Types.ObjectId();
+  const trackingConfigVersion = startVersion(actor.id, input.trackingConfigVersion, await activeConfigVersion(actor.id));
   try {
-    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey, deviceId: input.deviceId ?? null, trackingConfigVersion: env.TRACKING_CONFIG_VERSION === '2' ? 2 : null, assignedAtStart: { count: ev.ids.length, ids: ev.ids.map(oid) }, tracking: { health: 'TRACKING', lastFixAt: input.gps.deviceTime ?? new Date(), lastSyncAt: new Date(), lastFix: { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy }, fixCount: 1, boundDeviceId: env.trackingDeviceBound && input.deviceId ? input.deviceId : null } });
+    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey, deviceId: input.deviceId ?? null, trackingConfigVersion, assignedAtStart: { count: ev.ids.length, ids: ev.ids.map(oid) }, tracking: { health: 'TRACKING', lastFixAt: input.gps.deviceTime ?? new Date(), lastSyncAt: new Date(), lastFix: { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy }, fixCount: 1, boundDeviceId: env.trackingDeviceBound && input.deviceId ? input.deviceId : null } });
   } catch (e) {
     if ((e as { code?: number }).code === 11000) return myLifecycle(actor, projectId); // the same request arrived twice at once
     throw e;

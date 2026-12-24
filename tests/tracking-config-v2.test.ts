@@ -98,7 +98,7 @@ async function makeProject(n: number, channel: 'IN_HOUSE' | 'VENDOR', person = '
   return projectId;
 }
 const life = (u: string, p: string) => api().get(`/api/v1/recce/projects/${p}/lifecycle`).set(as(u));
-const startOn = (u: string, p: string, deviceId?: string, key = k()) => api().post(`/api/v1/recce/projects/${p}/lifecycle/start`).set(as(u)).send({ idempotencyKey: key, gps: GPS, ...(deviceId ? { deviceId } : {}) });
+const startOn = (u: string, p: string, deviceId?: string, key = k(), extra: Record<string, unknown> = {}) => api().post(`/api/v1/recce/projects/${p}/lifecycle/start`).set(as(u)).send({ idempotencyKey: key, gps: GPS, ...(deviceId ? { deviceId } : {}), ...extra });
 /** Active session id; its start (and Start fix time) is moved one hour back so readings "minutes ago" fall inside it (test data only). */
 const sid = async (u: string, p: string) => {
   const id = (await life(u, p)).body.data.activeSession.id as string;
@@ -178,7 +178,7 @@ describe('STAY_UPDATE points', () => {
 });
 
 describe('session tracking config version and stationary radius', () => {
-  it('Start stamps version 2 only while TRACKING_CONFIG_VERSION=2; older/new v1 sessions keep 50 m, v2 sessions use 25 m', async () => {
+  it('Start stamps version 2 only for an eligible MOTION person on a v2 app; older/new v1 sessions keep 50 m, v2 sessions use 25 m', async () => {
     const p1 = await makeProject(1, 'IN_HOUSE');
     await startOn('EXEC', p1, 'v2-r1');
     const s1 = await sid('EXEC', p1);
@@ -189,8 +189,9 @@ describe('session tracking config version and stationary radius', () => {
     expect(r1.analysis.rules.radiusM ?? 50).toBe(50);
 
     envRef.TRACKING_CONFIG_VERSION = '2';
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
     const p2 = await makeProject(1, 'IN_HOUSE', 'EXEC2');
-    await startOn('EXEC2', p2, 'v2-r2');
+    await startOn('EXEC2', p2, 'v2-r2', k(), { trackingConfigVersion: 2 });
     const s2 = await sid('EXEC2', p2);
     expect((await sessionDoc(s2)).trackingConfigVersion).toBe(2);
     const r2 = await routeOf(p2, s2);
@@ -262,5 +263,148 @@ describe('place labels on stays', () => {
     expect(mine.stationaryRadiusM).toBe(50);
     expect((await api().get(`/api/v1/recce-review/tracking/projects/${p}/sessions/${s}/route`).set(as('EXEC'))).status).toBe(403);
     expect((await api().get(`/api/v1/recce-review/tracking/projects/${p}/sessions/${s}/route`).set(as('FIN'))).status).toBe(403);
+  });
+});
+
+
+/** F3 (2026-12-24): the session version follows the effective grant and the app, never the env switch alone; fixed for the session. */
+describe('F3 session version consistency', () => {
+  const endAll = async () => { const { ProjectWorkSession } = await models(); await ProjectWorkSession.updateMany({ endedAt: null }, { $set: { endedAt: new Date() } }); };
+  const startNew = async (u: string, extra: Record<string, unknown>, deviceId = `f3-${++seq}`) => {
+    const p = await makeProject(1, 'IN_HOUSE', u);
+    const r = await startOn(u, p, deviceId, k(), extra);
+    return { p, r, s: (await life(u, p)).body.data.activeSession?.id as string, deviceId };
+  };
+
+  it('v2 needs switch 2 + MOTION grant + a v2 app; each missing part keeps v1 (null)', async () => {
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '2'; // INTERVAL grant (the env switch alone)
+    let x = await startNew('EXEC', { trackingConfigVersion: 2 });
+    expect((await sessionDoc(x.s)).trackingConfigVersion).toBeNull();
+    await endAll();
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION'; // older app: sends no version
+    x = await startNew('EXEC', {});
+    expect((await sessionDoc(x.s)).trackingConfigVersion).toBeNull();
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '1'; // switch off, v2 app
+    x = await startNew('EXEC', { trackingConfigVersion: 2 });
+    expect((await sessionDoc(x.s)).trackingConfigVersion).toBeNull();
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '2'; // everything present
+    x = await startNew('EXEC', { trackingConfigVersion: 2 });
+    expect((await sessionDoc(x.s)).trackingConfigVersion).toBe(2);
+    expect((await grantBody('EXEC', x.deviceId)).trackingConfigVersion).toBe(2);
+    await endAll();
+  });
+
+  it('the allow-list decides MOTION: a person outside it gets v1 even with switch 2', async () => {
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '2';
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    envRef.trackingMotionUsers = new Set([uid.EXEC2]);
+    const x = await startNew('EXEC', { trackingConfigVersion: 2 });
+    expect((await sessionDoc(x.s)).trackingConfigVersion).toBeNull();
+    expect((await grantBody('EXEC', x.deviceId)).trackingConfigVersion).toBe(1);
+    await endAll();
+  });
+
+  it('a running session keeps its version: a setting change mid-session does not change the grant the phone gets', async () => {
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '2';
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const v2 = await startNew('EXEC', { trackingConfigVersion: 2 });
+    envRef.TRACKING_CONFIG_VERSION = '1'; // switched off while the session runs
+    expect((await grantBody('EXEC', v2.deviceId)).trackingConfigVersion).toBe(2);
+    expect((await sessionDoc(v2.s)).trackingConfigVersion).toBe(2);
+    await endAll();
+
+    const v1 = await startNew('EXEC', { trackingConfigVersion: 2 }); // started while off
+    envRef.TRACKING_CONFIG_VERSION = '2'; // switched on while the v1 session runs
+    expect((await grantBody('EXEC', v1.deviceId)).trackingConfigVersion).toBe(1);
+    expect((await sessionDoc(v1.s)).trackingConfigVersion).toBeNull();
+    await endAll();
+  });
+
+  it('a second project started while one runs shares its version (one capture engine per phone)', async () => {
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '1';
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const a = await startNew('EXEC', { trackingConfigVersion: 2 }); // v1
+    envRef.TRACKING_CONFIG_VERSION = '2';
+    const b = await startNew('EXEC', { trackingConfigVersion: 2 });
+    expect((await sessionDoc(a.s)).trackingConfigVersion).toBeNull();
+    expect((await sessionDoc(b.s)).trackingConfigVersion).toBeNull(); // not 2: the phone still runs v1 for project a
+    await endAll();
+  });
+
+  it('a replayed Start keeps the stored version; invalid client values are refused before anything is written', async () => {
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '2';
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const p = await makeProject(1, 'IN_HOUSE');
+    const key = k();
+    expect((await startOn('EXEC', p, 'f3-rp', key, { trackingConfigVersion: 2 })).status).toBe(200);
+    const s = (await life('EXEC', p)).body.data.activeSession.id as string;
+    envRef.TRACKING_CONFIG_VERSION = '1';
+    expect((await startOn('EXEC', p, 'f3-rp', key, { trackingConfigVersion: 2 })).status).toBe(200);
+    expect((await sessionDoc(s)).trackingConfigVersion).toBe(2);
+    await endAll();
+    const q = await makeProject(1, 'IN_HOUSE');
+    for (const bad of ['2', 0, 2.5, -1, null]) expect((await startOn('EXEC', q, 'f3-bad', k(), { trackingConfigVersion: bad })).status).toBe(422);
+    expect((await life('EXEC', q)).body.data.activeSession).toBeFalsy();
+  });
+
+  it('historical sessions (no version stored) stay v1 / 50 m whatever the setting', async () => {
+    envRef.TRACKING_CONFIG_VERSION = '2';
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'f3-h', k(), { trackingConfigVersion: 2 });
+    const s = (await life('EXEC', p)).body.data.activeSession.id as string;
+    const { ProjectWorkSession } = await models();
+    await ProjectWorkSession.updateOne({ _id: s }, { $unset: { trackingConfigVersion: 1 } }); // a record from before the field existed
+    expect((await routeOf(p, s)).stationaryRadiusM).toBe(50);
+    await endAll();
+  });
+});
+
+describe('F3 prerequisite: a running v2 session vs a grant change', () => {
+  it('person removed from the MOTION allow-list mid-session: the phone keeps MOTION + v2 until the session ends', async () => {
+    const { ProjectWorkSession } = await models();
+    await ProjectWorkSession.updateMany({ endedAt: null }, { $set: { endedAt: new Date() } });
+    envRef.TRACKING_CONFIG_VERSION = '2';
+    envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const p = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p, 'f3-pre', k(), { trackingConfigVersion: 2 });
+    envRef.trackingMotionUsers = new Set([uid.EXEC2]); // EXEC no longer eligible
+    const g = await grantBody('EXEC', 'f3-pre');
+    expect(g.captureMode).toBe('MOTION');
+    expect(g.trackingConfigVersion).toBe(2);
+    await ProjectWorkSession.updateMany({ endedAt: null }, { $set: { endedAt: new Date() } });
+    const after = await grantBody('EXEC', 'f3-pre'); // after End the current setting applies again
+    expect(after.captureMode).toBe('INTERVAL');
+    expect(after.trackingConfigVersion).toBe(1);
+  });
+});
+
+describe('F3 Start-to-grant race (setting changes after Start, before the first grant)', () => {
+  it('the first grant after Start always carries the stored session version, never the current setting', async () => {
+    const { ProjectWorkSession } = await models();
+    const endAll = () => ProjectWorkSession.updateMany({ endedAt: null }, { $set: { endedAt: new Date() } });
+    await endAll();
+    envRef.TRACKING_CONFIG_VERSION = '2'; envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const p1 = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p1, 'race-a', k(), { trackingConfigVersion: 2 });
+    envRef.TRACKING_CONFIG_VERSION = '1'; envRef.TRACKING_CAPTURE_MODE = 'INTERVAL'; // flipped before the phone asked for its grant
+    const g1 = await grantBody('EXEC', 'race-a');
+    expect(g1.trackingConfigVersion).toBe(2);
+    expect(g1.captureMode).toBe('MOTION');
+    await endAll();
+
+    envRef.TRACKING_CONFIG_VERSION = '1'; envRef.TRACKING_CAPTURE_MODE = 'MOTION';
+    const p2 = await makeProject(1, 'IN_HOUSE');
+    await startOn('EXEC', p2, 'race-b', k(), { trackingConfigVersion: 2 }); // stored as v1 (null)
+    envRef.TRACKING_CONFIG_VERSION = '2';
+    expect((await grantBody('EXEC', 'race-b')).trackingConfigVersion).toBe(1);
+    await endAll();
   });
 });
