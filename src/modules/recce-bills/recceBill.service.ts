@@ -663,6 +663,8 @@ export async function approverProject(projectId: string) {
       id, name: uname.get(id)?.name ?? null, employeeId: (uname.get(id) as { employeeId?: string } | undefined)?.employeeId ?? null,
       approved: toRupees(x.amount), issued: toRupees(x.issued), settled: toRupees(x.settled), returned: toRupees(x.returned), outstanding: toRupees(x.issued - x.settled - x.returned),
       pendingRelease: money.get(id)?.pendingRelease ?? 0, overflow: money.get(id)?.overflow ?? null,
+      // 2026-12-24 (Stage E): CMD-approved petrol of the person: from the cash held / pending release, above the allocation, paid.
+      petrol: money.get(id)?.petrol ?? null,
       summary: (({ submittedBillsCount, submittedBillsAmount, approved, rejected }) => ({ submittedBillsCount, submittedBillsAmount, approved, rejected }))(overview(billsOf(id) as never)),
       excessAmount: (excess.get(id) as { excessAmount?: number } | null | undefined)?.excessAmount ?? null,
     })),

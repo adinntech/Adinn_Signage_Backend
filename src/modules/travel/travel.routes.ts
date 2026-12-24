@@ -52,6 +52,8 @@ const ops = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
 const viewers = [authenticate];
 const approvers = [authenticate, requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd')];
 travelRouter.get('/cost/petrol-claims', ...viewers, asyncHandler(async (req, res) => ok(res, await svc.reviewList(A(req), svc.reviewQuery.parse(req.query)))));
+// 2026-12-24: projects with petrol claims waiting for the Operation Head / CMD (before /:id).
+travelRouter.get('/cost/petrol-claims/approvals', ...approvers, asyncHandler(async (req, res) => ok(res, await svc.approverPetrolProjects(A(req)))));
 travelRouter.get('/cost/petrol-claims/:id', ...viewers, asyncHandler(async (req, res) => ok(res, await svc.reviewDetail(A(req), idParam.parse(req.params).id))));
 travelRouter.get('/cost/petrol-claims/:id/files/:fileId', ...viewers, asyncHandler(async (req, res) => { const p = idParam.extend({ fileId: objectId }).parse(req.params); sendFile(res, await svc.reviewFile(A(req), p.id, p.fileId)); }));
 travelRouter.post('/cost/petrol-claims/:id/verify', ...ops, asyncHandler(async (req, res) => ok(res, await svc.verifyEvidence(A(req), idParam.parse(req.params).id, svc.reviewBody.parse(req.body)))));

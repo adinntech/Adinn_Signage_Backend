@@ -16,6 +16,8 @@ import * as lifecycle from '../project-lifecycle/lifecycle.service';
 import { Project } from '../projects/project.model';
 import { User } from '../users/user.model';
 import { permissionsFor } from '../roles/roles';
+import { splitOf, stateOf as moneyStateOf } from '../recce-bills/recceBill.overflow';
+import { settleFromBill } from '../suspense/suspense.service';
 import { BikeJourney, TRAVEL_MODES, TravelRecord, type TravelMode } from './travel.model';
 
 /* ------------------------------------------------------------------ rules */
@@ -183,7 +185,7 @@ interface RecordLean {
   returnTravel?: { declared?: boolean; declaredAt?: Date; closedAt?: Date; noFurther?: boolean }; evidenceVersion: number; rev: number;
   review?: { status?: string | null; by?: Types.ObjectId; role?: string; at?: Date; remarks?: string; verifiedEvidenceVersion?: number; verifiedAmountPaise?: number; engineSnapshot?: { amountPaise?: number | null; source?: string; versionNo?: number }; correctionJourney?: Types.ObjectId; correctionSide?: string | null };
   history: { at: Date; by?: Types.ObjectId; role?: string; action: string; journey?: Types.ObjectId; reason?: string; evidenceVersion?: number; amountPaise?: number }[];
-  approval?: { stage?: 'HEAD' | 'CMD' | 'APPROVED' | null; headBy?: Types.ObjectId; headAt?: Date; headRemarks?: string; cmdBy?: Types.ObjectId; cmdAt?: Date; cmdRemarks?: string; rejectedStage?: 'HEAD' | 'CMD' | null };
+  approval?: { withinPaise?: number; adjustPaise?: number; adjustedAt?: Date | null; payPaise?: number; paidAt?: Date | null; stage?: 'HEAD' | 'CMD' | 'APPROVED' | null; headBy?: Types.ObjectId; headAt?: Date; headRemarks?: string; cmdBy?: Types.ObjectId; cmdAt?: Date; cmdRemarks?: string; rejectedStage?: 'HEAD' | 'CMD' | null };
   createdAt?: Date; updatedAt?: Date;
 }
 
@@ -224,7 +226,7 @@ function totalsOf(js: JourneyLean[]) {
 function claimStatusOf(r: RecordLean, js: JourneyLean[], live: Set<string>) {
   if (!isBikeRecord(r, js.length)) return 'NOT_APPLICABLE';
   const st = r.review?.status ?? null;
-  if (st === 'VERIFIED' && r.review?.verifiedEvidenceVersion === r.evidenceVersion) return 'VERIFIED';
+  if (st === 'VERIFIED' && (r.review?.verifiedEvidenceVersion === r.evidenceVersion || r.approval?.stage === 'APPROVED')) return 'VERIFIED';
   if (st === 'CORRECTION_REQUIRED' || st === 'REJECTED') return st;
   const open = js.some((j) => j.status === 'ACTIVE' || j.status === 'INCOMPLETE');
   const pendingReturn = !!r.returnTravel?.declared && !r.returnTravel?.closedAt;
@@ -262,6 +264,11 @@ async function presentRecord(r: RecordLean, withHistory = true) {
       head: r.approval?.headAt ? { by: r.approval.headBy ? (names.get(String(r.approval.headBy)) ?? null) : null, at: r.approval.headAt, remarks: r.approval.headRemarks ?? null } : null,
       cmd: r.approval?.cmdAt ? { by: r.approval.cmdBy ? (names.get(String(r.approval.cmdBy)) ?? null) : null, at: r.approval.cmdAt, remarks: r.approval.cmdRemarks ?? null } : null,
       rejectedStage: status === 'REJECTED' ? (r.approval?.rejectedStage ?? null) : null,
+      // 2026-12-24 (Stage E): how the CMD-approved amount is paid (rupees); null before CMD's approval.
+      settlement: r.approval?.stage === 'APPROVED' && r.approval.payPaise != null ? {
+        fromCash: rupees(r.approval.withinPaise ?? 0), fromPendingRelease: rupees(r.approval.adjustPaise ?? 0), pendingReleaseDone: !!r.approval.adjustedAt,
+        overflow: rupees(r.approval.payPaise ?? 0), overflowPaidAt: r.approval.paidAt ?? null,
+      } : null,
     },
     journeys: js.map(journeyView),
     ...(withHistory ? { history: r.history.map((h) => ({ at: h.at, action: h.action, by: h.by ? (names.get(String(h.by)) ?? null) : null, role: h.role ?? null, journeyId: h.journey ? String(h.journey) : null, reason: h.reason ?? null, evidenceVersion: h.evidenceVersion ?? null, amount: h.amountPaise != null ? rupees(h.amountPaise) : null })) } : {}),
@@ -272,8 +279,10 @@ const push = (action: string, actor: Actor | null, extra: Record<string, unknown
 
 /** New evidence (or a new journey) invalidates a verification / rejection of older evidence; a correction request is answered by `submitCorrection`. */
 async function bumpEvidence(recordId: Types.ObjectId, action: string, actor: Actor | null, journey?: Types.ObjectId) {
-  const r = await TravelRecord.findById(recordId).select('review evidenceVersion').lean();
-  const reopen = r?.review?.status === 'VERIFIED' || r?.review?.status === 'REJECTED';
+  const r = await TravelRecord.findById(recordId).select('review evidenceVersion approval.stage').lean();
+  // 2026-12-24: a CMD-approved (paid) claim is final: new evidence no longer reopens it.
+  const final = (r as { approval?: { stage?: string | null } } | null)?.approval?.stage === 'APPROVED';
+  const reopen = !final && (r?.review?.status === 'VERIFIED' || r?.review?.status === 'REJECTED');
   await TravelRecord.updateOne(
     { _id: recordId },
     { $inc: { evidenceVersion: 1, rev: 1 }, ...(reopen ? { $set: { 'review.status': null, 'approval.stage': null, 'approval.rejectedStage': null } } : {}), $push: { history: { $each: [push(action, actor, journey ? { journey } : {}), ...(reopen ? [push('REVIEW_REOPENED_BY_NEW_EVIDENCE', null)] : [])], $slice: -300 } } },
@@ -640,6 +649,11 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewQuery>) {
   if (q.mode) rows = rows.filter((r) => r.mode === q.mode || r.sessions.some((s) => s.mode === q.mode));
   if (q.status) rows = rows.filter((r) => r.status === q.status);
   if (q.stage) rows = rows.filter((r) => r.approval.stage === q.stage);
+  // 2026-12-24: the Operation Head sees claims Operations verified (and later steps); CMD only those the Head approved.
+  const ap = REVIEW_ROLES.includes(actor.role) ? null : approverStage(actor);
+  if (ap) rows = rows.filter((r) => ap === 'HEAD'
+    ? !!r.approval.stage || r.approval.rejectedStage === 'HEAD' || r.approval.rejectedStage === 'CMD'
+    : r.approval.stage === 'CMD' || r.approval.stage === 'APPROVED' || r.approval.rejectedStage === 'CMD');
   if (q.from || q.to) {
     const lo = q.from ? new Date(`${q.from}T00:00:00+05:30`).getTime() : -Infinity;
     const hi = q.to ? new Date(`${q.to}T23:59:59.999+05:30`).getTime() : Infinity;
@@ -659,6 +673,8 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewQuery>) {
       difference: comparable.length ? sum(comparable.map((r) => r.difference!)) : null, comparableEmployees: comparable.length,
       // 2026-12-23: the approval chain (verified amount when sent): waiting Operation Head, waiting CMD, CMD approved.
       approval: Object.fromEntries((['HEAD', 'CMD', 'APPROVED'] as const).map((st) => { const xs = rows.filter((r) => r.approval.stage === st); return [st, { count: xs.length, amount: sum(xs.map((r) => r.review.verifiedAmount ?? r.totals.amount)) }]; })) as Record<'HEAD' | 'CMD' | 'APPROVED', { count: number; amount: number }>,
+      // 2026-12-24 (Stage E): CMD-approved petrol: paid from the allocation (cash held + pending release) / overflow waiting release / paid.
+      settlement: { fromAllocation: sum(rows.map((r) => (r.approval.settlement?.fromCash ?? 0) + (r.approval.settlement?.fromPendingRelease ?? 0))), overflowWaiting: sum(rows.map((r) => (r.approval.settlement && !r.approval.settlement.overflowPaidAt ? r.approval.settlement.overflow : 0))), overflowPaid: sum(rows.map((r) => (r.approval.settlement?.overflowPaidAt ? r.approval.settlement.overflow : 0))) },
       counts: { pendingVerification: count('PENDING_VERIFICATION'), verified: count('VERIFIED'), correctionRequired: count('CORRECTION_REQUIRED'), rejected: count('REJECTED'), incompleteTravel: count('INCOMPLETE_TRAVEL') },
     },
     rows,
@@ -704,7 +720,24 @@ async function decide(actor: Actor, recordId: string, expectedRev: number, to: '
   const pj = await Project.findById(r.project).select('code').lean();
   const text = to === 'VERIFIED' ? 'Your odometer evidence was verified.' : to === 'REJECTED' ? `Your odometer evidence was rejected. ${opts.remarks ?? ''}` : `Odometer correction requested. ${opts.remarks ?? ''}`;
   void notify({ recipients: [String(r.user)], kind: 'ACTIVITY', title: to === 'VERIFIED' ? 'Travel evidence verified' : to === 'REJECTED' ? 'Travel evidence rejected' : 'Odometer correction requested', body: `${pj?.code ?? 'Project'}: ${text}`.trim(), ...(pj ? { project: { _id: pj._id, code: pj.code } } : {}), actorId: actor.id, dedupe: (u) => `travel-${to}:${String(r._id)}:${r.rev}:${u}` });
+  if (to === 'VERIFIED') void notifyApprovers('HEAD', r, t.amountPaise, actor, pj);
   return presentRecord(won as unknown as RecordLean, true);
+}
+
+/** 2026-12-24: tells the Operation Head (after Operations verify) / CMD (after the Head approves) that a petrol claim waits for them. */
+async function notifyApprovers(stage: 'HEAD' | 'CMD', r: RecordLean, amountPaise: number, actor: Actor, pj?: { _id: unknown; code?: string | null } | null) {
+  const p = pj ?? (await Project.findById(r.project).select('code').lean());
+  const [to, person] = await Promise.all([
+    User.find({ role: stage === 'HEAD' ? 'OPERATION_HEAD' : 'CMD', isActive: true, deletedAt: null }).select('_id').lean(),
+    User.findById(r.user).select('name').lean(),
+  ]);
+  if (!to.length) return;
+  void notify({
+    recipients: to.map((u) => String(u._id)), kind: 'COST_APPROVAL', title: stage === 'HEAD' ? 'Petrol claim to approve' : 'Petrol claim for final approval',
+    body: `${person?.name ?? 'In-house person'}: petrol claim ₹${rupees(amountPaise)} on ${p?.code ?? 'a project'} is waiting for your approval.`,
+    ...(p ? { project: { _id: p._id as never, code: String(p.code ?? '') } } : {}), path: `${stage === 'HEAD' ? '/operation-head' : '/cmd'}/recce-bills/${String(r.project)}`, actorId: actor.id,
+    dedupe: (u) => `petrol-${stage}:${String(r._id)}:${r.evidenceVersion}:${u}`,
+  });
 }
 
 export const verifyEvidence = (actor: Actor, id: string, b: z.infer<typeof reviewBody>) => decide(actor, id, b.expectedRev, 'VERIFIED', { remarks: b.remarks });
@@ -743,9 +776,22 @@ async function approverDecide(actor: Actor, recordId: string, expectedRev: numbe
     : { 'review.status': 'REJECTED', 'review.by': oid(actor.id), 'review.role': actor.role, 'review.at': now, 'review.remarks': remarks ?? null, 'approval.stage': null, 'approval.rejectedStage': stage };
   const action = `${stage}_${to === 'APPROVE' ? 'APPROVED' : 'REJECTED'}`;
   const amountPaise = r.review?.verifiedAmountPaise ?? totalsOf(js).amountPaise;
+  // 2026-12-24 (Stage E): CMD's final approval pays the petrol like a bill: first the cash the person holds (settled now), then the
+  // pending release (paid back with it), the rest above the allocation is petrol overflow (CMD releases it, then it is paid).
+  let split = { within: 0, adjust: 0, pay: 0 };
+  let parts: unknown[] = [];
+  if (to === 'APPROVE' && stage === 'CMD' && amountPaise > 0) {
+    split = splitOf(amountPaise, await moneyStateOf(String(r.user), String(r.project)));
+    parts = split.within > 0 ? await settleFromBill({ userId: String(r.user), projectId: String(r.project), paise: split.within, ref: `PETROL-${String(r._id)}-v${r.evidenceVersion}`, actor }) : [];
+    Object.assign(set, { 'approval.withinPaise': split.within, 'approval.adjustPaise': split.adjust, 'approval.adjustDonePaise': 0, 'approval.adjustedAt': null, 'approval.payPaise': split.pay, 'approval.paidAt': null, 'approval.settlement': parts });
+  }
   const won = await TravelRecord.findOneAndUpdate({ _id: r._id, rev: expectedRev }, { $set: set, $inc: { rev: 1 }, $push: { history: { $each: [push(action, actor, { ...(remarks ? { reason: remarks } : {}), evidenceVersion: r.evidenceVersion, amountPaise })], $slice: -300 } } }, { new: true }).lean();
-  if (!won) throw new AppError(409, 'STALE_TRAVEL_RECORD', 'Someone already acted on this petrol claim. Refresh.');
+  if (!won) {
+    if (parts.length) console.error('petrol settled but the record changed meanwhile', { record: String(r._id), within: split.within });
+    throw new AppError(409, 'STALE_TRAVEL_RECORD', 'Someone already acted on this petrol claim. Refresh.');
+  }
   await recordAudit({ actor, action: `PETROL_${action}`, entity: 'TravelRecord', entityId: String(r._id), project: r.project, ...(remarks ? { reason: remarks } : {}) }).catch(() => undefined);
+  if (to === 'APPROVE' && stage === 'HEAD') void notifyApprovers('CMD', r, amountPaise, actor);
   if (to === 'REJECT' || stage === 'CMD') {
     const pj = await Project.findById(r.project).select('code').lean();
     const who2 = stage === 'HEAD' ? 'the Operation Head' : 'CMD';
@@ -756,3 +802,26 @@ async function approverDecide(actor: Actor, recordId: string, expectedRev: numbe
 
 export const approverApprove = (actor: Actor, id: string, b: z.infer<typeof approverApproveBody>) => approverDecide(actor, id, b.expectedRev, 'APPROVE', b.remarks);
 export const approverReject = (actor: Actor, id: string, b: z.infer<typeof reasonBody>) => approverDecide(actor, id, b.expectedRev, 'REJECT', b.reason);
+
+/**
+ * 2026-12-24: projects with petrol claims waiting for this approver (Head: verified by Operations; CMD: approved by the Head),
+ * for the Head / CMD Recce Bills page: count, amount and the people per project.
+ */
+export async function approverPetrolProjects(actor: Actor) {
+  const stage = approverStage(actor);
+  if (!stage) throw AppError.forbidden();
+  const recs = (await TravelRecord.find({ 'review.status': 'VERIFIED', ...(stage === 'CMD' ? { 'approval.stage': 'CMD' } : { 'approval.stage': { $in: ['HEAD', null] } }) }).lean()) as unknown as RecordLean[];
+  const rows = (await Promise.all(recs.map((r) => presentRecord(r, false)))).filter((r) => r.approval.stage === stage);
+  const by = new Map<string, { count: number; amount: number; people: string[] }>();
+  for (const r of rows) {
+    const x = by.get(r.projectId) ?? { count: 0, amount: 0, people: [] };
+    x.count += 1; x.amount += r.review.verifiedAmount ?? r.totals.amount;
+    if (r.employee.name && !x.people.includes(r.employee.name)) x.people.push(r.employee.name);
+    by.set(r.projectId, x);
+  }
+  const projects = await Project.find({ _id: { $in: [...by.keys()].map(oid) } }).select('code name client clientDetails').lean();
+  return Promise.all(projects.map(async (p) => {
+    const x = by.get(String(p._id))!;
+    return { projectId: String(p._id), code: p.code, name: p.name, client: (await clientNameOf(p as never)) ?? null, count: x.count, amount: Math.round(x.amount * 100) / 100, people: x.people };
+  }));
+}

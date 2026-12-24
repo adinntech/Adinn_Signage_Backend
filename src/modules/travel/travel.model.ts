@@ -140,6 +140,19 @@ const travelRecordSchema = new Schema(
       cmdAt: Date,
       cmdRemarks: String,
       rejectedStage: { type: String, enum: ['HEAD', 'CMD', null], default: null },
+      /**
+       * 2026-12-24 (Stage E): at CMD's final approval the petrol amount is paid like a bill: WITHIN = settled from the cash the
+       * person holds; ADJUST = from the pending release (paid back with it, settled when it is released); PAY = above the
+       * allocation (petrol overflow), released by CMD ("Release overflow amount") and then marked paid. Paise.
+       */
+      withinPaise: Number,
+      adjustPaise: Number,
+      adjustDonePaise: Number,
+      adjustedAt: Date,
+      payPaise: Number,
+      paidAt: Date,
+      paidBy: { type: Schema.Types.ObjectId, ref: 'User' },
+      settlement: { type: [Schema.Types.Mixed], default: undefined },
     },
     history: { type: [historySchema], default: [] },
     rev: { type: Number, default: 0 },

@@ -390,7 +390,7 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery
       const amountPaise = toPaise(r.amount);
       const open = (OPEN_RETURN_STATUSES as string[]).includes(r.status);
       // What this request may still use: its own amount is not counted against itself.
-      const available = Math.max(0, b.outstanding - b.openBills - (b.openReturns - (open ? amountPaise : 0)));
+      const available = Math.max(0, b.outstanding - b.openBills - (b.openPetrol ?? 0) - (b.openReturns - (open ? amountPaise : 0)));
       return {
         ...r,
         balance: {
