@@ -17,4 +17,5 @@ src/Signage_Emails/signage_email_api/config.local.php
 src/Signage_Emails/signage_email_api/error_log
 
 # Local Claude Code project notes
-/CLAUDE.md
+CLAUDE.md
+.claude/CLAUDE.md
