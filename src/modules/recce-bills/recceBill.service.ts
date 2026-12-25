@@ -424,7 +424,12 @@ export const overflowReleaseBody = z.object({ projectId: objectId, userId: objec
 export async function releaseOverflowOf(actor: Actor, body: z.infer<typeof overflowReleaseBody>) {
   // 2026-12-21: CMD releases (no Operations project scope); the project must exist.
   if (!(await Project.exists({ _id: body.projectId }))) throw AppError.notFound('Project not found');
-  return releaseOverflow(body.projectId, body.userId, actor);
+  const before = (await overflowPayouts(body.projectId, body.userId).catch(() => []))[0] ?? null;
+  const done = await releaseOverflow(body.projectId, body.userId, actor);
+  // 2026-12-24: one mail to Accounts for this person (never fails the release; a failed mail is resent from Mail history).
+  const { mailOverflowSafe } = await import('../inhouse-allowance/inhouseAllowance.service');
+  const mail = await mailOverflowSafe(body.projectId, body.userId, before, done, actor);
+  return { released: done.released, bills: done.bills, mail };
 }
 
 async function reviewerBill(actor: Actor, billId: string) {
