@@ -22,7 +22,8 @@ import { closePendingEndLocations, endLocationSet, resolveEndLocation, type EndL
  *    project-room socket update and one Operations summary per project.
  * Every stage re-reads the database and uses a unique key (no duplicate). A stage processed later than START_REMINDER_GRACE_MINUTES
  * (backend down / asleep) is caught up once the same day: only the newest missed reminder is sent (older ones are recorded as skipped,
- * never a burst) and a missed escalation is sent late. The automatic End keeps its own SESSION_AUTO_END_MAX_LATE_HOURS window.
+ * never a burst) and a missed escalation is sent late. The automatic End is never skipped (approved 2026-12-26): a run later than
+ * SESSION_AUTO_END_MAX_LATE_HOURS is only marked as a catch-up, and every session it ends keeps its own original cutoff.
  */
 const IST_MS = 330 * 60_000;
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -181,15 +182,33 @@ export function latestCutoff(now: Date) {
 }
 
 /**
+ * The session's OWN cutoff: the first daily cutoff after it started (a session started at or after a day's cutoff belongs to the next
+ * day's cutoff). Pure; IST business dates.
+ */
+export function sessionCutoff(startedAt: Date) {
+  let date = businessDate(startedAt);
+  let cutoff = istInstant(date, env.SESSION_AUTO_END_TIME);
+  if (+cutoff <= +startedAt) { date = businessDate(new Date(+cutoff + 24 * 3600_000)); cutoff = istInstant(date, env.SESSION_AUTO_END_TIME); }
+  return { date, cutoff };
+}
+
+/**
  * Every session still active at the cutoff is ended, on any project (also a cancelled / completed one: its project status is never
  * touched). Offline GPS readings captured before the cutoff are still accepted later (the session window ends at `endedAt`).
+ * Missed-run recovery (approved 2026-12-26): each session ends at its OWN cutoff (the first one after its Start), so a session whose
+ * evening run was missed (server asleep / restarted) is ended at that original 21:30, never at a later day's cutoff. `endProcessedAt`
+ * keeps the real processing time and `autoEnd.late` marks the recovery. Already ended sessions are never touched (`endedAt: null`).
  */
 export async function runAutoEnd(date: string, cutoff: Date, now: Date, executionId: string) {
-  const active = await ProjectWorkSession.find({ endedAt: null, startedAt: { $lt: cutoff } }).select('_id').lean();
-  let ended = 0, skipped = 0;
-  for (const a of active) { const r = await autoEndSession(a._id, cutoff, now, executionId, date).catch(() => 'ALREADY_ENDED' as const); if (r === 'ENDED') ended++; else skipped++; }
+  const active = await ProjectWorkSession.find({ endedAt: null, startedAt: { $lt: cutoff } }).select('_id startedAt').lean();
+  let ended = 0, skipped = 0, recovered = 0;
+  for (const a of active) {
+    const own = sessionCutoff(a.startedAt);
+    const r = await autoEndSession(a._id, own.cutoff, now, executionId, own.date).catch(() => 'ALREADY_ENDED' as const);
+    if (r === 'ENDED') { ended++; if (own.date !== date) recovered++; } else skipped++;
+  }
   const opsNotified = await notifyOperationsOfAutoEnd(date, executionId);
-  return { active: active.length, ended, skipped, opsNotified };
+  return { active: active.length, ended, skipped, recovered, opsNotified };
 }
 
 /**
@@ -245,8 +264,11 @@ export async function automationTick(now: Date = new Date()) {
   }
   if (env.SESSION_AUTO_END_ENABLED === 'true') {
     const { date, cutoff } = latestCutoff(now);
+    // Missed-run recovery (approved 2026-12-26): a run later than SESSION_AUTO_END_MAX_LATE_HOURS is no longer skipped (that left the
+    // session open until the next day's cutoff). It still runs ONCE per business date, marked as a catch-up; every session it ends
+    // gets its own original cutoff (runAutoEnd).
     const late = +now - +cutoff > env.SESSION_AUTO_END_MAX_LATE_HOURS * 3600_000;
-    const run = await claim('AUTO_END', date, cutoff, now, late);
+    const run = await claim('AUTO_END', date, cutoff, now, false, late);
     if (run) { await finish(run._id, await runAutoEnd(date, cutoff, now, String(run._id))); done.push('AUTO_END'); }
   }
   // A final location that never arrived within its window becomes UNAVAILABLE (device offline). Independent of the flags above.

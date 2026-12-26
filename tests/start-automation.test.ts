@@ -277,7 +277,7 @@ describe('21:30 automatic End', () => {
     for (const p of [a, x, y]) expect(await summary(p.projectId)).toBe(1);
   });
 
-  it('a session started after the cutoff is left for the next one; a cutoff far in the past is never applied retroactively', async () => {
+  it('a session started after the cutoff is left for the next one; a missed evening run is recovered at the session\'s ORIGINAL cutoff', async () => {
     const date = '2027-03-20';
     const p = await makeProject(1, 'IN_HOUSE', 'EXEC2');
     const t = (await svc()).automationTick;
@@ -286,18 +286,47 @@ describe('21:30 automatic End', () => {
     await moveStart(p.projectId, 'EXEC2', at('22:00', date)); // started after the 21:30 cutoff
     await t(at('22:10', date));
     expect((await ProjectWorkSession.findOne({ project: p.projectId }).lean())!.endedAt).toBeNull();
-    // Another day: backend was down all evening, first tick next morning (cutoff 11.5 h old) -> skipped, session untouched.
+    // Another day: backend was down all evening, first tick next morning (cutoff 11.5 h old). Missed-run recovery (approved
+    // 2026-12-26): the run is no longer skipped; the session ends at ITS OWN cutoff (21:30 of its start day), processed now, marked late.
     const day2 = '2027-03-22';
     await moveStart(p.projectId, 'EXEC2', at('08:00', '2027-03-21'));
     await t(at('09:00', day2));
-    expect((await ProjectWorkSession.findOne({ project: p.projectId }).lean())!.endedAt).toBeNull();
-    const { AutomationRun } = await import('../src/modules/project-lifecycle/automation.model');
-    expect((await AutomationRun.findOne({ key: 'AUTO_END:2027-03-21' }).lean())!.status).toBe('SKIPPED_LATE');
-    // The next cutoff ends it, effective 21:30 of that day.
-    await t(at('21:31', day2));
     const s = (await ProjectWorkSession.findOne({ project: p.projectId }).lean())!;
     expect(s.endKind).toBe('AUTO_END');
-    expect(+s.endedAt!).toBe(+at('21:30', day2));
+    expect(+s.endedAt!).toBe(+at('21:30', '2027-03-21')); // original cutoff, never the next day's
+    expect(+s.endProcessedAt!).toBe(+at('09:00', day2)); // real processing time kept separately
+    expect(s.autoEnd).toMatchObject({ reason: 'DAILY_CUTOFF', businessDate: '2027-03-21', late: true });
+    const { AutomationRun } = await import('../src/modules/project-lifecycle/automation.model');
+    expect((await AutomationRun.findOne({ key: 'AUTO_END:2027-03-21' }).lean())).toMatchObject({ status: 'DONE', catchUp: true });
+    // The next cutoff does not touch it again (already ended: endedAt never rewritten, no second notification).
+    await t(at('21:31', day2));
+    const again = (await ProjectWorkSession.findOne({ project: p.projectId }).lean())!;
+    expect(+again.endedAt!).toBe(+at('21:30', '2027-03-21'));
+    expect(await count('SESSION_AUTO_ENDED', 'EXEC2', p.projectId)).toBe(1);
+  });
+
+  it('several missed days: each active session ends at its own original cutoff; manual / completed sessions are untouched', async () => {
+    const p1 = await makeProject(1, 'IN_HOUSE', 'EXEC');
+    const p2 = await makeProject(1, 'IN_HOUSE', 'EXEC2');
+    const p3 = await makeProject(1, 'IN_HOUSE', 'EXEC');
+    for (const [u, p] of [['EXEC', p1], ['EXEC2', p2], ['EXEC', p3]] as const) expect((await start(u, p.projectId)).status).toBe(200);
+    await moveStart(p1.projectId, 'EXEC', at('09:00', '2027-04-01'));
+    await moveStart(p2.projectId, 'EXEC2', at('22:15', '2027-04-02')); // after that day's cutoff: belongs to 2027-04-03
+    await moveStart(p3.projectId, 'EXEC', at('10:00', '2027-04-03'));
+    expect((await end('EXEC', p3.projectId)).status).toBe(200); // ended by the person: must stay as it is
+    const { ProjectWorkSession } = await models();
+    const manual = (await ProjectWorkSession.findOne({ project: p3.projectId }).lean())!;
+    await (await svc()).automationTick(at('08:00', '2027-04-05')); // server asleep for days
+    const s1 = (await ProjectWorkSession.findOne({ project: p1.projectId }).lean())!;
+    const s2 = (await ProjectWorkSession.findOne({ project: p2.projectId }).lean())!;
+    expect(+s1.endedAt!).toBe(+at('21:30', '2027-04-01'));
+    expect(s1.autoEnd).toMatchObject({ businessDate: '2027-04-01', late: true });
+    expect(+s2.endedAt!).toBe(+at('21:30', '2027-04-03'));
+    expect(s2.autoEnd).toMatchObject({ businessDate: '2027-04-03', late: true });
+    const s3 = (await ProjectWorkSession.findOne({ project: p3.projectId }).lean())!;
+    expect(s3.endKind).toBe('END');
+    expect(+s3.endedAt!).toBe(+manual.endedAt!);
+    expect(await count('SESSION_AUTO_ENDED', 'EXEC', p1.projectId)).toBe(1);
   });
 });
 
