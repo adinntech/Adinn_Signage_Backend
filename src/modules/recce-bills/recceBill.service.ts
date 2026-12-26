@@ -424,7 +424,12 @@ export const overflowReleaseBody = z.object({ projectId: objectId, userId: objec
 export async function releaseOverflowOf(actor: Actor, body: z.infer<typeof overflowReleaseBody>) {
   // 2026-12-21: CMD releases (no Operations project scope); the project must exist.
   if (!(await Project.exists({ _id: body.projectId }))) throw AppError.notFound('Project not found');
-  return releaseOverflow(body.projectId, body.userId, actor);
+  const before = (await overflowPayouts(body.projectId, body.userId).catch(() => []))[0] ?? null;
+  const done = await releaseOverflow(body.projectId, body.userId, actor);
+  // 2026-12-24: one mail to Accounts for this person (never fails the release; a failed mail is resent from Mail history).
+  const { mailOverflowSafe } = await import('../inhouse-allowance/inhouseAllowance.service');
+  const mail = await mailOverflowSafe(body.projectId, body.userId, before, done, actor);
+  return { released: done.released, bills: done.bills, mail };
 }
 
 async function reviewerBill(actor: Actor, billId: string) {
@@ -703,6 +708,15 @@ export async function approverProject(projectId: string) {
   // 2026-12-21: the Operations page figures per person (submitted / approved / rejected bills, overflow amount), same functions.
   const allBills = await RecceBill.find({ project: projectId, user: { $in: [...by.keys()] } }).lean();
   const billsOf = (id: string) => allBills.filter((b) => String(b.user) === id);
+  // 2026-12-25: latest bill submission (any version) and latest bill change (any event) of the person on this project.
+  const latest = (ds: (Date | null | undefined)[]) => ds.reduce<Date | null>((m, d) => (d && (!m || new Date(d) > m) ? new Date(d) : m), null);
+  const timesOf = (id: string) => {
+    const bs = billsOf(id) as unknown as { submittedAt?: Date; versions?: { submittedAt?: Date }[]; events?: { at?: Date }[] }[];
+    return {
+      lastSubmittedAt: latest(bs.flatMap((b) => [b.submittedAt, ...(b.versions ?? []).map((v) => v.submittedAt)])),
+      lastUpdatedAt: latest(bs.flatMap((b) => [...(b.events ?? []).map((e) => e.at), b.submittedAt])),
+    };
+  };
   const excess = new Map(await Promise.all([...by.keys()].map(async (id) => [id, (await projectMoney(projectId, id)).excess] as const)));
   return {
     payouts: payouts.map((r) => ({ ...r, name: uname.get(r.userId)?.name ?? null })),
@@ -715,6 +729,7 @@ export async function approverProject(projectId: string) {
       petrol: money.get(id)?.petrol ?? null,
       summary: (({ submittedBillsCount, submittedBillsAmount, approved, rejected }) => ({ submittedBillsCount, submittedBillsAmount, approved, rejected }))(overview(billsOf(id) as never)),
       excessAmount: (excess.get(id) as { excessAmount?: number } | null | undefined)?.excessAmount ?? null,
+      ...timesOf(id),
     })),
   };
 }

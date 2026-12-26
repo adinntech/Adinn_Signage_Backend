@@ -65,7 +65,14 @@ const requestSchema = new Schema(
     sentBy: { type: Schema.Types.ObjectId, ref: 'User' },
     idempotencyKey: String,
     /** MANUAL = sent from the In-house allowance screen; CMD_APPROVAL = sent by itself when CMD approved the person's line. */
-    source: { type: String, enum: ['MANUAL', 'CMD_APPROVAL'], default: 'MANUAL' },
+    source: { type: String, enum: ['MANUAL', 'CMD_APPROVAL', 'OVERFLOW_RELEASE', 'BALANCE_RELEASE'], default: 'MANUAL' },
+    /** 2026-12-24: the exact mail sent (or tried), so CMD can resend a failed one from Mail history. */
+    payload: { type: Schema.Types.Mixed },
+    /** Set on the record once a failed mail is resent (CMD approval lines: never mailed twice). */
+    retryKey: String,
+    attempts: { type: Number, default: 1 },
+    resentAt: Date,
+    resentBy: { type: Schema.Types.ObjectId, ref: 'User' },
     lineKey: String,
     versionNo: Number,
     /** One mail can carry several people (bulk approval): the Request ID printed in that mail. */

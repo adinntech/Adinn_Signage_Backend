@@ -19,7 +19,7 @@ import { CostPlan } from '../costing/costing.model';
 import { PlanVersion, type PlanItem } from '../costing/planVersion.model';
 import { notify } from '../notifications/notification.service';
 import { Suspense } from '../suspense/suspense.model';
-import { pendingReleases, settleAdjustments } from '../recce-bills/recceBill.overflow';
+import { overflowMoney, pendingReleases, settleAdjustments, type OverflowItem } from '../recce-bills/recceBill.overflow';
 import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
 
 const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
@@ -71,6 +71,14 @@ export const lineAmount = (r: { days: number; perDay: number }) => Math.round(r.
 export const totalOf = (rows: { days: number; perDay: number }[]) => Math.round(rows.reduce((n, r) => n + lineAmount(r), 0) * 100) / 100;
 
 const rupees = (n: number) => `₹${n.toLocaleString('en-IN')}`;
+/** 2026-12-24: mail money always with paise (₹200.00), as the Accounts template shows it. */
+export const inr = (n: number) => `₹${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+const shopsText = (n: number | null) => (n == null ? '' : `${n} shop${n === 1 ? '' : 's'}`);
+/** dd-mm-yyyy (and "04:40 pm") in India. */
+const istParts = (d: Date) => Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Asia/Kolkata', day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit', hour12: true }).formatToParts(d).map((p) => [p.type, p.value]));
+const dmy = (d: Date) => { const p = istParts(d); return `${p.day}-${p.month}-${p.year}`; };
+const dmyTime = (d: Date) => { const p = istParts(d); return `${dmy(d)} ${p.hour}:${p.minute} ${String(p.dayPeriod ?? '').toLowerCase()}`; };
+const ymdIst = (d: Date) => { const p = istParts(d); return `${p.year}-${p.month}-${p.day}`; };
 const day = (s: string) => { const [y, m, d] = s.split('-'); return `${d}-${m}-${y}`; };
 
 /** Every in-house recce login with whether bank details are saved. */
@@ -112,8 +120,8 @@ export function mailData(i: { rows: { fromDate: string; toDate: string; descript
   return {
     employee: { name: i.employee, employeeId: i.employeeId ?? '' },
     project: { code: i.projectCode, name: i.projectName, shops: i.shopCount == null ? '' : `${i.shopCount} shop${i.shopCount === 1 ? '' : 's'}`, shopCount: i.shopCount ?? '', client: i.client ?? '', orderNo: i.orderNo ?? '', period: from && to ? (from === to ? day(from) : `${day(from)} to ${day(to)}`) : '' },
-    rows: i.rows.map((r, n) => ({ no: n + 1, from: day(r.fromDate), to: day(r.toDate), description: r.description, days: r.days, perDay: rupees(r.perDay), amount: rupees(r.amount), amountValue: r.amount })),
-    total: rupees(i.total),
+    rows: i.rows.map((r, n) => ({ no: n + 1, from: day(r.fromDate), to: day(r.toDate), description: r.description, days: r.days, perDay: inr(r.perDay), amount: inr(r.amount), amountValue: r.amount })),
+    total: inr(i.total),
     totalValue: i.total,
     account: { name: a.name ?? '', mobile: showMobile(a.mobile), holder: a.accountHolderName ?? '', number: a.accountNumber ?? '', ifsc: a.ifsc ?? '', bank: a.bankName ?? '' },
     requestedBy: i.requestedBy,
@@ -233,7 +241,7 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   // Every line here has a person (filtered above); the list keeps only real ids for the queries.
   const employees = todo.flatMap((i) => (i.employee ? [i.employee] : []));
   const [project, plan, by, users, profiles, routing] = await Promise.all([
-    Project.findById(projectId).select('code name assignedTo').lean(),
+    Project.findById(projectId).select('code name assignedTo client salesOrder').populate('client', 'name').populate('salesOrder', 'orderNo').lean(),
     CostPlan.findOne({ project: projectId }).select('requestedBy').lean(),
     User.findById(actor.id).select('name').lean(),
     User.find({ _id: { $in: employees } }).select('name employeeId').lean(),
@@ -247,53 +255,53 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const people = todo.map((i) => {
     const u = userOf.get(String(i.employee));
     const bank = bankOf.get(String(i.employee));
-    const rows = linesOf(i);
-    // 2026-12-15: a first release less than the amount: the balance row is taken off, so the total is what to pay now.
-    const bal = i.releaseAmount != null && i.releaseAmount < i.amount ? r2(i.amount - i.releaseAmount) : 0;
-    if (bal > 0) rows.push({ fromDate: ymdOf(i.tripStart), toDate: ymdOf(i.tripEnd ?? i.tripStart), description: `Less: balance, released after the bills of this first ${rupees(i.releaseAmount!)} are approved (approved total ${rupees(i.amount)})`, days: 1, perDay: -bal, amount: -bal });
+    // 2026-12-24: Slot 2+ lines say so; the balance is shown in the amounts block (no "Less" row): the rows are the approved total.
+    const rows = linesOf(i).map((r) => (i.slot && i.slot > 1 ? { ...r, description: `${r.description} · Slot ${i.slot}` } : r));
+    const approved = r2(i.amount);
+    const first = i.releaseAmount != null && i.releaseAmount < i.amount ? r2(i.releaseAmount) : approved;
     return {
       item: i, userId: i.employee!, name: u?.name ?? i.employeeName ?? 'Person', employeeId: u?.employeeId ?? null,
       account: (bank?.accountNumber ? bank : {}) as Record<string, string | undefined>, hasBank: !!bank?.accountNumber,
-      rows, total: r2(rows.reduce((n, r) => n + r.amount, 0)), shops: i.shops ?? null,
+      rows, total: r2(rows.reduce((n, r) => n + r.amount, 0)), approved, first, shops: i.shops ?? null,
     };
   });
-  const grand = r2(people.reduce((n, p) => n + p.total, 0));
+  const grand = r2(people.reduce((n, p) => n + p.approved, 0));
+  const firstTotal = r2(people.reduce((n, p) => n + p.first, 0));
   const missingBank = people.filter((p) => !p.hasBank).map((p) => p.name);
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
-  const subject = defaultSubject(project.code).slice(0, 200);
+  const subject = `In-house recce allowance · ${project.code}`.slice(0, 200);
   const shopCount = people.reduce((n, p) => n + (p.shops ?? 0), 0) || null;
   // 2026-12-21: one block per person in the mail (same person on several lines, e.g. Slot 1 + Slot 4: rows and totals added).
   const groups = [...people.reduce((m, p) => {
     const g = m.get(String(p.userId));
-    if (g) { g.rows.push(...p.rows); g.total = r2(g.total + p.total); g.shops = (g.shops ?? 0) + (p.shops ?? 0); }
+    if (g) { g.rows.push(...p.rows); g.total = r2(g.total + p.total); g.approved = r2(g.approved + p.approved); g.first = r2(g.first + p.first); g.shops = (g.shops ?? 0) + (p.shops ?? 0); }
     else m.set(String(p.userId), { ...p, rows: [...p.rows] });
     return m;
   }, new Map<string, (typeof people)[number]>()).values()];
-  const who = groups.map((p) => escapeHtml(p.name)).join(', ');
-  // 2026-12-15: an added share. Add-on (2026-12-16): only the added shops; merged: the parts.
-  const notes = people.flatMap((p) => {
-    const i = p.item;
-    // 2026-12-16: an add-on is a separate mail: only these shops, their amount and the first release; never the earlier line.
-    // 2026-12-20: Slot 2+ (extra shops sent after the first list): this mail is only these shops and their amount; earlier slots are not paid again.
-    if (i.slot && i.slot > 1) return [`<li><strong>${escapeHtml(p.name)}</strong>: Slot ${i.slot} · added ${i.shops} shops · amount ${rupees(i.amount)}${i.releaseAmount != null && i.releaseAmount < i.amount ? ` · <strong>1st release now ${rupees(i.releaseAmount)}</strong>` : ""} (added to the earlier allocation of this project)</li>`];
-    if (i.addOnTo) return [`<li><strong>${escapeHtml(p.name)}</strong>: added ${i.shops} shops${i.addOnFromName ? ` (of ${escapeHtml(i.addOnFromName)})` : ""} · amount ${rupees(i.amount)}${i.releaseAmount != null && i.releaseAmount < i.amount ? ` · <strong>1st release now ${rupees(i.releaseAmount)}</strong>` : ""}</li>`];
-    if (i.parts?.length) return [`<li><strong>${escapeHtml(p.name)}</strong>: ${i.parts.map((x) => `${x.kind === 'EXTRA' ? `added ${x.shops} shops${x.fromName ? ` of ${escapeHtml(x.fromName)}` : ''}` : `own ${x.shops} shops`} ${rupees(x.amount)}`).join(' + ')} = ${rupees(i.amount)} (${i.shops} shops)</li>`];
-    return [];
-  });
-  const releases = people.filter((p) => p.item.releaseAmount != null && p.item.releaseAmount < p.item.amount)
-    .map((p) => `<li><strong>${escapeHtml(p.name)}</strong>: approved ${rupees(p.item.amount)} · <strong>1st release now ${rupees(p.item.releaseAmount!)}</strong> · balance ${rupees(r2(p.item.amount - p.item.releaseAmount!))} after the bills of the 1st release are approved</li>`);
-  const body = `<p>Dear Sir/Madam,</p><p>CMD (${escapeHtml(cmdName)}) has approved the onsite Labour Food &amp; travel allowance for <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>: <strong>${who}</strong>${shopCount ? ` = <strong>${shopCount} shop${shopCount === 1 ? '' : 's'}</strong>` : ''}, total <strong>${rupees(grand)}</strong>.</p><p>The allowance lines and the account details are given below.</p>${missingBank.length ? `<p><strong>Account details not saved yet for: ${missingBank.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}${notes.length ? `<p>Added shops:</p><ul>${notes.join('')}</ul>` : ''}${releases.length ? `<p>Released in two parts:</p><ul>${releases.join('')}</ul>` : ''}`;
-  const dataOf = (p: (typeof people)[number]) => mailData({ rows: p.rows, total: p.total, account: p.account, projectCode: project.code, projectName: project.name, shopCount: p.shops, employee: p.name, employeeId: p.employeeId, requestedBy: cmdName });
-  // One person: the usual layout. Several: `people` (the PHP template draws a block per person and the grand total).
-  // Project block: every line's shops and the whole recce period (not the first person's only).
-  const projectBlock = mailData({ rows: people.flatMap((p) => p.rows), total: grand, account: {}, projectCode: project.code, projectName: project.name, shopCount, employee: '', employeeId: null, requestedBy: cmdName }).project;
-  const allowance = groups.length === 1 ? { ...dataOf(groups[0]!), project: projectBlock } : { project: projectBlock, requestedBy: cmdName, total: rupees(grand), people: groups.map(dataOf) };
+  const missing = [...new Set(missingBank)];
+  const body = `<p>Dear Finance Team,</p><p>The recce allowance has been approved by CMD. The payment details are furnished below for your processing.</p>${missing.length ? `<p><strong>Account details not saved yet for: ${missing.map(escapeHtml).join(', ')}.</strong> Operations will share them.</p>` : ''}`;
+  const client = (project.client as unknown as { name?: string } | null)?.name ?? null;
+  const orderNo = (project.salesOrder as unknown as { orderNo?: string } | null)?.orderNo ?? null;
+  const requestedBy = `${cmdName} (CMD)`;
+  // 2026-12-24: always `people` (one person too), each with the approved total, the first release and the balance paid later.
+  const personOf = (p: (typeof people)[number]) => {
+    const d = mailData({ rows: p.rows, total: p.total, account: p.account, projectCode: project.code, projectName: project.name, shopCount: p.shops, employee: p.name, employeeId: p.employeeId, requestedBy });
+    return { employee: d.employee, shops: shopsText(p.shops), shopCount: p.shops ?? '', amounts: { approvedTotal: inr(p.approved), firstRelease: inr(p.first), balanceLater: inr(r2(p.approved - p.first)) }, rows: d.rows, total: d.total, account: d.account };
+  };
+  const projectBlock = mailData({ rows: people.flatMap((p) => p.rows), total: grand, account: {}, projectCode: project.code, projectName: project.name, shopCount, employee: '', employeeId: null, requestedBy, client, orderNo }).project;
+  const later = r2(grand - firstTotal);
+  const allowance = { project: projectBlock, amounts: { approvedTotal: inr(grand), firstReleaseTotal: inr(firstTotal), balanceLaterTotal: inr(later), balanceLaterTotalValue: later, persons: groups.length }, requestedBy, people: groups.map(personOf) };
+  const payload = {
+    mailtype: 'allowance', source: 'CMD Approval', subject, requestId, requestDate: new Date().toISOString(),
+    toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
+    bodyHtml: sanitizeHtml(body), allowance, attachments: [] as unknown[],
+  };
   const record = (p: (typeof people)[number], n: number, status: 'SENT' | 'FAILED', error?: string) => ({
     requestId: people.length === 1 ? requestId : `${requestId}-${n + 1}`, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name,
     ...(p.shops != null ? { shopCount: p.shops } : {}), user: p.userId, userName: p.name, ...(p.employeeId ? { employeeId: p.employeeId } : {}),
-    rows: p.rows, totalAmount: p.total, account: p.account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id,
+    rows: p.rows, totalAmount: p.first, account: p.account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id,
     source: 'CMD_APPROVAL', lineKey: p.item.key, versionNo, status,
-    ...(status === 'SENT' ? { sentAt: new Date(), idempotencyKey: cmdKey(projectId, p.item) } : { error }),
+    ...(status === 'SENT' ? { sentAt: new Date(), idempotencyKey: cmdKey(projectId, p.item) } : { error, payload, retryKey: cmdKey(projectId, p.item) }),
   });
   const tell = (title: string, text: string) => notify({
     kind: 'COST_APPROVAL', recipients: [plan?.requestedBy, project.assignedTo].filter(Boolean) as never[], actorId: actor.id,
@@ -301,15 +309,11 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   }).catch(() => undefined);
   try {
     if (!routing.to.length) throw new Error('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
-    await postSignageMail({
-      mailtype: 'allowance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}),
-      subject, requestId, requestDate: new Date().toISOString(), source: 'CMD Approval', ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
-      bodyHtml: sanitizeHtml(body), allowance, attachments: [],
-    });
+    await postSignageMail(payload);
   } catch (e) {
     const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
     await InhouseAllowanceRequest.insertMany(people.map((p, n) => record(p, n, 'FAILED', error))).catch((x) => console.error('allowance record failed', x));
-    await tell(`Allowance mail not sent: ${project.code}`, `CMD approved ${people.map((p) => p.name).join(', ')}, but the allowance mail to Accounts failed: ${error}. Send it from In-house allowance.`);
+    await tell(`Allowance mail not sent: ${project.code}`, `CMD approved ${people.map((p) => p.name).join(', ')}, but the allowance mail to Accounts failed: ${error}. CMD can resend it from Approvals > Mail history.`);
     return { sent: 0, people: people.map((p) => p.name), missingBank, error };
   }
   await InhouseAllowanceRequest.insertMany(people.map((p, n) => record(p, n, 'SENT'))).catch((x) => console.error('allowance record failed', x));
@@ -400,7 +404,7 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: import('mo
   const allowance = mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' });
   const base = {
     requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, user: s.user, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}),
-    rows, totalAmount: bal, account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id, source: 'CMD_APPROVAL' as const,
+    rows, totalAmount: bal, account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id, source: 'BALANCE_RELEASE' as const,
   };
   try {
     if (!routing.to.length) throw new Error('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
@@ -420,4 +424,146 @@ export const mailCmdApprovedSafe = (projectId: string, versionNo: number, itemKe
 
 export async function listRequests(filter: { projectId?: string; userId?: string }) {
   return InhouseAllowanceRequest.find({ ...(filter.projectId ? { project: filter.projectId } : {}), ...(filter.userId ? { user: filter.userId } : {}) }).sort({ createdAt: -1, _id: -1 }).limit(200).lean();
+}
+
+// ---------- 2026-12-24: overflow release mail (CMD "Approve & release"), mail history and resend (CMD) ----------
+
+interface Payout { allocation: number; issued: number; approvedBills: number; approvedCount: number; overflow: number }
+
+/**
+ * One mail per person when CMD releases the approved overflow above the allocation: the bills (and petrol batches) carrying it,
+ * the person's allocation / releases and the account. Never fails the release: a problem is saved as FAILED (CMD can resend).
+ */
+export async function mailOverflow(projectId: string, userId: string, before: Payout | null, released: { items: OverflowItem[]; at: Date; released: number }, actor: Actor) {
+  const sus = await Suspense.find({ project: projectId, auto: true }).select('user amountPaise issuedPaise balanceReleasedAt history legName legKey').lean();
+  const ids = [...new Set(released.items.flatMap((x) => [x.opsBy, x.headBy, x.cmdBy]).filter(Boolean).map(String))];
+  const [project, user, profile, by, routing, names, money] = await Promise.all([
+    Project.findById(projectId).select('code name expectedShops client salesOrder').populate('client', 'name').populate('salesOrder', 'orderNo').lean(),
+    User.findById(userId).select('name employeeId').lean(), InhouseProfile.findOne({ user: userId }).lean(),
+    User.findById(actor.id).select('name').lean(), routingOf('INHOUSE_ALLOWANCE'),
+    User.find({ _id: { $in: ids } }).select('name').lean(), overflowMoney(projectId, userId).catch(() => null),
+  ]);
+  if (!project) return { sent: 0, error: 'Project not found' };
+  const nameOf = new Map(names.map((u) => [String(u._id), u.name]));
+  const who = (pick: (x: OverflowItem) => unknown, fallback: string) => [...new Set(released.items.map((x) => nameOf.get(String(pick(x) ?? ''))).filter(Boolean))].join(', ') || fallback;
+  const name = user?.name ?? 'Person';
+  const cmdName = by?.name ?? 'CMD';
+  const mine = sus.filter((r) => String(r.user) === userId);
+  const areaOf = new Map(sus.map((r) => [String(r._id), r.legName ?? r.legKey]));
+  // First release of each row: the issued amount, or for a row whose balance went later, the first part noted on it.
+  const firstOf = (r: (typeof mine)[number]) => {
+    if (!r.balanceReleasedAt) return r.issuedPaise;
+    const m = ((r.history ?? []) as { note?: string | null }[]).map((h) => /first ₹([\d.]+)/.exec(h.note ?? '')).find(Boolean);
+    return m ? Math.round(Number(m[1]) * 100) : r.issuedPaise;
+  };
+  const allocation = before?.allocation ?? mine.reduce((n, r) => n + r.amountPaise, 0) / 100;
+  const issued = before?.issued ?? mine.reduce((n, r) => n + r.issuedPaise, 0) / 100;
+  const first = mine.reduce((n, r) => n + firstOf(r), 0) / 100;
+  const projectAllocation = sus.reduce((n, r) => n + r.amountPaise, 0) / 100;
+  const pay = released.released;
+  const rows = released.items.map((x) => {
+    const area = x.suspense ? areaOf.get(String(x.suspense)) : null;
+    const amt = x.payPaise / 100;
+    return { fromDate: ymdIst(x.date), toDate: ymdIst(x.date), description: `Overflow · ${x.ref} (${x.petrol ? 'approved' : 'bill'} ${inr(x.billPaise / 100)})${area ? ` · ${area}` : ''}`, days: 1, perDay: amt, amount: amt };
+  });
+  const account = (profile?.bank?.accountNumber ? profile.bank : {}) as Record<string, string | undefined>;
+  const shopCount = (await Site.countDocuments({ project: projectId }).catch(() => 0)) || project.expectedShops || null;
+  const client = (project.client as unknown as { name?: string } | null)?.name ?? null;
+  const orderNo = (project.salesOrder as unknown as { orderNo?: string } | null)?.orderNo ?? null;
+  const requestedBy = `${cmdName} (CMD)`;
+  const d = mailData({ rows, total: pay, account, projectCode: project.code, projectName: project.name, shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy, client, orderNo });
+  const requestId = await newRequestId('INHOUSE_ALLOWANCE');
+  const subject = `In-house recce overflow · ${project.code} · ${name}`.slice(0, 200);
+  const body = `<p>Dear Finance Team,</p><p>CMD (${escapeHtml(cmdName)}) has approved the overflow amount of <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. The approved bills exceed the allocation. Kindly process the <strong>overflow payment of ${inr(pay)}</strong> to the account below.</p>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
+  const allowance = {
+    kind: 'OVERFLOW',
+    project: { ...d.project, projectAllocation: inr(projectAllocation), projectAllocationValue: projectAllocation },
+    employee: d.employee,
+    amounts: {
+      allocation: inr(allocation), firstRelease: inr(first), balanceRelease: inr(r2(allocation - first)), issued: inr(issued),
+      approvedBills: inr(before?.approvedBills ?? 0), approvedBillsCount: before?.approvedCount ?? 0, overflow: inr(before?.overflow ?? pay), payableNow: inr(pay),
+      totalPaid: inr(r2(issued + (money?.overflow.paid ?? pay))),
+    },
+    rows: d.rows, total: d.total, totalValue: pay,
+    approval: { operations: who((x) => x.opsBy, 'Recce Operations'), operationHead: who((x) => x.headBy, '-'), cmd: who((x) => x.cmdBy, cmdName), releasedBy: requestedBy, releasedAt: dmyTime(released.at) },
+    account: d.account, requestedBy,
+  };
+  const payload = {
+    mailtype: 'allowance', source: 'Overflow release', subject, requestId, requestDate: new Date().toISOString(),
+    toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
+    bodyHtml: sanitizeHtml(body), allowance, attachments: [] as unknown[],
+  };
+  const base = {
+    requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, ...(shopCount != null ? { shopCount } : {}),
+    user: userId, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}), rows, totalAmount: pay, account, to: routing.to, cc: routing.cc, bcc: routing.bcc,
+    subject, body, attachmentNames: [], sentBy: actor.id, source: 'OVERFLOW_RELEASE' as const,
+  };
+  try {
+    if (!routing.to.length) throw new Error('No recipient is set for INHOUSE_ALLOWANCE (In-house allowance > Mail recipients)');
+    await postSignageMail(payload);
+  } catch (e) {
+    const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
+    await InhouseAllowanceRequest.create({ ...base, status: 'FAILED', error, payload }).catch((x) => console.error('overflow mail record failed', x));
+    return { sent: 0, requestId, error };
+  }
+  await InhouseAllowanceRequest.create({ ...base, status: 'SENT', sentAt: new Date() }).catch((x) => console.error('overflow mail record failed', x));
+  await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: requestId, project: projectId, reason: `Overflow mail ${requestId} sent for ${name}: ${inr(pay)}`, changes: [] }).catch(() => undefined);
+  return { sent: 1, requestId };
+}
+
+export const mailOverflowSafe = (...a: Parameters<typeof mailOverflow>) =>
+  mailOverflow(...a).catch((e) => { console.error('overflow mail failed', e); return { sent: 0, error: 'The overflow mail could not be prepared' }; });
+
+export const MAIL_SOURCES = ['CMD_APPROVAL', 'OVERFLOW_RELEASE'] as const;
+export const mailHistoryQuery = z.object({ source: z.enum(MAIL_SOURCES), projectId: objectId.optional() });
+
+/** CMD: the mails sent (or failed) on CMD approval / overflow release, one row per mail (a bulk approval mail carries several people). */
+export async function mailHistory(q: z.infer<typeof mailHistoryQuery>) {
+  const recs = await InhouseAllowanceRequest.find({ source: q.source, ...(q.projectId ? { project: q.projectId } : {}) })
+    .select('requestId mailRequestId project projectCode projectName user userName totalAmount to cc status error sentAt createdAt attempts resentAt payload')
+    .sort({ createdAt: -1, _id: -1 }).limit(600).lean();
+  const by = new Map<string, typeof recs>();
+  for (const r of recs) { const k = r.mailRequestId ?? r.requestId; by.set(k, [...(by.get(k) ?? []), r]); }
+  return [...by.entries()].slice(0, 300).map(([id, list]) => {
+    const r = list[0]!;
+    const failed = list.filter((x) => x.status === 'FAILED');
+    return {
+      id, projectId: String(r.project), projectCode: r.projectCode ?? null, projectName: r.projectName ?? null,
+      people: [...new Set(list.map((x) => x.userName).filter(Boolean))] as string[],
+      userIds: [...new Set(list.map((x) => String(x.user)))],
+      amount: r2(list.reduce((n, x) => n + (x.totalAmount ?? 0), 0)),
+      to: r.to ?? [], cc: r.cc ?? [], status: failed.length ? 'FAILED' : 'SENT', error: failed[0]?.error ?? null,
+      sentAt: r.sentAt ?? null, createdAt: (r as { createdAt?: Date }).createdAt ?? null, attempts: Math.max(...list.map((x) => x.attempts ?? 1)), resentAt: r.resentAt ?? null,
+      canResend: failed.length > 0 && failed.some((x) => x.payload),
+    };
+  });
+}
+
+/** CMD: send a failed mail again, to the recipients saved now (In-house allowance > Mail recipients). */
+export async function resendMail(id: string, actor: Actor) {
+  const recs = await InhouseAllowanceRequest.find({ $or: [{ mailRequestId: id }, { requestId: id }], status: 'FAILED' });
+  const payload = recs.find((r) => r.get('payload'))?.get('payload') as Record<string, unknown> | undefined;
+  if (!recs.length) throw AppError.conflict('This mail is not waiting to be resent');
+  if (!payload) throw AppError.conflict('This mail was saved before resend was added; it cannot be resent from here');
+  const routing = await routingOf('INHOUSE_ALLOWANCE');
+  if (!routing.to.length) throw AppError.badRequest('Set the recipients first in In-house allowance > Mail recipients');
+  const { bccEmail: _b, replyTo: _r, ...rest } = payload;
+  const mail = { ...rest, toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}), requestDate: new Date().toISOString() };
+  const now = new Date();
+  try {
+    await postSignageMail(mail);
+  } catch (e) {
+    const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
+    await InhouseAllowanceRequest.updateMany({ _id: { $in: recs.map((r) => r._id) } }, { $set: { error, to: routing.to, cc: routing.cc, bcc: routing.bcc }, $inc: { attempts: 1 } });
+    throw new AppError(502, 'MAIL_FAILED', `The mail could not be sent: ${error}`);
+  }
+  for (const r of recs) {
+    const set = { status: 'SENT', sentAt: now, resentAt: now, resentBy: actor.id, to: routing.to, cc: routing.cc, bcc: routing.bcc };
+    // A CMD approval line is marked mailed (never mailed twice); if it was mailed meanwhile, only the status changes.
+    const key = r.get('retryKey') as string | undefined;
+    await InhouseAllowanceRequest.updateOne({ _id: r._id }, { $set: { ...set, ...(key ? { idempotencyKey: key } : {}) }, $unset: { error: 1, payload: 1 }, $inc: { attempts: 1 } })
+      .catch(() => InhouseAllowanceRequest.updateOne({ _id: r._id }, { $set: set, $unset: { error: 1, payload: 1 }, $inc: { attempts: 1 } }));
+  }
+  await recordAudit({ actor, action: 'UPDATE', entity: 'InhouseAllowanceRequest', entityId: id, project: String(recs[0]!.project), reason: `Allowance mail ${id} resent`, changes: [] }).catch(() => undefined);
+  return { sent: true, id };
 }
