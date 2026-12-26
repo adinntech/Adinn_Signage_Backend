@@ -520,7 +520,7 @@ export const mailHistoryQuery = z.object({ source: z.enum(MAIL_SOURCES), project
 /** CMD: the mails sent (or failed) on CMD approval / overflow release, one row per mail (a bulk approval mail carries several people). */
 export async function mailHistory(q: z.infer<typeof mailHistoryQuery>) {
   const recs = await InhouseAllowanceRequest.find({ source: q.source, ...(q.projectId ? { project: q.projectId } : {}) })
-    .select('requestId mailRequestId project projectCode projectName user userName totalAmount to cc status error sentAt createdAt attempts resentAt payload')
+    .select('requestId mailRequestId project projectCode projectName user userName totalAmount to cc subject versionNo status error sentAt createdAt attempts resentAt payload')
     .sort({ createdAt: -1, _id: -1 }).limit(600).lean();
   const by = new Map<string, typeof recs>();
   for (const r of recs) { const k = r.mailRequestId ?? r.requestId; by.set(k, [...(by.get(k) ?? []), r]); }
@@ -531,12 +531,30 @@ export async function mailHistory(q: z.infer<typeof mailHistoryQuery>) {
       id, projectId: String(r.project), projectCode: r.projectCode ?? null, projectName: r.projectName ?? null,
       people: [...new Set(list.map((x) => x.userName).filter(Boolean))] as string[],
       userIds: [...new Set(list.map((x) => String(x.user)))],
+      subject: r.subject ?? null,
+      versions: [...new Set(list.map((x) => x.versionNo).filter((v): v is number => typeof v === 'number'))].sort((a, b) => a - b),
       amount: r2(list.reduce((n, x) => n + (x.totalAmount ?? 0), 0)),
       to: r.to ?? [], cc: r.cc ?? [], status: failed.length ? 'FAILED' : 'SENT', error: failed[0]?.error ?? null,
       sentAt: r.sentAt ?? null, createdAt: (r as { createdAt?: Date }).createdAt ?? null, attempts: Math.max(...list.map((x) => x.attempts ?? 1)), resentAt: r.resentAt ?? null,
       canResend: failed.length > 0 && failed.some((x) => x.payload),
     };
   });
+}
+
+/** 2026-12-26 (CMD): one mail as it was saved: recipients, subject, message, the people with their lines, status. Read only. */
+export async function mailDetail(id: string) {
+  const recs = await InhouseAllowanceRequest.find({ $or: [{ mailRequestId: id }, { requestId: id }] }).sort({ requestId: 1 }).lean();
+  if (!recs.length) throw AppError.notFound('Mail not found');
+  const r = recs[0]!;
+  const failed = recs.find((x) => x.status === 'FAILED');
+  return {
+    id, source: r.source ?? null, projectId: String(r.project), projectCode: r.projectCode ?? null, projectName: r.projectName ?? null,
+    to: r.to ?? [], cc: r.cc ?? [], bcc: r.bcc ?? [], subject: r.subject ?? null, body: r.body ?? '', attachments: r.attachmentNames ?? [],
+    status: failed ? 'FAILED' : 'SENT', error: failed?.error ?? null, sentAt: r.sentAt ?? null, createdAt: (r as { createdAt?: Date }).createdAt ?? null,
+    attempts: Math.max(...recs.map((x) => x.attempts ?? 1)), resentAt: r.resentAt ?? null,
+    versions: [...new Set(recs.map((x) => x.versionNo).filter((v): v is number => typeof v === 'number'))],
+    people: recs.map((x) => ({ name: x.userName ?? null, employeeId: x.employeeId ?? null, version: x.versionNo ?? null, total: x.totalAmount, rows: x.rows ?? [] })),
+  };
 }
 
 /** CMD: send a failed mail again, to the recipients saved now (In-house allowance > Mail recipients). */

@@ -31,5 +31,6 @@ inhouseAllowanceRouter.put(`${P}/recipients`, asyncHandler(async (req, res) => {
 }));
 // 2026-12-24: CMD only: history of the CMD approval / overflow mails, and resend of a failed one.
 inhouseAllowanceRouter.get('/inhouse-mails', authenticate, requirePermission('inhouse:approve-cmd'), asyncHandler(async (req, res) => ok(res, await svc.mailHistory(svc.mailHistoryQuery.parse(req.query)))));
+inhouseAllowanceRouter.get('/inhouse-mails/:id', authenticate, requirePermission('inhouse:approve-cmd'), asyncHandler(async (req, res) => ok(res, await svc.mailDetail(z.string().trim().min(3).max(80).parse(req.params.id)))));
 inhouseAllowanceRouter.post('/inhouse-mails/:id/resend', authenticate, requirePermission('inhouse:approve-cmd'), asyncHandler(async (req, res) => ok(res, await svc.resendMail(z.string().trim().min(3).max(80).parse(req.params.id), actorOf(req)))));
 // 2026-12-24: the manual allowance mail is removed (CMD approval / overflow release mail by themselves).
