@@ -131,7 +131,9 @@ describe('daily Start reminders + Operations escalation', () => {
 
   it('catch-up after downtime: only the newest missed reminder is sent once (no burst), then the schedule continues', async () => {
     const c = await makeProject(1, 'IN_HOUSE', 'EXEC');
-    const t = (await svc()).automationTick;
+    // Only the reminder / escalation stages are under test here: a catch-up of an earlier day's automatic End (missed-run recovery,
+    // approved 2026-12-26) may run on the first tick of a fresh date and is left out of the comparison.
+    const t = async (now: Date) => (await (await svc()).automationTick(now)).filter((j) => j !== 'AUTO_END');
     // Backend was down 08:20-09:40: reminder 1 (08:30) and 2 (09:15) were missed. Only reminder 2 is caught up, once.
     const date = '2027-03-11';
     expect(await t(at('09:40', date))).toEqual(['REMINDER_2']);
@@ -152,7 +154,7 @@ describe('daily Start reminders + Operations escalation', () => {
 
   it('catch-up has a limit: a stage older than the catch-up window (or after the day end) is skipped, never sent', async () => {
     const c = await makeProject(1, 'IN_HOUSE', 'EXEC2');
-    const t = (await svc()).automationTick;
+    const t = async (now: Date) => (await (await svc()).automationTick(now)).filter((j) => j !== 'AUTO_END'); // see the test above
     const date = '2027-03-13';
     // First tick at 14:00: every stage is more than 180 minutes old -> nothing is sent, everything is recorded as skipped.
     expect(await t(at('14:00', date))).toEqual([]);
@@ -342,8 +344,11 @@ describe('21:30 automatic End: several people, Force End race, GPS around the En
     }
     const t = (await svc()).automationTick;
     const { ProjectWorkSession, ProjectLifecycle } = await models();
-    // Before the cutoff: nothing ends.
-    expect(await t(at('21:29', date))).not.toContain('AUTO_END');
+    // Before the cutoff: nothing ends. (The first tick of this fresh date may catch up the PREVIOUS day's run, approved 2026-12-26;
+    // it never selects these sessions, which started after that cutoff.) Today's run is not claimed before 21:30.
+    await t(at('21:29', date));
+    const { AutomationRun: Runs } = await import('../src/modules/project-lifecycle/automation.model');
+    expect(await Runs.exists({ key: `AUTO_END:${date}` })).toBeNull();
     expect(await ProjectWorkSession.countDocuments({ project: { $in: [v.projectId, h1.projectId, h2.projectId] }, endedAt: null })).toBe(3);
     // Operations Force Ends h2 at the same moment the scheduler runs: one transition, one End kind, one End time.
     const sid = String((await ProjectWorkSession.findOne({ project: h2.projectId }).lean())!._id);
