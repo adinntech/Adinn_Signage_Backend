@@ -708,6 +708,15 @@ export async function approverProject(projectId: string) {
   // 2026-12-21: the Operations page figures per person (submitted / approved / rejected bills, overflow amount), same functions.
   const allBills = await RecceBill.find({ project: projectId, user: { $in: [...by.keys()] } }).lean();
   const billsOf = (id: string) => allBills.filter((b) => String(b.user) === id);
+  // 2026-12-25: latest bill submission (any version) and latest bill change (any event) of the person on this project.
+  const latest = (ds: (Date | null | undefined)[]) => ds.reduce<Date | null>((m, d) => (d && (!m || new Date(d) > m) ? new Date(d) : m), null);
+  const timesOf = (id: string) => {
+    const bs = billsOf(id) as unknown as { submittedAt?: Date; versions?: { submittedAt?: Date }[]; events?: { at?: Date }[] }[];
+    return {
+      lastSubmittedAt: latest(bs.flatMap((b) => [b.submittedAt, ...(b.versions ?? []).map((v) => v.submittedAt)])),
+      lastUpdatedAt: latest(bs.flatMap((b) => [...(b.events ?? []).map((e) => e.at), b.submittedAt])),
+    };
+  };
   const excess = new Map(await Promise.all([...by.keys()].map(async (id) => [id, (await projectMoney(projectId, id)).excess] as const)));
   return {
     payouts: payouts.map((r) => ({ ...r, name: uname.get(r.userId)?.name ?? null })),
@@ -720,6 +729,7 @@ export async function approverProject(projectId: string) {
       petrol: money.get(id)?.petrol ?? null,
       summary: (({ submittedBillsCount, submittedBillsAmount, approved, rejected }) => ({ submittedBillsCount, submittedBillsAmount, approved, rejected }))(overview(billsOf(id) as never)),
       excessAmount: (excess.get(id) as { excessAmount?: number } | null | undefined)?.excessAmount ?? null,
+      ...timesOf(id),
     })),
   };
 }
