@@ -760,7 +760,18 @@ export function buildFromLegacy(sub: Row): Row[] {
  * The units for the review screens, in the shape the web reads (board = media item, key = mediaKey / unitId, each version with its
  * stage reviews and the rejected items): photo links, reviewer names, voice note links.
  */
-export async function presentBoards(rawItems: Row[]) {
+/**
+ * 2026-12-26: the field person's "Additional site remarks" of a unit: the phone keeps it in its own board detail
+ * (boardDetails[board].data.units[].checklist, questionId checklist_remarks), not in the answers. Read only.
+ */
+function remarksOf(details: Row | undefined, mediaKey: string, u: Row, index: number): string {
+  const units: Row[] = details?.[mediaKey]?.data?.units ?? [];
+  const fu = units.find((x: Row) => x?.id && x.id === u.fieldKey) ?? units[index];
+  const hit = (fu?.checklist ?? []).find((c: Row) => c?.questionId === 'checklist_remarks');
+  return typeof hit?.value === 'string' ? hit.value.trim() : '';
+}
+
+export async function presentBoards(rawItems: Row[], details?: Row) {
   const items = (rawItems ?? []).filter((m: Row) => m.mediaKey && (m.units ?? []).length);
   if (!items.length) return [];
   const all = unitsOf(items);
@@ -773,9 +784,11 @@ export async function presentBoards(rawItems: Row[]) {
   const answers = (l: Row[]) => (l ?? []).map((a: Row) => ({ key: a.questionId, questionId: a.questionId, question: a.question, answer: a.answer }));
   return Promise.all(items.map(async (m: Row) => ({
     key: m.mediaKey, name: m.name ?? m.mediaType ?? m.mediaKey, mediaType: m.mediaType ?? null, sideType: m.sideType ?? null, quantity: m.quantity ?? m.units?.length ?? 1, sided: m.sideType ?? null, condition: m.condition ?? null, position: m.position ?? null,
-    units: await Promise.all((m.units ?? []).map(async (u: Row) => ({
+    // 2026-12-26: the board's text note from the phone.
+    notes: m.notes ?? '',
+    units: await Promise.all((m.units ?? []).map(async (u: Row, ui: number) => ({
       key: u.unitId, unitId: u.unitId, fieldKey: u.fieldKey ?? null, unitNo: u.unitNo, status: u.status, currentVersion: u.currentVersion ?? 0, approvedAt: u.approvedAt ?? null, installationType: u.installationType ?? null,
-      measurement: u.measurement ?? null, answers: answers(u.answers), notes: u.notes ?? '',
+      measurement: u.measurement ?? null, answers: answers(u.answers), notes: u.notes ?? '', remarks: remarksOf(details, m.mediaKey, u, ui),
       photos: (u.photos ?? []).map((p: Row) => presented.get(String(p._id))).filter(Boolean),
       reworks: (u.reworks ?? []).map((rw: Row) => ({ reworkId: rw.reworkId, sourceVersion: rw.sourceVersion, stage: rw.stage, status: rw.status, requestedAt: rw.requestedAt ?? null, resolvedInVersion: rw.resolvedInVersion ?? null, items: (rw.items ?? []).map((i: Row) => ({ kind: i.kind, ref: i.photoId ? String(i.photoId) : null, category: i.category ?? null, field: i.field ?? null, reason: i.reason })) })),
       versions: await Promise.all((u.versions ?? []).map(async (v: Row, i: number, list: Row[]) => {
@@ -800,7 +813,12 @@ export async function presentBoards(rawItems: Row[]) {
 }
 
 /** The units of a shop for the review screens, moving an older record on the fly (read only). */
-export const presentShopUnits = (sub: Row) => presentBoards(hasUnits(sub) ? itemsOf(sub) : []);
+export const presentShopUnits = async (sub: Row) => {
+  if (!hasUnits(sub)) return [];
+  // boardDetails is select:false: read it on its own for the remarks (never sent to the web as is).
+  const d = await RecceSubmission.findById(sub._id).select({ boardDetails: 1 }).lean<Row>().catch(() => null);
+  return presentBoards(itemsOf(sub), d?.boardDetails ?? undefined);
+};
 
 /** Shop review (Recce Tracking): the voice note on my own stage's send-back / rejection of that version (multipart: file, versionNo). */
 export const reviewVoiceBody = z.object({ versionNo: z.coerce.number().int().min(1) });
