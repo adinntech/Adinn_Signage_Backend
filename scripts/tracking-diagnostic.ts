@@ -1,20 +1,23 @@
 /**
- * READ-ONLY tracking diagnostic (Stage 2A). Reports capture mode, config version, source mix, intervals, gaps and data quality per
+ * READ-ONLY tracking diagnostic. Reports capture mode, config version, source mix, intervals, gaps and data quality per
  * session, from aggregate numbers and anonymised references only. No coordinates, names, tokens or secrets are printed.
  *
- * Run (PowerShell), against a database user that only has the `read` role:
- *   $env:TRACKING_DIAG_MONGODB_URI = "<read-only connection string>"
- *   npx tsx scripts/tracking-diagnostic.ts --from 2026-12-20 --to 2026-12-25 [--session <id>] [--user <id>] [--max-sessions 200] [--json]
+ * Run (PowerShell), against a dedicated database user that only has the Atlas `read` role:
+ *   $env:TRACKING_DIAG_MONGODB_URI = "mongodb+srv://<user>:<url-encoded-password>@<cluster-host>/<databaseName>?retryWrites=true&w=majority"
+ *   npx tsx scripts/tracking-diagnostic.ts --check                                   # connection + read-access test only
+ *   npx tsx scripts/tracking-diagnostic.ts --from 2026-12-20 --to 2026-12-26 [--session <id>] [--user <id>] [--max-sessions 200] [--json]
  *
  * Safety:
  *  - Uses ONLY TRACKING_DIAG_MONGODB_URI. It never reads .env, never falls back to MONGODB_URI.
- *  - Refuses to run if the connected user holds any write privilege (insert/update/remove/drop/createIndex...), unless --allow-writable-user.
+ *  - The URI is validated before connecting; no error message ever contains the URI, user name, password or host.
+ *  - Refuses to run if the connected user holds any write privilege, unless --allow-writable-user.
  *  - Talks to the database only through readOnlyDb(): find + aggregate on locationfixes / projectworksessions / trackingheartbeats.
  *    $out / $merge are refused. The handle has no insert/update/delete/drop methods.
  *  - --from / --to are IST calendar days; `to` is inclusive.
  */
 import mongoose from 'mongoose';
-import { hasWritePrivileges, readOnlyDb, runDiagnostic, type RawCollection } from './lib/tracking-diagnostic';
+import { runDiagnostic } from './lib/tracking-diagnostic';
+import { DiagError, openDiagConnection, toDiagError, verifyReadAccess, type ClientFactory } from './lib/tracking-diagnostic-connection';
 
 function arg(name: string): string | undefined {
   const i = process.argv.indexOf(`--${name}`);
@@ -22,35 +25,40 @@ function arg(name: string): string | undefined {
 }
 const flag = (name: string) => process.argv.includes(`--${name}`);
 const istDay = (s: string, plusDays = 0) => {
-  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new Error(`Bad date "${s}" (use YYYY-MM-DD)`);
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(s)) throw new DiagError('BAD_ARGUMENT', `Bad date "${s}" (use YYYY-MM-DD)`);
   return new Date(Date.parse(`${s}T00:00:00+05:30`) + plusDays * 86_400_000);
 };
-const oidCheck = (s: string) => { if (!/^[a-f0-9]{24}$/i.test(s)) throw new Error('Session / user filter must be a 24-character id'); return new mongoose.Types.ObjectId(s); };
+const oidCheck = (s: string) => { if (!/^[a-f0-9]{24}$/i.test(s)) throw new DiagError('BAD_ARGUMENT', 'Session / user filter must be a 24-character id'); return new mongoose.Types.ObjectId(s); };
+
+const factory: ClientFactory = (uri) => new mongoose.mongo.MongoClient(uri, { readPreference: 'secondaryPreferred', appName: 'tracking-diagnostic-readonly', serverSelectionTimeoutMS: 15_000 }) as unknown as ReturnType<ClientFactory>;
 
 async function main() {
-  const uri = process.env.TRACKING_DIAG_MONGODB_URI;
-  if (!uri) throw new Error('Set TRACKING_DIAG_MONGODB_URI to an explicit READ-ONLY connection string. (MONGODB_URI is deliberately not used.)');
-  const from = arg('from'), to = arg('to');
-  if (!from || !to) throw new Error('--from and --to (YYYY-MM-DD, IST) are required');
-  const opts = { from: istDay(from), to: istDay(to, 1), sessionId: arg('session'), userId: arg('user'), maxSessions: Number(arg('max-sessions') ?? 200) };
-  if (opts.sessionId) oidCheck(opts.sessionId);
-  if (opts.userId) oidCheck(opts.userId);
-  if (+opts.to <= +opts.from) throw new Error('--to must not be before --from');
+  const checkOnly = flag('check');
+  let opts: Parameters<typeof runDiagnostic>[1] | null = null;
+  if (!checkOnly) {
+    const from = arg('from'), to = arg('to');
+    if (!from || !to) throw new DiagError('BAD_ARGUMENT', '--from and --to (YYYY-MM-DD, IST) are required (or use --check)');
+    opts = { from: istDay(from), to: istDay(to, 1), sessionId: arg('session'), userId: arg('user'), maxSessions: Number(arg('max-sessions') ?? 200) };
+    if (opts.sessionId) oidCheck(opts.sessionId);
+    if (opts.userId) oidCheck(opts.userId);
+    if (+opts.to <= +opts.from) throw new DiagError('BAD_ARGUMENT', '--to must not be before --from');
+  }
 
-  const client = new mongoose.mongo.MongoClient(uri, { readPreference: 'secondaryPreferred', appName: 'tracking-diagnostic-readonly', serverSelectionTimeoutMS: 15_000 });
-  await client.connect();
+  // Only TRACKING_DIAG_MONGODB_URI is read from the environment (inside openDiagConnection).
+  const conn = await openDiagConnection(process.env, factory, { allowWritableUser: flag('allow-writable-user') });
   try {
-    const db = client.db();
-    if (!flag('allow-writable-user')) {
-      const st = (await db.command({ connectionStatus: 1, showPrivileges: true })) as { authInfo?: { authenticatedUserPrivileges?: { actions?: string[] }[] } };
-      if (hasWritePrivileges(st.authInfo?.authenticatedUserPrivileges)) throw new Error('This database user can write. Use a read-only user (or pass --allow-writable-user knowingly; the script itself still only reads).');
+    if (checkOnly) {
+      const r = await verifyReadAccess(conn.db, process.env.TRACKING_DIAG_MONGODB_URI);
+      console.log('Connection OK (read-only user, no write privilege).');
+      for (const [name, st] of Object.entries(r)) console.log(`  ${name}: ${st}`);
+      if (Object.values(r).includes('DENIED')) throw new DiagError('READ_DENIED', 'At least one required collection is not readable by this user.');
+      return;
     }
-    const handle = readOnlyDb({ collection: (n: string) => db.collection(n) as unknown as RawCollection });
-    const report = await runDiagnostic(handle, opts, oidCheck);
+    const report = await runDiagnostic(conn.db, opts!, oidCheck);
     if (flag('json')) { console.log(JSON.stringify(report, null, 2)); return; }
     printText(report);
   } finally {
-    await client.close();
+    await conn.close();
   }
 }
 
@@ -71,4 +79,5 @@ function printText(r: Awaited<ReturnType<typeof runDiagnostic>>) {
   }
 }
 
-main().catch((e) => { console.error(`tracking-diagnostic: ${e instanceof Error ? e.message : 'failed'}`); process.exit(1); });
+// Every failure is mapped to a safe message (no URI, user, password or host) before it is printed.
+main().catch((e) => { const d = toDiagError(e, process.env.TRACKING_DIAG_MONGODB_URI); console.error(`tracking-diagnostic [${d.code}]: ${d.message}`); process.exit(1); });
