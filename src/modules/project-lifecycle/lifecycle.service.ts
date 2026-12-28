@@ -54,6 +54,8 @@ export const endBody = z.object({
    * pressed and the session it ended. The server keeps that time (never earlier than the session start) and records where it came from.
    */
   offline: z.object({ endedAt: z.coerce.date(), sessionId: objectId }).strict().optional(),
+  /** Additive and optional: where the End was pressed (older apps omit it). Stored for audit only; it never changes End behaviour. */
+  endSource: z.enum(['NORMAL_END', 'END_LOGOUT']).optional(),
 }).strict().refine((b) => !(b.gps && b.locationUnavailable), { message: 'Send either the location or why it is missing, not both' });
 
 /** How old an offline End may be when it finally reaches the server. */
@@ -325,7 +327,7 @@ async function closeSession(actor: Actor, projectId: string, input: z.infer<type
     if (again) return myLifecycle(actor, projectId);
     throw new AppError(409, 'STALE_LIFECYCLE', 'The project changed. Refresh and try again.');
   }
-  const endSet: Record<string, unknown> = { endedAt: now, endedBy: oid(actor.id), endKind: kind, endKey: input.idempotencyKey, endSummary: ev.counts, assignedAtEnd: { count: ev.ids.length, ids: ev.ids.map(oid) }, 'tracking.health': 'STOPPED', endSource: off ? 'OFFLINE' : 'ONLINE' };
+  const endSet: Record<string, unknown> = { endedAt: now, endedBy: oid(actor.id), endKind: kind, endKey: input.idempotencyKey, endSummary: ev.counts, assignedAtEnd: { count: ev.ids.length, ids: ev.ids.map(oid) }, 'tracking.health': 'STOPPED', endSource: off ? 'OFFLINE' : 'ONLINE', ...(input.endSource ? { endRequestSource: input.endSource } : {}) };
   if (off) endSet.offlineEnd = { at: off.endedAt, receivedAt: received, result: offlineResult, requestedKind: requested, idempotencyKey: input.idempotencyKey };
   if (input.gps) endSet.endGps = { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy, deviceTime: input.gps.deviceTime ?? null, flags: [...(input.gps.accuracy > 50 ? ['UNVERIFIED'] : []), ...(input.gps.accuracy > 200 ? ['WEAK'] : [])] };
   else endSet.endLocation = { unavailable: true, reason: input.locationUnavailable?.reason ?? 'NOT_SENT', attemptedAt: input.locationUnavailable?.attemptedAt ?? now };

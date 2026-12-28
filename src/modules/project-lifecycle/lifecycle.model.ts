@@ -159,6 +159,7 @@ const sessionSchema = new Schema(
     endSummary: { type: Schema.Types.Mixed, default: null },
     /** Where the End came from (additive): ONLINE = End request at the time; OFFLINE = End recorded on the phone without internet and synced later; SERVER = Force / Auto End. */
     endSource: { type: String, enum: ['ONLINE', 'OFFLINE', 'SERVER', null], default: null },
+    endRequestSource: { type: String, enum: ['NORMAL_END', 'END_LOGOUT', null], default: null },
     /**
      * Offline End as the phone recorded it (additive). `at` = when the person pressed End on the phone (GPS collection stopped then),
      * `receivedAt` = when the server got it, `result` = APPLIED (it closed this session) | SUPERSEDED (the server had already ended it, e.g.
