@@ -459,6 +459,53 @@ describe('Phase 7/8 API: evidence, gap review, Roads match and Routes estimate',
     expect((await api().get(`${base(p, s)}/verification`).set(as('CS'))).status).toBe(403);
     setVerifyProvidersForTests({ roads: null });
   });
+  it('Roads (GOOGLE, mocked fetch): one repeat for 503, none for 429; uncertain pieces answer raw readings; a failed attempt never hides the good result', async () => {
+    const { p, s } = await sessionWithGap();
+    const { setVerifyProvidersForTests } = await import('../src/modules/project-lifecycle/route-verify.service');
+    const { LocationFix } = await models();
+    setVerifyProvidersForTests({ roads: null });
+    envRef.GOOGLE_ROADS_MATCH = 'GOOGLE';
+    envRef.GOOGLE_ROADS_API_KEY = 'test-key-not-real';
+    const realFetch = globalThis.fetch;
+    const urls: string[] = [];
+    let mode: 'FLAKY' | 'QUOTA' = 'FLAKY';
+    globalThis.fetch = (async (url: string, init: { headers: Record<string, string> }) => {
+      if (!String(url).startsWith('https://roads.googleapis.com/v1/snapToRoads?interpolate=true&path=')) throw new Error('unexpected host');
+      expect(init.headers['X-Goog-Api-Key']).toBe('test-key-not-real');
+      urls.push(String(url));
+      if (mode === 'QUOTA') return new Response(JSON.stringify({ error: { status: 'RESOURCE_EXHAUSTED' } }), { status: 429 });
+      if (urls.length === 1) return new Response('{}', { status: 503 });
+      const pts = decodeURIComponent(String(url).split('path=')[1]!).split('|').map((x) => x.split(',').map(Number));
+      const shift = urls.length > 2 ? 0.002 : 0; // the second stretch comes back about 220 m away: another road
+      return new Response(JSON.stringify({ snappedPoints: pts.map(([latitude, longitude], i) => ({ location: { latitude, longitude: longitude! + shift }, originalIndex: i, placeId: `p${i}` })) }), { status: 200 });
+    }) as unknown as typeof fetch;
+    try {
+      const before = JSON.stringify(await LocationFix.find({ sessions: s }).sort({ _id: 1 }).lean());
+      const r = await api().post(`${base(p, s)}/road-match`).set(as('OPS')).send({});
+      const m = r.body.data.match;
+      expect(m.requests).toBe(urls.length);
+      expect(m.requests).toBe(m.segments.length + 1); // the one repeat is counted
+      expect(urls.every((u) => !u.includes('test-key-not-real'))).toBe(true);
+      expect(m).toMatchObject({ graded: true, outdated: false, unmatchedPoints: 0, coverage: 1 });
+      const low = m.segments.flatMap((x: { runs: { confidence: string }[] }) => x.runs).filter((x: { confidence: string }) => x.confidence === 'LOW');
+      expect(low.length).toBeGreaterThan(0);
+      expect(low[0].reasons).toContain('OFFSET_ABOVE_ACCURACY');
+      expect(low[0].path[0][1]).toBeCloseTo(78.1, 6); // raw reading, not the far road
+      expect(m.distanceM).toBe(m.segments.reduce((n: number, x: { distanceM: number }) => n + x.distanceM, 0));
+      expect(m.lowConfidenceM).toBeGreaterThan(0);
+      expect(JSON.stringify(await LocationFix.find({ sessions: s }).sort({ _id: 1 }).lean())).toBe(before); // raw readings untouched
+      // A new reading makes the result outdated; the next attempt fails on quota without a repeat.
+      await post('EXEC', [fix(4, [s], { lat: 9.945 })], { deviceId: 'phone-ver' });
+      mode = 'QUOTA'; urls.length = 0;
+      const f = await api().post(`${base(p, s)}/road-match`).set(as('OPS')).send({});
+      expect(f.body.data.status).toBe('FAILED');
+      expect(urls.length).toBe(f.body.data.match.segments.length); // one request per stretch, never repeated
+      const view = (await api().get(`${base(p, s)}/verification`).set(as('OPS'))).body.data;
+      expect(view.roadMatch).toMatchObject({ status: m.status, outdated: true });
+      expect(view.lastAttempt).toMatchObject({ status: 'FAILED', error: 'QUOTA_EXCEEDED' });
+      expect(view.stationaryCheckpoints).toEqual([]);
+    } finally { globalThis.fetch = realFetch; }
+  });
   it('Roads: daily budget reached = BUDGET_EXCEEDED, nothing sent', async () => {
     const { p, s } = await sessionWithGap();
     envRef.GOOGLE_ROADS_MATCH = 'MOCK';

@@ -9,8 +9,10 @@ import { decodePolyline } from '../allocation/allocation.maps';
 import { Site } from '../sites/site.model';
 import { LocationFix, ShopInteraction } from './lifecycle.model';
 import { radiusFor } from './places';
+import { assessLegs, prepareInputs, splitForRoads, WINDOW_CONFLICT_M, type RoadInput, type RoadPointOut, type RoadRun } from './road-quality';
 import { RoadRouteBudget } from './road-route.model';
 import { sessionEvidence } from './route-evidence';
+import { checkpointsOf } from './checkpoints.service';
 import { timelineOf } from './timeline';
 import { gapMsFor } from './tracking-config';
 import { EstimatedRoute, RoadMatch, StationarySummary } from './tracking-evidence.model';
@@ -32,7 +34,8 @@ import { trustedFixes } from './trusted';
  * bounded by a shared daily counter per API, and identical repeats reuse the cached result instead of calling Google again.
  */
 
-export const ROADS_PROCESSING_VERSION = 1;
+/** 2 = input filter, window joins on a shared reading, graded pieces (road-quality.ts). Version 1 records stay readable as they are. */
+export const ROADS_PROCESSING_VERSION = 2;
 const ROADS_MAX_POINTS = 100;
 const ROADS_OVERLAP = 5;
 const CACHE_DAYS = 30;
@@ -85,7 +88,7 @@ export async function apiUsage(kind: 'ROADS' | 'ESTIMATE', now = new Date()) {
 export class VerifyServiceError extends Error {
   constructor(message: string, readonly code: 'QUOTA_EXCEEDED' | 'SERVICE_REJECTED' | 'SERVICE_UNAVAILABLE' | 'TIMEOUT' | 'NETWORK' | 'INVALID_RESPONSE') { super(message); }
 }
-type Snapped = { lat: number; lng: number; originalIndex: number | null };
+type Snapped = { lat: number; lng: number; originalIndex: number | null; placeId?: string | null };
 export type RoadsProvider = (points: { lat: number; lng: number }[]) => Promise<Snapped[]>;
 export type RoutesProvider = (points: { lat: number; lng: number }[]) => Promise<{ distanceM: number | null; durationS: number | null; path: [number, number][] } | null>;
 let roadsOverride: RoadsProvider | null = null;
@@ -113,10 +116,10 @@ async function googleFetch(url: string, init: RequestInit) {
 
 const googleRoads: RoadsProvider = async (points) => {
   const path = points.map((p) => `${p.lat.toFixed(6)},${p.lng.toFixed(6)}`).join('|');
-  const body = (await googleFetch(`https://roads.googleapis.com/v1/snapToRoads?interpolate=true&path=${encodeURIComponent(path)}`, { method: 'GET', headers: { 'X-Goog-Api-Key': roadsKey() } })) as { snappedPoints?: { location?: { latitude?: number; longitude?: number }; originalIndex?: number }[] };
+  const body = (await googleFetch(`https://roads.googleapis.com/v1/snapToRoads?interpolate=true&path=${encodeURIComponent(path)}`, { method: 'GET', headers: { 'X-Goog-Api-Key': roadsKey() } })) as { snappedPoints?: { location?: { latitude?: number; longitude?: number }; originalIndex?: number; placeId?: string }[] };
   return (body.snappedPoints ?? [])
     .filter((x) => Number.isFinite(x.location?.latitude) && Number.isFinite(x.location?.longitude))
-    .map((x) => ({ lat: x.location!.latitude!, lng: x.location!.longitude!, originalIndex: Number.isInteger(x.originalIndex) ? x.originalIndex! : null }));
+    .map((x) => ({ lat: x.location!.latitude!, lng: x.location!.longitude!, originalIndex: Number.isInteger(x.originalIndex) ? x.originalIndex! : null, placeId: x.placeId ?? null }));
 };
 /** MOCK: every input point "snapped" onto itself plus one interpolated midpoint per pair. No network request. */
 const mockRoads: RoadsProvider = async (points) => points.flatMap((p, i) => {
@@ -131,7 +134,7 @@ const googleRoutes: RoutesProvider = async (points) => {
   const body = (await googleFetch('https://routes.googleapis.com/directions/v2:computeRoutes', {
     method: 'POST',
     headers: { 'Content-Type': 'application/json', 'X-Goog-Api-Key': routesKey(), 'X-Goog-FieldMask': 'routes.distanceMeters,routes.duration,routes.polyline.encodedPolyline' },
-    body: JSON.stringify({ origin: ll(points[0]!), destination: ll(points[points.length - 1]!), intermediates: points.slice(1, -1).map(ll), travelMode: 'DRIVE' }),
+    body: JSON.stringify({ origin: ll(points[0]!), destination: ll(points[points.length - 1]!), intermediates: points.slice(1, -1).map(ll), travelMode: 'DRIVE', polylineQuality: 'HIGH_QUALITY' }),
   })) as { routes?: { distanceMeters?: number; duration?: string; polyline?: { encodedPolyline?: string } }[] };
   const r = body.routes?.[0];
   if (!r?.polyline?.encodedPolyline) return null;
@@ -152,7 +155,7 @@ function lengthOf(path: number[][]) {
 /* ------------------------------------------------ Roads: input selection ------------------------------------------------ */
 
 type Sess = { _id: Types.ObjectId; project: Types.ObjectId; assignee: Types.ObjectId; startedAt: Date; endedAt?: Date | null; trackingConfigVersion?: number | null; deviceId?: string | null; tracking?: { boundDeviceId?: string | null } | null; startGps?: { lat: number; lng: number } | null; endGps?: { lat: number; lng: number } | null };
-type In = { eventId: string; lat: number; lng: number; accuracy: number; capturedAt: Date };
+type In = RoadInput;
 
 /** Pure: moving readings split at gaps, one real reading per confirmed stop. Segments with fewer than 2 points are dropped (counted). */
 export function roadsSegments(s: Sess, fixes: (In & { captureReason?: string | null })[]) {
@@ -169,19 +172,12 @@ export function roadsSegments(s: Sess, fixes: (In & { captureReason?: string | n
     if (p.episodeId) { if (seen.has(p.episodeId)) { stopPoints++; continue; } seen.add(p.episodeId); }
     chosen.push(real);
   }
-  const gapMs = gapMsFor(s);
-  const segments: In[][] = [];
-  let cur: In[] = [];
-  for (const p of chosen) {
-    const prev = cur[cur.length - 1];
-    if (prev && +p.capturedAt - +prev.capturedAt > gapMs) { segments.push(cur); cur = []; }
-    cur.push(p);
-  }
-  if (cur.length) segments.push(cur);
+  const ready = prepareInputs(chosen);
+  const { segments, timeGaps, distanceHoles } = splitForRoads(ready.points, gapMsFor(s));
   const usable = segments.filter((x) => x.length >= 2);
   return {
     segments: usable,
-    skipped: { stayUpdates: fixes.length - moving.length, routeRules: r.skipped, stopPoints, singlePointSegments: segments.length - usable.length },
+    skipped: { stayUpdates: fixes.length - moving.length, routeRules: r.skipped, stopPoints, singlePointSegments: segments.length - usable.length, ...ready.skipped, timeGaps, distanceHoles },
     inputPoints: usable.reduce((n, x) => n + x.length, 0),
   };
 }
@@ -197,35 +193,55 @@ export function roadsBatches<T>(points: T[], max = ROADS_MAX_POINTS, overlap = R
   return out;
 }
 
-/** Pure: joins window answers; from the second window on, snapped points before the first one tied to a NEW input (index >= overlap) are dropped. */
-export function stitch(windows: { start: number; snapped: Snapped[] }[], overlap = ROADS_OVERLAP) {
-  const out: [number, number, number][] = [];
+/**
+ * Pure: joins window answers on ONE reading both windows matched (the shared reading they place closest together), so the road geometry
+ * on both sides of the join is kept. When even that reading lies on different roads it is added to `conflicts`. With no shared reading the
+ * new window starts at its first new reading; the unmatched readings in between make that pair LOW.
+ */
+export function stitch(windows: { start: number; snapped: Snapped[] }[], overlap = ROADS_OVERLAP, conflicts?: Set<number>) {
+  const out: RoadPointOut[] = [];
   windows.forEach((w, k) => {
-    let started = k === 0;
-    for (const p of w.snapped) {
-      if (!started) { if (p.originalIndex != null && p.originalIndex >= overlap) started = true; else continue; }
-      out.push([p.lat, p.lng, p.originalIndex != null ? w.start + p.originalIndex : -1]);
+    const next = w.snapped.map((p) => [p.lat, p.lng, p.originalIndex != null ? w.start + p.originalIndex : -1] as RoadPointOut);
+    if (k === 0) { out.push(...next); return; }
+    let join: { o: number; n: number; gap: number } | null = null;
+    for (let src = w.start; src < w.start + overlap; src++) {
+      const o = out.findIndex((p) => p[2] === src), n = next.findIndex((p) => p[2] === src);
+      if (o < 0 || n < 0) continue;
+      const gap = metres({ lat: out[o]![0], lng: out[o]![1] }, { lat: next[n]![0], lng: next[n]![1] });
+      if (!join || gap < join.gap) join = { o, n, gap };
+    }
+    if (join) {
+      if (join.gap > WINDOW_CONFLICT_M) conflicts?.add(out[join.o]![2]);
+      out.splice(join.o + 1);
+      out.push(...next.slice(join.n + 1));
+    } else {
+      const from = next.findIndex((p) => p[2] >= w.start + overlap);
+      if (from >= 0) out.push(...next.slice(from));
     }
   });
   return out;
 }
+
+const RETRY_CODES = new Set(['TIMEOUT', 'NETWORK', 'SERVICE_UNAVAILABLE']);
+const RETRY_WAIT_MS = 800;
 
 /* ------------------------------------------------ Roads: request ------------------------------------------------ */
 
 export async function requestRoadMatch(actor: Actor, s: Sess) {
   const cfg = verifyConfig().roads;
   if (cfg.status === 'DISABLED' || cfg.status === 'CONFIGURATION_REQUIRED') return { status: cfg.status, setup: cfg.setup, match: null };
-  const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('eventId lat lng accuracy capturedAt captureReason deviceId verification source').sort({ capturedAt: 1 }).lean();
+  const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('eventId lat lng accuracy speed bearing capturedAt captureReason deviceId verification source').sort({ capturedAt: 1 }).lean();
   const trust = trustedFixes(s, raw as never[]) as unknown as { fixes: (In & { captureReason?: string | null })[] };
+  const readings = readingsById(trust.fixes);
   const sel = roadsSegments(s, trust.fixes);
   if (!sel.inputPoints) throw new AppError(422, 'NOT_ENOUGH_POINTS', 'This session has no moving stretch with at least two accepted GPS readings to match to roads.');
-  const inputHash = sha(JSON.stringify(sel.segments.map((x) => x.map((p) => p.eventId))));
+  const inputHash = roadsInputHash(sel);
   const now = new Date();
   const provider = env.GOOGLE_ROADS_MATCH === 'MOCK' ? 'MOCK' : 'GOOGLE_ROADS';
   const claim = await claimRecord(RoadMatch, { session: s._id, inputHash, processingVersion: ROADS_PROCESSING_VERSION }, {
     project: s.project, session: s._id, processingVersion: ROADS_PROCESSING_VERSION, inputHash, provider, inputPoints: sel.inputPoints, skipped: sel.skipped, requestedBy: new Types.ObjectId(actor.id), expireAt: expiry(now),
   }, now);
-  if (!claim.mine) return { status: claim.doc.status, cached: true, match: matchView(claim.doc) };
+  if (!claim.mine) return { status: claim.doc.status, cached: true, match: matchView(claim.doc, readings) };
 
   const call = roadsOverride ?? (provider === 'MOCK' ? mockRoads : googleRoads);
   const segments: Record<string, unknown>[] = [];
@@ -237,17 +253,30 @@ export async function requestRoadMatch(actor: Actor, s: Sess) {
     let failed: string | null = null;
     for (const b of roadsBatches(seg)) {
       if (!(await takeApiBudget('ROADS'))) { budgetHit = true; failed = 'DAILY_BUDGET_REACHED'; break; }
-      requests++;
-      try { windows.push({ start: b.start, snapped: await call(b.items.map((p) => ({ lat: p.lat, lng: p.lng }))) }); }
-      catch (e) { failed = e instanceof VerifyServiceError ? e.code : 'SERVICE_FAILED'; break; }
+      const send = () => { requests++; return call(b.items.map((p) => ({ lat: p.lat, lng: p.lng }))); };
+      try { windows.push({ start: b.start, snapped: await send() }); }
+      catch (e) {
+        failed = e instanceof VerifyServiceError ? e.code : 'SERVICE_FAILED';
+        // One repeat for a passing problem only, counted in the daily limit. Quota and refused requests are never repeated.
+        if (!RETRY_CODES.has(failed) || !(await takeApiBudget('ROADS'))) break;
+        await new Promise((r) => setTimeout(r, env.NODE_ENV === 'test' ? 0 : RETRY_WAIT_MS));
+        try { windows.push({ start: b.start, snapped: await send() }); failed = null; }
+        catch (e2) { failed = e2 instanceof VerifyServiceError ? e2.code : 'SERVICE_FAILED'; break; }
+      }
     }
-    const points = stitch(windows);
-    const matchedInputs = new Set(points.filter((p) => p[2] >= 0).map((p) => p[2])).size;
+    const conflicts = new Set<number>();
+    const points = stitch(windows, ROADS_OVERLAP, conflicts);
+    const places: (string | null)[] = seg.map(() => null);
+    for (const w of windows) for (const p of w.snapped) if (p.originalIndex != null) places[w.start + p.originalIndex] = p.placeId ?? null;
+    const graded = assessLegs(seg, points, { places, conflicts });
+    const matchedInputs = graded.matchedInputs;
+    const metresOf = (low: boolean) => graded.runs.filter((r) => (r.confidence === 'LOW') === low).reduce((n, r) => n + r.distanceM, 0);
     if (failed && !firstError) firstError = failed;
     segments.push({
       fromEventId: seg[0]!.eventId, toEventId: seg[seg.length - 1]!.eventId, inputPoints: seg.length,
       points: failed ? [] : points, sourceEventIds: seg.map((p) => p.eventId), matchedInputs: failed ? 0 : matchedInputs,
-      distanceM: failed ? 0 : Math.round(lengthOf(points)), status: failed ? 'FAILED' : matchedInputs < seg.length ? 'PARTIAL' : 'MATCHED', error: failed,
+      runs: failed ? [] : graded.runs, offsetMedianM: failed ? null : graded.offsetMedianM, offsetMaxM: failed ? null : graded.offsetMaxM,
+      distanceM: failed ? 0 : metresOf(false), lowConfidenceM: failed ? 0 : metresOf(true), status: failed ? 'FAILED' : matchedInputs < seg.length ? 'PARTIAL' : 'MATCHED', error: failed,
     });
     if (budgetHit) break;
   }
@@ -255,18 +284,46 @@ export async function requestRoadMatch(actor: Actor, s: Sess) {
   const status = !ok.length ? (budgetHit ? 'BUDGET_EXCEEDED' : 'FAILED') : ok.length < sel.segments.length || segments.some((x) => x.status === 'PARTIAL') ? 'PARTIAL' : 'COMPLETED';
   const doc = await RoadMatch.findOneAndUpdate(
     { _id: claim.doc._id, status: 'PROCESSING' },
-    { $set: { status, segments, requests, matchedPoints: ok.reduce((n, x) => n + (x.points as unknown[]).length, 0), distanceM: ok.length ? ok.reduce((n, x) => n + (x.distanceM as number), 0) : null, gapCount: Math.max(0, sel.segments.length - 1), error: firstError, finishedAt: new Date() } },
+    { $set: { status, segments, requests, matchedPoints: ok.reduce((n, x) => n + (x.matchedInputs as number), 0), lowConfidenceM: ok.length ? ok.reduce((n, x) => n + (x.lowConfidenceM as number), 0) : null, distanceM: ok.length ? ok.reduce((n, x) => n + (x.distanceM as number), 0) : null, gapCount: Math.max(0, sel.segments.length - 1), error: firstError, finishedAt: new Date() } },
     { returnDocument: 'after' },
   ).lean();
   await recordAudit({ actor, action: 'ROAD_MATCH_REQUESTED', entity: 'ProjectWorkSession', entityId: String(s._id), project: s.project, reason: `${status} (${requests} request(s))` }).catch(() => undefined);
-  return { status, cached: false, match: doc ? matchView(doc) : null };
+  return { status, cached: false, match: doc ? matchView(doc, readings) : null };
 }
 
-function matchView(d: Record<string, any>) {
+type Reading = { lat: number; lng: number; at: Date };
+const readingsById = (fixes: In[]) => new Map<string, Reading>(fixes.map((f) => [f.eventId, { lat: f.lat, lng: f.lng, at: f.capturedAt }]));
+const roadsInputHash = (sel: ReturnType<typeof roadsSegments>) => sha(JSON.stringify(sel.segments.map((x) => x.map((p) => p.eventId))));
+
+/**
+ * Pieces to draw. A LOW piece never carries snapped geometry as if it were the road: it answers the raw readings it stands for, so the
+ * screen shows it as uncertain. Older records (v1) have no grades and answer an empty list.
+ */
+function runsView(x: Record<string, any>, readings: Map<string, Reading>) {
+  return (x.runs ?? []).map((r: RoadRun) => {
+    const ids: string[] = (x.sourceEventIds ?? []).slice(r.fromSource, r.toSource + 1);
+    const raw = ids.map((id) => readings.get(id)).filter((p): p is Reading => !!p);
+    return {
+      confidence: r.confidence, reasons: r.reasons, distanceM: r.distanceM, readings: ids.length,
+      from: raw[0]?.at ?? null, to: raw[raw.length - 1]?.at ?? null,
+      path: r.confidence === 'LOW' ? raw.map((p) => [p.lat, p.lng]) : (x.points ?? []).slice(r.start, r.end + 1).map((p: number[]) => [p[0], p[1]]),
+    };
+  });
+}
+
+function matchView(d: Record<string, any>, readings: Map<string, Reading>, currentHash: string | null = null) {
+  const segs: Record<string, any>[] = d.segments ?? [];
+  // v1 stored snapped vertices in `matchedPoints`; readings matched is the sum over the segments for every version.
+  const matched = segs.reduce((n, x) => n + (x.matchedInputs ?? 0), 0);
   return {
-    id: String(d._id), status: d.status, provider: d.provider, processingVersion: d.processingVersion, inputPoints: d.inputPoints, matchedPoints: d.matchedPoints,
+    graded: segs.some((x) => (x.runs ?? []).length > 0), unmatchedPoints: Math.max(0, d.inputPoints - matched),
+    coverage: d.inputPoints ? Math.round((matched / d.inputPoints) * 1000) / 1000 : null,
+    lowConfidenceM: d.lowConfidenceM ?? null, lowConfidenceSegments: segs.reduce((n, x) => n + (x.runs ?? []).filter((r: RoadRun) => r.confidence === 'LOW').length, 0),
+    /** New readings arrived or the matching rules changed since this result. */
+    outdated: d.processingVersion !== ROADS_PROCESSING_VERSION || (currentHash != null && d.inputHash !== currentHash),
+    id: String(d._id), status: d.status, provider: d.provider, processingVersion: d.processingVersion, inputPoints: d.inputPoints, matchedPoints: matched,
     requests: d.requests, skipped: d.skipped, distanceM: d.distanceM, gapCount: d.gapCount, error: d.error, startedAt: d.startedAt, finishedAt: d.finishedAt, expiresAt: d.expireAt,
-    segments: (d.segments ?? []).map((x: Record<string, any>) => ({ fromEventId: x.fromEventId, toEventId: x.toEventId, inputPoints: x.inputPoints, matchedInputs: x.matchedInputs, status: x.status, error: x.error, distanceM: x.distanceM, path: (x.points ?? []).map((p: number[]) => [p[0], p[1]]), interpolated: (x.points ?? []).filter((p: number[]) => p[2] === -1).length })),
+    segments: segs.map((x) => ({ fromPoint: readings.get(x.fromEventId) ?? null, toPoint: readings.get(x.toEventId) ?? null, runs: runsView(x, readings), offsetMedianM: x.offsetMedianM ?? null, offsetMaxM: x.offsetMaxM ?? null, fromEventId: x.fromEventId, toEventId: x.toEventId, inputPoints: x.inputPoints, matchedInputs: x.matchedInputs, status: x.status, error: x.error, distanceM: x.distanceM, path: (x.points ?? []).map((p: number[]) => [p[0], p[1]]), interpolated: (x.points ?? []).filter((p: number[]) => p[2] === -1).length })),
   };
 }
 
@@ -361,7 +418,11 @@ export async function verificationView(s: Sess) {
   const trust = trustedFixes(s, raw as never[]) as unknown as { fixes: (In & { captureReason?: string | null; source?: string | null })[] };
   const r = routeOf(trust.fixes.filter((f) => f.captureReason !== 'STAY_UPDATE'));
   const step = Math.max(1, Math.ceil(r.points.length / MAX_RAW_POINTS));
-  const match = await RoadMatch.findOne({ session: s._id }).sort({ startedAt: -1 }).lean();
+  // The newest usable result; a later failed attempt never hides it (its state is answered in `lastAttempt`).
+  const newest = await RoadMatch.findOne({ session: s._id }).sort({ startedAt: -1 }).lean();
+  const usable = newest && ['COMPLETED', 'PARTIAL'].includes(newest.status) ? newest : await RoadMatch.findOne({ session: s._id, status: { $in: ['COMPLETED', 'PARTIAL'] } }).sort({ startedAt: -1 }).lean();
+  const match = usable ?? newest;
+  const checkpoints = (await checkpointsOf([s._id])).get(String(s._id)) ?? [];
   const est = await EstimatedRoute.findOne({ session: s._id }).sort({ startedAt: -1 }).lean();
   const stops = await StationarySummary.find({ sessions: s._id }).select('from to observations usableObservations anchor accuracyP50M maxSpreadM endReason').sort({ from: 1 }).lean();
   return {
@@ -374,11 +435,13 @@ export async function verificationView(s: Sess) {
     gaps: evidence.gaps.map((g) => ({ ...g, fromPoint: pointAt(r.points, g.prevEventId), toPoint: pointAt(r.points, g.nextEventId) })),
     stationary: stops.map((x) => ({ from: x.from, to: x.to, durationMs: +x.to - +x.from, observations: x.observations, usableObservations: x.usableObservations, anchor: x.anchor, accuracyP50M: x.accuracyP50M, maxSpreadM: x.maxSpreadM, endReason: x.endReason })),
     distances: evidence.distances, counts: evidence.counts, sync: evidence.sync, distanceVersion: evidence.distanceVersion,
-    roadMatch: match ? matchView(match) : null,
+    stationaryCheckpoints: checkpoints, stationaryRadiusM: radiusFor(s),
+    roadMatch: match ? matchView(match, readingsById(trust.fixes), roadsInputHash(roadsSegments(s, trust.fixes))) : null,
+    lastAttempt: newest ? { status: newest.status, error: newest.error ?? null, at: newest.startedAt } : null,
     estimate: est ? estimateView(est, null) : null,
     notes: {
       raw: 'Raw GPS: accepted readings as recorded (never changed). Straight lines between readings.',
-      roads: 'Actual GPS Road-Matched Route — Google Roads API: the recorded readings snapped to roads; never snapped across a gap.',
+      roads: 'Actual GPS Road-Matched Route — Google Roads API: the recorded readings snapped to roads; never snapped across a gap. Low-confidence pieces are shown as uncertain; no piece is proof of the exact road travelled.',
       estimate: 'Estimated Road Route — Google Routes API: a suggested DRIVE route through the chosen points; not where the person travelled.',
       gaps: evidence.note,
       cache: `Google results are kept for at most ${CACHE_DAYS} days (lat/lng only), then removed automatically.`,

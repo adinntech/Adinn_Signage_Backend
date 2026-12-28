@@ -110,7 +110,17 @@ const roadMatchSegmentSchema = new Schema(
     points: { type: [[Number]], default: [] },
     sourceEventIds: { type: [String], default: [] },
     matchedInputs: { type: Number, default: 0 },
+    /** Processing v2: graded pieces of `points` (see road-quality.ts). Empty on older records (= not graded). */
+    runs: {
+      type: [new Schema({ start: Number, end: Number, fromSource: Number, toSource: Number, confidence: { type: String, enum: ['HIGH', 'MEDIUM', 'LOW'] }, reasons: { type: [String], default: [] }, distanceM: Number }, { _id: false })],
+      default: [],
+    },
+    /** Distance between the raw readings and their snapped positions (metres, computed here). */
+    offsetMedianM: { type: Number, default: null },
+    offsetMaxM: { type: Number, default: null },
+    /** v2: HIGH + MEDIUM pieces only; LOW pieces are counted apart in `lowConfidenceM`. v1: the whole snapped path. */
     distanceM: { type: Number, default: 0 },
+    lowConfidenceM: { type: Number, default: 0 },
     status: { type: String, enum: ['MATCHED', 'PARTIAL', 'FAILED'], default: 'MATCHED' },
     error: { type: String, default: null },
   },
@@ -131,6 +141,7 @@ const roadMatchSchema = new Schema(
     requests: { type: Number, default: 0 },
     segments: { type: [roadMatchSegmentSchema], default: [] },
     distanceM: { type: Number, default: null },
+    lowConfidenceM: { type: Number, default: null },
     gapCount: { type: Number, default: 0 },
     error: { type: String, default: null },
     requestedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
