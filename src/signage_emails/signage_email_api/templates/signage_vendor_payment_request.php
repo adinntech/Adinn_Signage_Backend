@@ -2,7 +2,9 @@
 /* Vendor Payment request (mailtype "vendor_payment"): the vendor cost is approved in full but paid in steps.
    The CRM sends only data; every total is worked out here from the figures if it is not sent.
    payment = {
-     kind:'advance'|'balance'|'extra'|'recover',
+     kind:'advance'|'full'|'balance'|'extra'|'recover',
+     workPercent: 85                                           advance only: work completed so far
+     returnedValue                                             recover only: already given back by the vendor
      project:{client,code,orderNo,period,shopCount,name},
      vendor:{vendorName,vendorNo,mobile,email,address,pan,gstin}, account:{bank,holder,number,ifsc,mobile},
      invoice:{number,date}                                     optional
@@ -17,7 +19,7 @@
    extra   : verified work is above the approved cost; approval is asked by reply (APPROVED / NOT APPROVED).
    recover : verified work is lower than what is already paid; the excess is adjusted against the next payment. */
 $s=is_array($data['payment']??null)?$data['payment']:[];
-$kind=in_array(($s['kind']??''),['advance','balance','extra','recover'],true)?$s['kind']:'balance';
+$kind=in_array(($s['kind']??''),['advance','full','balance','extra','recover'],true)?$s['kind']:'balance';
 $p=is_array($s['project']??null)?$s['project']:[];
 $v=is_array($s['vendor']??null)?$s['vendor']:[];
 $acc=is_array($s['account']??null)?$s['account']:[];
@@ -43,13 +45,42 @@ $extra=max(0.0,$workTotal-$approved);
 $heldLeft=max(0.0,$approved-$released);
 $balanceDue=max(0.0,$within-$released);
 $closed=max(0.0,$approved-max($workTotal,$released));
-$recover=max(0.0,$released-$workTotal);
-$relNow=min($num($s['releaseNowValue']??0),$approved);
-$relHold=isset($s['holdValue'])?$num($s['holdValue']):max(0.0,$approved-$relNow);
+$returned=$num($s['returnedValue']??0);
+$recover=max(0.0,$released-$workTotal-$returned);
+$percent=min(100.0,max(0.0,$num($s['workPercent']??0)));
+$relNow=isset($s['releaseNowValue'])?min($num($s['releaseNowValue']),$heldLeft):max(0.0,round($approved*$percent/100,2)-$released);
+$relHold=isset($s['holdValue'])?$num($s['holdValue']):max(0.0,$approved-$released-$relNow);
+
+/* Advance and full payment: sent after CMD approval. Project, vendor, one payment table and the bank details. */
+if($kind==='advance'||$kind==='full'){
+ $amount=$kind==='advance'?$relNow:$heldLeft;
+ $bill=isset($s['billValue'])?$num($s['billValue']):$approved;
+ $balance=max(0.0,$bill-$released-$amount);
+ $status=trim((string)($s['workStatus']??''));
+ if($status===''&&($percent>0||$kind==='full'))$status=($percent>0?$percent:100).'% Complete';
+ pageStart($kind==='advance'?'Vendor Advance Payment - Approved':'Vendor Full Payment - Approved','',$config,'tag',(string)($data['requestId']??''));
+ financeGreeting();
+ echo card('Project Details',rowsHtml([['','Client',$p['client']??''],['','Project Code',$p['code']??''],['','Order No.',$p['orderNo']??''],['','PO No.',$s['poNo']??''],['','Total Shops',$p['shopCount']??''],['','Project',$p['name']??'']]));
+ echo card('Vendor Details',rowsHtml([['','Vendor',$v['vendorName']??''],['','Vendor ID',$v['vendorNo']??''],['','Mobile',$v['mobile']??''],['','Email',$v['email']??''],['','PAN',$v['pan']??''],['','GST',$v['gstin']??'']]));
+ $head=['S.No','Project No','Vendor','Client','PO No','Bill Value',$kind==='advance'?'1st Advance Amount':'Full Payment Amount','Balance Amount','Work','Work Status'];
+ $vals=['1',(string)($p['code']??''),(string)($v['vendorName']??''),(string)($p['client']??''),(string)($s['poNo']??''),inr($bill),inr($amount),inr($balance),(string)($s['workName']??''),$status];
+ $t='<table width="100%" cellpadding="0" cellspacing="0" style="border-collapse:collapse;margin:8px 0 4px"><tr>';
+ foreach($head as $h)$t.='<th style="border:1px solid #999999;background:#f5f5f5;padding:6px 3px;font-size:10px;font-weight:700;color:'.MAIL_NAVY.';text-align:center">'.esc($h).'</th>';
+ $t.='</tr><tr>';
+ foreach($vals as $i=>$val)$t.='<td style="border:1px solid #999999;padding:8px 3px;font-size:10.5px;text-align:center;color:'.($i===6?MAIL_ACCENT.';font-weight:700':MAIL_INK).'">'.esc($val).'</td>';
+ echo card('Payment Details',$t.'</tr></table>');
+ if(trim((string)($acc['number']??''))!=='')echo card('Vendor Bank Details',rowsHtml([['','Bank',$acc['bank']??''],['','Account Holder',$acc['holder']??''],['','Account Number',$acc['number']??''],['','IFSC Code',$acc['ifsc']??''],['','Mobile Number',$acc['mobile']??'']]));
+ attachmentsCard($data,'Attachments');
+ pageEnd('Regards,','Recce Operations Team',$config);
+ return;
+}
 
 if($kind==='advance'){
  $title='Vendor Payment - Advance Release Request';$sub='The vendor cost is approved. Please release only a part now; the rest stays on hold until the work is verified.';
  $typeLabel='Advance Payment';
+}elseif($kind==='full'){
+ $title='Vendor Payment - Full Amount Release Request';$sub='Please release the full approved amount to the vendor.';
+ $typeLabel='Full Payment';$headLabel='Amount to Release';$headline=$heldLeft;$headBg='#e8f5ec';$headBd='#bfe3c9';
 }elseif($kind==='extra'){
  $title='Vendor Payment - Extra Amount Approval';$sub='The verified work is above the approved vendor cost. Please approve the extra amount.';
  $typeLabel='Extra Amount';$headLabel='Extra Amount Requested';$headline=$extra;$headBg='#fff7e6';$headBd='#f5d9a3';
@@ -61,9 +92,8 @@ if($kind==='advance'){
  $typeLabel='Balance Payment';$headLabel='Balance to Release';$headline=$balanceDue;$headBg='#e8f5ec';$headBd='#bfe3c9';
 }
 pageStart($title,'',$config,'tag',(string)($data['requestId']??''));
+financeGreeting();
 
-/* A message written on the CRM mail screen (cleaned to simple tags by index_signage.php); no default text under the title. */
-if(!empty($data['bodyHtml'])){echo '<div style="font-size:13px;line-height:1.7;color:'.MAIL_INK.';margin:0 0 14px">'.$data['bodyHtml'].'</div>';}
 
 /* 1. Project and vendor */
 echo card('Project Details',rowsHtml([
@@ -106,8 +136,14 @@ $line=function(string $label,string $val,bool $total=false,string $note=''):stri
 $sum='<table role="presentation" width="100%" cellpadding="0" cellspacing="0">';
 if($kind==='advance'){
  $sum.=$line('Approved vendor cost',inr($approved));
+ if($percent>0)$sum.=$line('Work completed',$percent.'%');
+ if($released>0)$sum.=$line('Paid earlier',inr($released));
  $sum.=$line('On hold',inr($relHold),false,'Released after the work is verified');
  $sum.=$line('Release now',inr($relNow),true);
+}elseif($kind==='full'){
+ $sum.=$line('Approved vendor cost',inr($approved));
+ if($released>0)$sum.=$line('Less: paid earlier',inr(-$released));
+ $sum.=$line('Full amount to release',inr($heldLeft),true);
 }elseif($kind==='extra'){
  $sum.=$line('Approved vendor cost',inr($approved));
  $sum.=$line('Work verified',inr($workTotal));
@@ -117,7 +153,8 @@ if($kind==='advance'){
 }elseif($kind==='recover'){
  $sum.=$line('Paid earlier',inr($released));
  $sum.=$line('Work verified',inr($workTotal));
- $sum.=$line('Excess paid',inr($recover),true,'To be adjusted against the next payment to the vendor');
+ if($returned>0)$sum.=$line('Less: already returned',inr(-$returned));
+ $sum.=$line('Amount to be returned',inr($recover),true,'Paid amount minus the verified work');
  if($closed>0)$sum.=$line('Approved but not needed',inr($closed),false,'Closed, no payment');
 }else{
  $sum.=$line('Approved vendor cost',inr($approved));
@@ -163,10 +200,8 @@ if($kind==='extra'){
  replyChoices('Please reply to this email with exactly one of the following:');
  noteBar('APPROVED pays the extra '.inr($extra).' together with the balance on hold. NOT APPROVED pays only the approved balance. Please keep the Request ID in the subject.');
 }elseif($kind==='recover'){
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#fdf2f2;border:1px solid #f3c9cc;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#7f1d1d"><div style="font-size:14px;font-weight:700">Excess paid: '.esc(inr($recover)).'</div>Please adjust it against the next payment to the vendor, and keep the Request ID in the confirmation reply.</td></tr></table>';
 }elseif($kind==='advance'){
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Release '.esc(inr($relNow)).' now under Suspense Account. '.esc(inr($relHold)).' is on hold.</div>Please process the payment and keep the Request ID in the payment confirmation reply.</td></tr></table>';
+}elseif($kind==='full'){
 }else{
- echo '<table role="presentation" width="100%" cellpadding="0" cellspacing="0" style="margin:0 0 12px;background:#e8f5ec;border:1px solid #bfe3c9;border-radius:9px"><tr><td style="padding:13px 16px;font-size:12.5px;line-height:1.6;color:#14532d"><div style="font-size:14px;font-weight:700">Balance of '.esc(inr($balanceDue)).' to be released under Suspense Account.</div>Please process the payment and keep the Request ID in the payment confirmation reply.</td></tr></table>';
 }
 pageEnd('Regards,','Recce Operations Team',$config);

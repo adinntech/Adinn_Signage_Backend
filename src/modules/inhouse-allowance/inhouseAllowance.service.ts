@@ -400,7 +400,7 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: import('mo
   const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared${adjusted ? `, includes ${rupees(adjusted)} the person already spent above the 1st release` : ''})`, days: 1, perDay: bal, amount: bal }];
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
   const subject = `${defaultSubject(project.code)} · balance`.slice(0, 200);
-  const body = `<p>Dear Sir/Madam,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li>${adjusted ? `<li>Of it, reimbursement of the amount the person already spent from own money above the 1st release (approved bills): ${rupees(adjusted)}</li>` : ''}<li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
+  const body = `<p>Dear Finance Team,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li>${adjusted ? `<li>Of it, reimbursement of the amount the person already spent from own money above the 1st release (approved bills): ${rupees(adjusted)}</li>` : ''}<li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
   const allowance = mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' });
   const base = {
     requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, user: s.user, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}),
@@ -416,6 +416,51 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: import('mo
   }
   await InhouseAllowanceRequest.create({ ...base, status: 'SENT', sentAt: new Date(), idempotencyKey: key }).catch((x) => console.error('allowance record failed', x));
   return { sent: 1 };
+}
+
+/**
+ * Excess return mail: released 1,000, approved bills 500 -> the person returns 500. One mail per project with each in-house
+ * person worked out separately and an overall summary. Only approved bills and recorded returns count, so it is refused
+ * while a bill of the project is still waiting.
+ */
+export async function mailExcessReturn(projectId: string, actor: Actor) {
+  const [project, rows, waiting, routing] = await Promise.all([
+    Project.findById(projectId).select('code name').lean(),
+    Suspense.find({ project: projectId, status: { $in: ['ISSUED', 'SETTLED'] } }).lean(),
+    RecceBill.countDocuments({ project: projectId, status: { $in: OPEN_BILL_STATUSES } }),
+    routingOf('INHOUSE_ALLOWANCE'),
+  ]);
+  if (!project) throw AppError.notFound('Project not found');
+  if (waiting) throw AppError.conflict(`${waiting} bill(s) of this project are still waiting for approval. Send the return mail after they are decided`);
+  const sums = new Map<string, { approved: number; released: number; bills: number; returned: number }>();
+  for (const r of rows) {
+    const t = sums.get(String(r.user)) ?? { approved: 0, released: 0, bills: 0, returned: 0 };
+    t.approved += r.amountPaise; t.released += r.issuedPaise; t.bills += r.settledPaise; t.returned += r.returnedPaise;
+    sums.set(String(r.user), t);
+  }
+  const backOf = (t: { released: number; bills: number; returned: number }) => Math.max(0, t.released - t.bills - t.returned);
+  const totalBack = [...sums.values()].reduce((n, t) => n + backOf(t), 0) / 100;
+  if (!totalBack) throw AppError.conflict('Nothing has to be returned on this project');
+  if (!routing.to.length) throw AppError.badRequest('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
+  const users = await User.find({ _id: { $in: [...sums.keys()] } }).select('name employeeId').lean();
+  const userOf = new Map(users.map((u) => [String(u._id), u]));
+  const people = [...sums].map(([id, t]) => ({
+    employee: { name: userOf.get(id)?.name ?? 'Person', employeeId: userOf.get(id)?.employeeId ?? '' },
+    approvedValue: t.approved / 100, releasedValue: t.released / 100, billsValue: t.bills / 100, returnedValue: t.returned / 100,
+  }));
+  const requestId = await newRequestId('INHOUSE_ALLOWANCE');
+  try {
+    await postSignageMail({
+      mailtype: 'allowance_balance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}),
+      subject: `Action Required - Inhouse Allowance Excess Amount Return - ${project.code} - ${requestId}`.slice(0, 200),
+      requestId, requestDate: new Date().toISOString(), source: 'Recce Operations', ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
+      settlement: { kind: 'recover', project: { code: project.code, name: project.name }, people }, attachments: [],
+    });
+  } catch (e) {
+    throw new AppError(502, 'MAIL_FAILED', `The return mail could not be sent: ${e instanceof Error ? e.message.slice(0, 300) : 'Sending failed'}`);
+  }
+  await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: projectId, project: projectId, reason: `Excess return mail ${requestId} sent for ${project.code}: ${rupees(totalBack)} to be returned`, changes: [] });
+  return { requestId, totalToReturn: totalBack, people: people.length };
 }
 
 /** Same, never throwing: the approval is already saved. */
