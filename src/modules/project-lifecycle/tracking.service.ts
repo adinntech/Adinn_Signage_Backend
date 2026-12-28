@@ -13,6 +13,7 @@ import { reconcileAutoEndLocations } from './end-location';
 import { emitPersisted } from './tracking.bus';
 import { noteTrustedPoints } from './road-route.state';
 import { StationarySummary } from './tracking-evidence.model';
+import { checkpointBody, ingestCheckpoints } from './checkpoints.service';
 import { noteStream } from './tracking-stream';
 import { healthOfState, trackingStateOf, type StateInput } from './tracking-state';
 import { CAPTURE_MODES, FAULT_REASONS, LocationFix, MOTION_STATES, ProjectWorkSession, SHOP_EVENT_KINDS, SHOP_EVENT_REASONS, ShopInteraction, TrackingAlert, TrackingHeartbeat } from './lifecycle.model';
@@ -95,10 +96,12 @@ export const fixesBody = z.object({
   stream: z.object({ id: z.string().trim().min(4).max(80), highestSeq: z.number().int().min(0).max(Number.MAX_SAFE_INTEGER), pending: z.number().int().min(0).max(10_000_000) }).strict().optional(),
   /** Phase 4 (additive): one summary per confirmed stop; the raw stationary readings stay on the phone. */
   stationarySummaries: z.array(summaryBody).max(50).default([]),
+  /** Stationary checkpoints (additive, config v3): one per 10-minute boundary of a confirmed stop. */
+  stationaryCheckpoints: z.array(checkpointBody).max(50).default([]),
 }).strict();
 
 /** Answer flags that tell a phone which additive fields this server understands (zod bodies are strict: older servers refuse them). */
-export const TRACKING_CAPABILITIES = { heartbeatGps: true, heartbeatReading: true, streamSeq: true, stationarySummaryUpload: true, offlineEnd: true, recovery: true } as const;
+export const TRACKING_CAPABILITIES = { heartbeatGps: true, heartbeatReading: true, streamSeq: true, stationarySummaryUpload: true, offlineEnd: true, recovery: true, stationaryCheckpointUpload: true } as const;
 
 /** Quality label from horizontal accuracy (metres). Not an eligibility rule: a Low reading is stored as evidence and labelled. */
 export function qualityOf(accuracy: number): 'PREFERRED' | 'ACCEPTABLE' | 'LOW' {
@@ -188,7 +191,7 @@ export function stationaryOf<T extends { lat: number; lng: number; accuracy: num
 
 /* ------------------------------------------------ session window ------------------------------------------------ */
 
-type Sess = { _id: Types.ObjectId; project: Types.ObjectId; startedAt: Date; endedAt: Date | null; deviceId?: string | null; tracking?: { boundDeviceId?: string | null } | null };
+type Sess = { _id: Types.ObjectId; project: Types.ObjectId; trackingConfigVersion?: number | null; startedAt: Date; endedAt: Date | null; deviceId?: string | null; tracking?: { boundDeviceId?: string | null } | null };
 /**
  * Device binding (TRACKING_DEVICE_BOUND): may this upload's phone feed this session? A session bound at Start accepts only its own phone
  * (an upload without a phone id cannot prove it). A session without a binding (started before binding, or with the flag off) and any
@@ -220,9 +223,9 @@ export async function recordLifecycleFix(userId: string, session: { _id: Types.O
 
 export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>, opts: { via?: 'APP' | 'NATIVE'; grantMode?: 'INTERVAL' | 'MOTION' | null } = {}) {
   const now = new Date();
-  const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds), ...input.heartbeats.flatMap((f) => f.sessionIds), ...input.stationarySummaries.flatMap((f) => f.sessionIds)])];
+  const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds), ...input.heartbeats.flatMap((f) => f.sessionIds), ...input.stationarySummaries.flatMap((f) => f.sessionIds), ...input.stationaryCheckpoints.flatMap((f) => f.sessionIds)])];
   // Client ids are candidates only: a session counts when it belongs to THIS login.
-  const candidates = ids.length ? ((await ProjectWorkSession.find({ _id: { $in: ids.map(oid) }, assignee: oid(actor.id) }).select('project startedAt endedAt deviceId tracking.boundDeviceId').lean()) as unknown as Sess[]) : [];
+  const candidates = ids.length ? ((await ProjectWorkSession.find({ _id: { $in: ids.map(oid) }, assignee: oid(actor.id) }).select('project startedAt endedAt deviceId tracking.boundDeviceId trackingConfigVersion').lean()) as unknown as Sess[]) : [];
   // A session of a deleted project takes nothing more.
   const alive = new Set((await Project.find({ _id: { $in: candidates.map((s) => s.project) }, deletedAt: null }).select('_id').lean()).map((p) => String(p._id)));
   const owned = candidates.filter((s) => alive.has(String(s.project)));
@@ -320,13 +323,16 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   const shop = await ingestShopEvents(actor, input.shopEvents, byId, now);
   const heartbeats = await ingestHeartbeats(actor, input.heartbeats, byId, input.deviceId, now);
   const summaries = await ingestStationarySummaries(actor, input.stationarySummaries, byId, input.deviceId, now);
+  // Same owner rule as a summary: sessions of this login that this phone may feed, inside their window at the boundary time.
+  const checkpoints = await ingestCheckpoints(actor.id, input.stationaryCheckpoints, (c) => c.sessionIds.map((id) => byId.get(id))
+    .filter((s): s is Sess => !!s && insideWindow(s, c.scheduledAt, now) && deviceMayFeed(s, input.deviceId) && !(input.deviceId && s.deviceId && s.deviceId !== input.deviceId)), input.deviceId, now);
   await noteStreams(actor, input, owned, now);
 
   const all = await ProjectWorkSession.find({ _id: { $in: ids.filter((i) => Types.ObjectId.isValid(i)).map(oid) }, assignee: oid(actor.id) }).select('project endedAt tracking.boundDeviceId').lean();
   // `otherDevice` (additive): the session is bound to another phone, so this phone's readings stay raw history for it.
   const live = new Map(all.map((s) => [String(s._id), { id: String(s._id), projectId: String(s.project), active: !s.endedAt && alive.has(String(s.project)), otherDevice: !deviceMayFeed(s as unknown as Sess, input.deviceId) }]));
   // `heartbeatGps` (additive): tells the phone this server accepts `gpsAt` on heartbeats (older servers refuse unknown fields).
-  return { accepted, duplicate, rejected, otherDevice, shopEvents: shop, heartbeats, stationarySummaries: summaries, ...TRACKING_CAPABILITIES, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false, otherDevice: false }) };
+  return { accepted, duplicate, rejected, otherDevice, shopEvents: shop, heartbeats, stationarySummaries: summaries, stationaryCheckpoints: checkpoints, ...TRACKING_CAPABILITIES, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false, otherDevice: false }) };
 }
 
 /**
@@ -433,7 +439,7 @@ async function ingestStationarySummaries(actor: Actor, list: z.infer<typeof fixe
 async function noteStreams(actor: Actor, input: z.infer<typeof fixesBody>, owned: Sess[], now: Date) {
   const per = new Map<string, number[]>();
   const add = (r: { streamId?: string; seq?: number }) => { if (r.streamId && r.seq) per.set(r.streamId, [...(per.get(r.streamId) ?? []), r.seq]); };
-  [...input.fixes, ...input.faults, ...input.heartbeats, ...input.stationarySummaries].forEach(add);
+  [...input.fixes, ...input.faults, ...input.heartbeats, ...input.stationarySummaries, ...input.stationaryCheckpoints].forEach(add);
   if (input.stream && !per.has(input.stream.id)) per.set(input.stream.id, []);
   if (!per.size) return;
   const sessionIds = owned.filter((s) => deviceMayFeed(s, input.deviceId)).map((s) => s._id);

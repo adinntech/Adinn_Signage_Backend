@@ -1,4 +1,5 @@
 import { manualPoints } from './capture.service';
+import { checkpointsOf } from './checkpoints.service';
 import ExcelJS from 'exceljs';
 import { onSessionForceEnded } from '../travel/travel.service';
 import { Types } from 'mongoose';
@@ -739,6 +740,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
   const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt sessions quality deviceId verification source eventId').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
   const fixesTruncated = fixes.length >= MAX_OVERALL_FIXES;
   const manual = await manualPoints(ids);
+  const checkpoints = await checkpointsOf(ids, now);
   const bySession = new Map<string, typeof fixes>();
   for (const f of fixes) for (const sid of f.sessions) { const k = String(sid); if (!bySession.has(k)) bySession.set(k, []); bySession.get(k)!.push(f); }
   // Status-only state notes / heartbeats (no coordinate) for the Period View; one query for the picked sessions.
@@ -785,6 +787,8 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       ...periodsFor(s, trust.fixes, r.points, timeline.intervals, notes.filter((h) => h.sessions.some((x) => String(x) === String(s._id))), now),
       totalPoints: r.points.length,
       manualPoints: manual.get(String(s._id)) ?? [],
+      // Additive: 10-minute stationary checkpoints (config v3 only; never route points, never distance).
+      stationaryCheckpoints: checkpoints.get(String(s._id)) ?? [],
       points: sample(r.points, MAX_POINTS_PER_SESSION).map((x) => ({ at: x.capturedAt, lat: x.lat, lng: x.lng, accuracy: x.accuracy, source: x.source, legM: Math.round(x.legM), quality: x.quality ?? null, sync: +x.receivedAt - +x.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME' })),
       lastLocation: lastFix?.lat != null ? { lat: lastFix.lat, lng: lastFix.lng, accuracy: lastFix.accuracy!, at: lastAt, stale, live: !stale && !s.endedAt, stationary: fresh.stationary && !s.endedAt } : null,
       // Additive: readings of another phone kept as raw history only; true = the owning phone could not be established (screen warns).

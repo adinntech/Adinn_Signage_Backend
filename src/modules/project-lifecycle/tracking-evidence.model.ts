@@ -179,3 +179,44 @@ estimatedRouteSchema.index({ session: 1, inputHash: 1 }, { unique: true });
 estimatedRouteSchema.index({ session: 1, startedAt: -1 });
 estimatedRouteSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
 export const EstimatedRoute = model('EstimatedRoute', estimatedRouteSchema);
+
+/**
+ * Stationary checkpoint (config v3 sessions only; additive). While a confirmed stop lasts, the phone produces ONE checkpoint per
+ * 10-minute boundary of that stop (episode-relative), so Operations see the person is still there without waiting for movement.
+ * CAPTURED = a real reading the phone took inside that boundary's window (its own time, coordinate, accuracy); PENDING = the boundary
+ * passed without a valid reading (`reason` NO_GPS | GPS_WEAK; no coordinate exists on purpose). A PENDING record may later become
+ * CAPTURED for the same boundary; a CAPTURED one never changes. Independent of STAY_UPDATE points, summaries and raw samples.
+ * Never a route point, never part of travelled distance, never sent to Google.
+ */
+const stationaryCheckpointSchema = new Schema(
+  {
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    eventId: { type: String, required: true },
+    deviceId: { type: String, default: null },
+    streamId: { type: String, default: null },
+    seq: { type: Number, default: null },
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    projects: { type: [Schema.Types.ObjectId], default: [] },
+    episodeId: { type: String, required: true },
+    checkpointSeq: { type: Number, required: true },
+    scheduledAt: { type: Date, required: true },
+    status: { type: String, enum: ['CAPTURED', 'PENDING'], required: true },
+    reason: { type: String, enum: ['NO_GPS', 'GPS_WEAK', null], default: null },
+    capturedAt: { type: Date, default: null },
+    lat: { type: Number, default: null },
+    lng: { type: Number, default: null },
+    accuracy: { type: Number, default: null },
+    provider: { type: String, default: null },
+    /** Metres from the episode's first CAPTURED checkpoint (null for the first one / pending ones). */
+    distanceFromAnchorM: { type: Number, default: null },
+    /** True when that distance exceeds the session's stationary radius + both accuracies (shown, never hidden or refused). */
+    outsideRadius: { type: Boolean, default: false },
+    configVersion: { type: Number, default: null },
+    receivedAt: { type: Date, default: Date.now },
+    capturedReceivedAt: { type: Date, default: null },
+  },
+  { timestamps: false },
+);
+stationaryCheckpointSchema.index({ user: 1, episodeId: 1, checkpointSeq: 1 }, { unique: true });
+stationaryCheckpointSchema.index({ sessions: 1, scheduledAt: 1 });
+export const StationaryCheckpoint = model('StationaryCheckpoint', stationaryCheckpointSchema);
