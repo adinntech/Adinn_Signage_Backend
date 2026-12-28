@@ -1,5 +1,6 @@
 import { manualPoints } from './capture.service';
 import { checkpointsOf } from './checkpoints.service';
+import { episodesOf } from './stationary-raw.service';
 import ExcelJS from 'exceljs';
 import { onSessionForceEnded } from '../travel/travel.service';
 import { Types } from 'mongoose';
@@ -288,10 +289,19 @@ function sample<T>(list: T[], max: number) {
   return Array.from({ length: max }, (_, i) => list[Math.round(i * step)]!);
 }
 
+/**
+ * Travelled distance of a session. Config v4: a STAY_UPDATE reading (the same place sampled again) never adds distance. Older sessions keep
+ * the figure they always had (`all`), so no stored history changes.
+ */
+function movedM(s: { trackingConfigVersion?: number | null }, fixes: { lat: number; lng: number; accuracy: number; capturedAt: Date }[], all: number) {
+  if ((s.trackingConfigVersion ?? 1) < 4) return all;
+  return routeOf(fixes.filter((f) => (f as { captureReason?: string | null }).captureReason !== 'STAY_UPDATE')).distanceM;
+}
+
 export async function sessionRoute(actor: Actor, projectId: string, sessionId: string) {
   const s = await sessionOf(actor, projectId, sessionId);
   // Only fixes the server attached to THIS session (never another session's or project's).
-  const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt deviceId verification source eventId quality').sort({ capturedAt: 1 }).lean();
+  const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt deviceId verification source eventId quality captureReason').sort({ capturedAt: 1 }).lean();
   const trust = trustedFixes(s, raw);
   const r = routeOf(trust.fixes);
   const now = new Date();
@@ -311,7 +321,7 @@ export async function sessionRoute(actor: Actor, projectId: string, sessionId: s
     trackingConfigVersion: s.trackingConfigVersion ?? 1, stationaryRadiusM: radiusM,
     sessionDurationMs: fullMs(s, now),
     latestAccepted: r.points.length ? { at: r.points[r.points.length - 1]!.capturedAt, lat: r.points[r.points.length - 1]!.lat, lng: r.points[r.points.length - 1]!.lng, accuracy: r.points[r.points.length - 1]!.accuracy } : null,
-    totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(r.distanceM),
+    totalPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy, rules: r.rules, distanceM: Math.round(movedM(s, trust.fixes, r.distanceM)),
     // Additive: readings kept as raw history only (another phone of the same login) and whether the owning phone is unknown.
     otherDevicePoints: trust.excluded, ownershipReview: trust.ownershipReview,
     // Additive, derived (never stored): stationary episodes, travel / stationary / unknown intervals and the cleaned path to draw.
@@ -638,7 +648,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
   const shopRow = shopId && Types.ObjectId.isValid(shopId) ? await Site.findOne({ _id: shopId, project: oid(projectId), deletedAt: null }).select('lat lng siteCode').lean() : null;
   const sessIds = picked.map((s) => s._id);
   // One query for every person's accepted fixes (route distance + stationary): bounded to the picked sessions.
-  const fixes = sessIds.length ? await LocationFix.find({ sessions: { $in: sessIds }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions deviceId verification source eventId').sort({ capturedAt: 1 }).lean() : [];
+  const fixes = sessIds.length ? await LocationFix.find({ sessions: { $in: sessIds }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt sessions deviceId verification source eventId captureReason').sort({ capturedAt: 1 }).lean() : [];
   const persons = picked.map((s) => {
     const all = fixes.filter((f) => f.sessions.some((x) => String(x) === String(s._id)));
     const trust = trustedFixes(s, all);
@@ -658,7 +668,7 @@ export async function liveView(actor: Actor, projectId: string, shopId?: string)
       tracking: { health: s.endedAt ? 'STOPPED' : (s.tracking?.health ?? 'UNKNOWN'), lastFixAt: at, lastSyncAt: s.tracking?.lastSyncAt ?? null, failure: s.tracking?.failure?.reason ? { reason: s.tracking.failure.reason, at: s.tracking.failure.at } : null, lastHeartbeatAt: s.tracking?.lastHeartbeatAt ?? null, ...gpsHealth(s, now) },
       lastLocation: last?.lat != null ? { lat: last.lat, lng: last.lng, accuracy: last.accuracy, at, stale, live: !stale && !s.endedAt, label, stationary: fresh.stationary && !s.endedAt } : null,
       locationAvailable: last?.lat != null,
-      distanceTravelledM: Math.round(route.distanceM),
+      distanceTravelledM: Math.round(movedM(s, trust.fixes, route.distanceM)),
       acceptedPoints: route.points.length,
       otherDevicePoints: trust.excluded, ownershipReview: trust.ownershipReview,
       stationary: { status: st.status, durationMs: st.current?.durationMs ?? 0, since: st.current?.since ?? null, radiusM: st.radiusM },
@@ -737,10 +747,11 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
   const seen = new Map<string, number>();
   for (const s of starts) { const k = `${s.assignee}:${s.channel}`; const n = (seen.get(k) ?? 0) + 1; seen.set(k, n); number.set(String(s._id), n); }
   const ids = sessions.map((s) => s._id);
-  const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt sessions quality deviceId verification source eventId').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
+  const fixes = ids.length ? await LocationFix.find({ sessions: { $in: ids }, source: { $ne: 'ON_DEMAND' } }).select('lat lng accuracy capturedAt receivedAt sessions quality deviceId verification source eventId captureReason').sort({ capturedAt: 1 }).limit(MAX_OVERALL_FIXES).lean() : [];
   const fixesTruncated = fixes.length >= MAX_OVERALL_FIXES;
   const manual = await manualPoints(ids);
   const checkpoints = await checkpointsOf(ids, now);
+  const episodes = await episodesOf(sessions, now);
   const bySession = new Map<string, typeof fixes>();
   for (const f of fixes) for (const sid of f.sessions) { const k = String(sid); if (!bySession.has(k)) bySession.set(k, []); bySession.get(k)!.push(f); }
   // Status-only state notes / heartbeats (no coordinate) for the Period View; one query for the picked sessions.
@@ -779,7 +790,7 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       durationMs: fullMs(s, now), applicableMs: overlapMs(s, now, from, to),
       start: s.startGps ? { lat: s.startGps.lat, lng: s.startGps.lng, accuracy: s.startGps.accuracy } : null,
       end: s.endGps ? { lat: s.endGps.lat, lng: s.endGps.lng, accuracy: s.endGps.accuracy } : null,
-      distanceM: Math.round(r.distanceM), acceptedPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy,
+      distanceM: Math.round(movedM(s, trust.fixes, r.distanceM)), acceptedPoints: r.points.length, skippedPoints: r.skipped, skippedBy: r.skippedBy,
       stationaryMs: st.episodes.reduce((n, e) => n + e.durationMs, 0), missingIntervals: st.missingIntervals,
       analysis: analysisOf(timeline, MAX_POINTS_PER_SESSION),
       trackingConfigVersion: s.trackingConfigVersion ?? 1, stationaryRadiusM: radiusM,
@@ -789,6 +800,8 @@ export async function overallRoute(actor: Actor, projectId: string, q: z.infer<t
       manualPoints: manual.get(String(s._id)) ?? [],
       // Additive: 10-minute stationary checkpoints (config v3 only; never route points, never distance).
       stationaryCheckpoints: checkpoints.get(String(s._id)) ?? [],
+      // Additive (config v4 only): each stop with its raw-reading counts and sync state.
+      stationaryEpisodes: episodes.get(String(s._id)) ?? [],
       points: sample(r.points, MAX_POINTS_PER_SESSION).map((x) => ({ at: x.capturedAt, lat: x.lat, lng: x.lng, accuracy: x.accuracy, source: x.source, legM: Math.round(x.legM), quality: x.quality ?? null, sync: +x.receivedAt - +x.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME' })),
       lastLocation: lastFix?.lat != null ? { lat: lastFix.lat, lng: lastFix.lng, accuracy: lastFix.accuracy!, at: lastAt, stale, live: !stale && !s.endedAt, stationary: fresh.stationary && !s.endedAt } : null,
       // Additive: readings of another phone kept as raw history only; true = the owning phone could not be established (screen warns).

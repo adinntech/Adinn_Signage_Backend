@@ -55,6 +55,9 @@ const stationarySummarySchema = new Schema(
     maxSpreadM: { type: Number, default: null },
     endReason: { type: String, enum: ['DEPARTED', 'SESSION_ENDED', 'INTERRUPTED', 'SERVICE_STOPPED'], default: 'DEPARTED' },
     configVersion: { type: Number, default: null },
+    /** Config v4: the stop's id (shared with its checkpoints and raw readings) and how many raw readings the phone took in it. */
+    episodeId: { type: String, default: null },
+    rawCount: { type: Number, default: null },
     receivedAt: { type: Date, default: Date.now },
   },
   { timestamps: false },
@@ -223,6 +226,8 @@ const stationaryCheckpointSchema = new Schema(
     /** True when that distance exceeds the session's stationary radius + both accuracies (shown, never hidden or refused). */
     outsideRadius: { type: Boolean, default: false },
     configVersion: { type: Number, default: null },
+    /** Config v4: raw readings the phone had taken in this stop when it made the checkpoint (they are uploaded after the stop). */
+    rawCount: { type: Number, default: null },
     receivedAt: { type: Date, default: Date.now },
     capturedReceivedAt: { type: Date, default: null },
   },
@@ -231,3 +236,36 @@ const stationaryCheckpointSchema = new Schema(
 stationaryCheckpointSchema.index({ user: 1, episodeId: 1, checkpointSeq: 1 }, { unique: true });
 stationaryCheckpointSchema.index({ sessions: 1, scheduledAt: 1 });
 export const StationaryCheckpoint = model('StationaryCheckpoint', stationaryCheckpointSchema);
+
+/**
+ * Raw 10-second reading of a config v4 session that did not become a route point (see stationary-raw.service.ts). Kept apart from
+ * `LocationFix` (route points) and from checkpoints. Inserted once, never changed. Never distance, never sent to Google.
+ */
+const stationaryObservationSchema = new Schema(
+  {
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    eventId: { type: String, required: true },
+    deviceId: { type: String, default: null },
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    projects: { type: [Schema.Types.ObjectId], default: [] },
+    episodeId: { type: String, default: null },
+    episodeSeq: { type: Number, default: null },
+    state: { type: String, enum: ['STATIONARY', 'MOVING'], required: true },
+    capturedAt: { type: Date, required: true },
+    lat: { type: Number, required: true },
+    lng: { type: Number, required: true },
+    accuracy: { type: Number, required: true },
+    provider: { type: String, default: null },
+    speed: { type: Number, default: null },
+    bearing: { type: Number, default: null },
+    configVersion: { type: Number, default: null },
+    receivedAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false },
+);
+stationaryObservationSchema.index({ user: 1, eventId: 1 }, { unique: true });
+stationaryObservationSchema.index({ sessions: 1, episodeId: 1, episodeSeq: 1 });
+stationaryObservationSchema.index({ user: 1, episodeId: 1, episodeSeq: 1 });
+stationaryObservationSchema.index({ projects: 1 });
+stationaryObservationSchema.index({ capturedAt: 1 });
+export const StationaryObservation = model('StationaryObservation', stationaryObservationSchema);

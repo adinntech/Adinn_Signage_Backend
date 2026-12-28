@@ -283,7 +283,7 @@ const schema = z
      * 2026-12-24: 25 m movement / stationary radius, 20 s stationary GPS + network samples kept on the phone, 10-min STAY_UPDATE points.
      * Older sessions keep the version they started with (null = 1), so their timeline is never re-computed with the new radius.
      */
-    TRACKING_CONFIG_VERSION: z.enum(['1', '2', '3']).default('1'), // '3' = Phase 6 (10 s moving / 30 s evaluation); default stays '1'
+    TRACKING_CONFIG_VERSION: z.enum(['1', '2', '3', '4']).default('1'), // '3' = 10 s moving / 30 s evaluation; '4' = 10 s moving + stationary, exact 25 m, raw upload; default stays '1'
     /** Stationary radius for sessions with tracking config version 2 (older sessions keep STATIONARY_RADIUS_M). */
     STATIONARY_RADIUS_V2_M: z.coerce.number().int().min(10).max(1000).default(25),
     /** Place labels on stays: ADINN Factory / Head Office and assigned shops are matched within this radius of the stay centre. */

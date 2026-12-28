@@ -17,7 +17,7 @@ import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
 import { RoadRouteRequest } from '../project-lifecycle/road-route.model';
 import { RoadSegmentOutcome } from '../project-lifecycle/road-route.outcome.model';
-import { EstimatedRoute, RoadMatch, RouteGapReview, StationarySummary, TrackingStream } from '../project-lifecycle/tracking-evidence.model';
+import { EstimatedRoute, RoadMatch, RouteGapReview, StationaryCheckpoint, StationaryObservation, StationarySummary, TrackingStream } from '../project-lifecycle/tracking-evidence.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert, CaptureRequest } from '../project-lifecycle/lifecycle.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
@@ -147,6 +147,13 @@ async function detachProjectSummaries(id: Types.ObjectId, sessionIds: Types.Obje
   const touched = (await StationarySummary.find({ $or: [{ projects: id }, { sessions: { $in: sessionIds } }] }).select('_id').lean()).map((d) => d._id);
   if (touched.length) await StationarySummary.updateMany({ _id: { $in: touched } }, { $pull: { projects: id, sessions: { $in: sessionIds } } });
   const removed = touched.length ? (await StationarySummary.deleteMany({ _id: { $in: touched }, sessions: { $size: 0 } })).deletedCount ?? 0 : 0;
+  // Checkpoints and raw readings of the deleted project's sessions go the same way (a record another project still uses is kept).
+  const link = { $or: [{ projects: id }, { sessions: { $in: sessionIds } }] };
+  const cut = { $pull: { projects: id, sessions: { $in: sessionIds } } };
+  const cps = (await StationaryCheckpoint.find(link).select('_id').lean()).map((d) => d._id);
+  if (cps.length) { await StationaryCheckpoint.updateMany({ _id: { $in: cps } }, cut); await StationaryCheckpoint.deleteMany({ _id: { $in: cps }, sessions: { $size: 0 } }); }
+  const obs = (await StationaryObservation.find(link).select('_id').lean()).map((d) => d._id);
+  if (obs.length) { await StationaryObservation.updateMany({ _id: { $in: obs } }, cut); await StationaryObservation.deleteMany({ _id: { $in: obs }, sessions: { $size: 0 } }); }
   if (sessionIds.length) await TrackingStream.updateMany({ sessions: { $in: sessionIds } }, { $pull: { sessions: { $in: sessionIds } } });
   return { 'Stationary summaries removed': removed };
 }

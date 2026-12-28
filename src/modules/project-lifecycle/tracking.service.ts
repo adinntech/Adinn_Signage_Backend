@@ -12,7 +12,8 @@ import { acceptOnDemand } from './capture.service';
 import { reconcileAutoEndLocations } from './end-location';
 import { emitPersisted } from './tracking.bus';
 import { noteTrustedPoints } from './road-route.state';
-import { StationarySummary } from './tracking-evidence.model';
+import { StationaryObservation, StationarySummary } from './tracking-evidence.model';
+import { ingestObservations, observationBody, RAW_BATCH_MAX } from './stationary-raw.service';
 import { checkpointBody, ingestCheckpoints } from './checkpoints.service';
 import { noteStream } from './tracking-stream';
 import { healthOfState, trackingStateOf, type StateInput } from './tracking-state';
@@ -48,6 +49,8 @@ const summaryBody = z.object({
   maxSpreadM: z.number().min(0).max(1000000).nullable().optional(),
   endReason: z.enum(['DEPARTED', 'SESSION_ENDED', 'INTERRUPTED', 'SERVICE_STOPPED']).default('DEPARTED'),
   configVersion: z.number().int().min(1).max(9).optional(),
+  episodeId: z.string().trim().min(4).max(120).optional(), // config v4
+  rawCount: z.number().int().min(0).max(1_000_000).optional(), // config v4
   sessionIds: z.array(objectId).min(1).max(20),
   ...seqFields,
 }).strict();
@@ -98,10 +101,12 @@ export const fixesBody = z.object({
   stationarySummaries: z.array(summaryBody).max(50).default([]),
   /** Stationary checkpoints (additive, config v3): one per 10-minute boundary of a confirmed stop. */
   stationaryCheckpoints: z.array(checkpointBody).max(50).default([]),
+  /** Raw 10 s readings (additive, config v4), sent in batches after a stop; own collection, never route points. */
+  stationaryObservations: z.array(observationBody).max(RAW_BATCH_MAX).default([]),
 }).strict();
 
 /** Answer flags that tell a phone which additive fields this server understands (zod bodies are strict: older servers refuse them). */
-export const TRACKING_CAPABILITIES = { heartbeatGps: true, heartbeatReading: true, streamSeq: true, stationarySummaryUpload: true, offlineEnd: true, recovery: true, stationaryCheckpointUpload: true } as const;
+export const TRACKING_CAPABILITIES = { heartbeatGps: true, heartbeatReading: true, streamSeq: true, stationarySummaryUpload: true, offlineEnd: true, recovery: true, stationaryCheckpointUpload: true, stationaryRawUpload: true } as const;
 
 /** Quality label from horizontal accuracy (metres). Not an eligibility rule: a Low reading is stored as evidence and labelled. */
 export function qualityOf(accuracy: number): 'PREFERRED' | 'ACCEPTABLE' | 'LOW' {
@@ -223,7 +228,7 @@ export async function recordLifecycleFix(userId: string, session: { _id: Types.O
 
 export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>, opts: { via?: 'APP' | 'NATIVE'; grantMode?: 'INTERVAL' | 'MOTION' | null } = {}) {
   const now = new Date();
-  const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds), ...input.heartbeats.flatMap((f) => f.sessionIds), ...input.stationarySummaries.flatMap((f) => f.sessionIds), ...input.stationaryCheckpoints.flatMap((f) => f.sessionIds)])];
+  const ids = [...new Set([...input.fixes.flatMap((f) => f.sessionIds), ...input.faults.flatMap((f) => f.sessionIds), ...input.shopEvents.flatMap((f) => f.sessionIds), ...input.heartbeats.flatMap((f) => f.sessionIds), ...input.stationarySummaries.flatMap((f) => f.sessionIds), ...input.stationaryCheckpoints.flatMap((f) => f.sessionIds), ...input.stationaryObservations.flatMap((f) => f.sessionIds)])];
   // Client ids are candidates only: a session counts when it belongs to THIS login.
   const candidates = ids.length ? ((await ProjectWorkSession.find({ _id: { $in: ids.map(oid) }, assignee: oid(actor.id) }).select('project startedAt endedAt deviceId tracking.boundDeviceId trackingConfigVersion').lean()) as unknown as Sess[]) : [];
   // A session of a deleted project takes nothing more.
@@ -326,13 +331,16 @@ export async function ingestFixes(actor: Actor, input: z.infer<typeof fixesBody>
   // Same owner rule as a summary: sessions of this login that this phone may feed, inside their window at the boundary time.
   const checkpoints = await ingestCheckpoints(actor.id, input.stationaryCheckpoints, (c) => c.sessionIds.map((id) => byId.get(id))
     .filter((s): s is Sess => !!s && insideWindow(s, c.scheduledAt, now) && deviceMayFeed(s, input.deviceId) && !(input.deviceId && s.deviceId && s.deviceId !== input.deviceId)), input.deviceId, now);
+  // Same owner rule, judged at the CAPTURE time: a batch that arrives long after the stop (or after End) is still valid.
+  const observations = await ingestObservations(actor.id, input.stationaryObservations, (o) => o.sessionIds.map((id) => byId.get(id))
+    .filter((s): s is Sess => !!s && insideWindow(s, o.capturedAt, now) && deviceMayFeed(s, input.deviceId) && !(input.deviceId && s.deviceId && s.deviceId !== input.deviceId)), input.deviceId, now);
   await noteStreams(actor, input, owned, now);
 
   const all = await ProjectWorkSession.find({ _id: { $in: ids.filter((i) => Types.ObjectId.isValid(i)).map(oid) }, assignee: oid(actor.id) }).select('project endedAt tracking.boundDeviceId').lean();
   // `otherDevice` (additive): the session is bound to another phone, so this phone's readings stay raw history for it.
   const live = new Map(all.map((s) => [String(s._id), { id: String(s._id), projectId: String(s.project), active: !s.endedAt && alive.has(String(s.project)), otherDevice: !deviceMayFeed(s as unknown as Sess, input.deviceId) }]));
   // `heartbeatGps` (additive): tells the phone this server accepts `gpsAt` on heartbeats (older servers refuse unknown fields).
-  return { accepted, duplicate, rejected, otherDevice, shopEvents: shop, heartbeats, stationarySummaries: summaries, stationaryCheckpoints: checkpoints, ...TRACKING_CAPABILITIES, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false, otherDevice: false }) };
+  return { accepted, duplicate, rejected, otherDevice, shopEvents: shop, heartbeats, stationarySummaries: summaries, stationaryCheckpoints: checkpoints, stationaryObservations: observations, ...TRACKING_CAPABILITIES, sessions: ids.map((id) => live.get(id) ?? { id, projectId: null, active: false, otherDevice: false }) };
 }
 
 /**
@@ -427,7 +435,7 @@ async function ingestStationarySummaries(actor: Actor, list: z.infer<typeof fixe
     if (!sessions.length) { rejected.push({ eventId: m.eventId, reason: 'NO_VALID_SESSION' }); continue; }
     const r = await StationarySummary.updateOne(
       { user: oid(actor.id), eventId: m.eventId },
-      { $setOnInsert: { user: oid(actor.id), eventId: m.eventId, deviceId: deviceId ?? null, streamId: m.streamId ?? null, seq: m.seq ?? null, sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map(oid), from: m.from, to: m.to, observations: m.observations, usableObservations: m.usableObservations, anchor: m.anchor, accuracyP50M: m.accuracyP50M ?? null, maxSpreadM: m.maxSpreadM ?? null, endReason: m.endReason, configVersion: m.configVersion ?? null, receivedAt: now } },
+      { $setOnInsert: { user: oid(actor.id), eventId: m.eventId, deviceId: deviceId ?? null, streamId: m.streamId ?? null, seq: m.seq ?? null, sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map(oid), from: m.from, to: m.to, observations: m.observations, usableObservations: m.usableObservations, anchor: m.anchor, accuracyP50M: m.accuracyP50M ?? null, maxSpreadM: m.maxSpreadM ?? null, episodeId: m.episodeId ?? null, rawCount: m.rawCount ?? null, endReason: m.endReason, configVersion: m.configVersion ?? null, receivedAt: now } },
       { upsert: true },
     );
     (r.upsertedCount ? accepted : duplicate).push(m.eventId);
@@ -619,6 +627,12 @@ export async function purgePeriodicFixes(opts: { now?: Date; dryRun?: boolean; b
     const ids = (await LocationFix.find(filter).select('_id').limit(batch).lean<{ _id: Types.ObjectId }[]>()).map((d) => d._id);
     if (!ids.length) break;
     deleted += (await LocationFix.deleteMany({ _id: { $in: ids }, source: 'PERIODIC' })).deletedCount ?? 0;
+  }
+  // Raw stationary readings follow the same age rule and the same switch (only readings the server holds are ever removed here).
+  for (let i = 0; i < (opts.maxBatches ?? 1000); i++) {
+    const ids = (await StationaryObservation.find({ capturedAt: { $lt: cutoff } }).select('_id').limit(batch).lean()).map((d) => d._id);
+    if (!ids.length) break;
+    await StationaryObservation.deleteMany({ _id: { $in: ids } });
   }
   console.log(JSON.stringify({ event: 'GPS_RETENTION_PURGE', cutoff: cutoff.toISOString(), retentionDays: env.GPS_RETENTION_DAYS, matched, deleted, at: now.toISOString() }));
   return { dryRun: false, cutoff, matched, deleted };

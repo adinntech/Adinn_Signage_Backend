@@ -30,6 +30,8 @@ export const checkpointBody = z.object({
   accuracy: z.number().min(0).max(100000).optional(),
   provider: z.string().trim().max(30).optional(),
   configVersion: z.number().int().min(1).max(9).optional(),
+  /** Config v4: raw readings taken in this stop so far (count only). */
+  rawCount: z.number().int().min(0).max(1_000_000).optional(),
   sessionIds: z.array(objectId).min(1).max(20),
   seq: z.number().int().min(1).max(Number.MAX_SAFE_INTEGER).optional(),
   streamId: z.string().trim().min(4).max(80).optional(),
@@ -104,14 +106,14 @@ export async function ingestCheckpoints(
       }
     }
     const fix = c.status === 'CAPTURED'
-      ? { status: 'CAPTURED', reason: null, capturedAt: c.capturedAt, lat: c.lat, lng: c.lng, accuracy: c.accuracy, provider: c.provider ?? null, distanceFromAnchorM, outsideRadius, capturedReceivedAt: now }
+      ? { status: 'CAPTURED', reason: null, capturedAt: c.capturedAt, lat: c.lat, lng: c.lng, accuracy: c.accuracy, provider: c.provider ?? null, distanceFromAnchorM, outsideRadius, capturedReceivedAt: now, ...(c.rawCount !== undefined ? { rawCount: c.rawCount } : {}) }
       : {};
     if (!same) {
       const base = {
         user, eventId: c.eventId, deviceId: deviceId ?? null, streamId: c.streamId ?? null, seq: c.seq ?? null,
         sessions: sessions.map((s) => s._id), projects: [...new Set(sessions.map((s) => String(s.project)))].map((p) => new Types.ObjectId(p)),
         episodeId: c.episodeId, checkpointSeq: c.checkpointSeq, scheduledAt: c.scheduledAt, status: c.status, reason: c.status === 'PENDING' ? (c.reason ?? 'NO_GPS') : null,
-        configVersion: c.configVersion ?? null, receivedAt: now,
+        configVersion: c.configVersion ?? null, rawCount: c.rawCount ?? null, receivedAt: now,
       };
       const r = await StationaryCheckpoint.updateOne({ user, episodeId: c.episodeId, checkpointSeq: c.checkpointSeq }, { $setOnInsert: { ...base, ...fix } }, { upsert: true });
       if (r.upsertedCount) { accepted.push(c.eventId); continue; }
@@ -129,7 +131,7 @@ export async function ingestCheckpoints(
 export type CheckpointView = {
   episodeId: string; checkpointSeq: number; scheduledAt: Date; status: 'CAPTURED' | 'PENDING'; reason: string | null; missed: boolean;
   capturedAt: Date | null; lat: number | null; lng: number | null; accuracy: number | null; distanceFromAnchorM: number | null; outsideRadius: boolean;
-  receivedAt: Date; sync: 'ON_TIME' | 'DELAYED';
+  receivedAt: Date; sync: 'ON_TIME' | 'DELAYED'; rawCount: number | null;
 };
 
 /** Checkpoints of the given sessions, per session in boundary order. A PENDING boundary whose window has closed reads `missed`. */
@@ -144,6 +146,7 @@ export async function checkpointsOf(ids: Types.ObjectId[], now = new Date()) {
       missed: r.status === 'PENDING' && +now >= +r.scheduledAt + CHECKPOINT_INTERVAL_MS,
       capturedAt: r.capturedAt ?? null, lat: r.lat ?? null, lng: r.lng ?? null, accuracy: r.accuracy ?? null,
       distanceFromAnchorM: r.distanceFromAnchorM ?? null, outsideRadius: !!r.outsideRadius, receivedAt: at,
+      rawCount: r.rawCount ?? null,
       sync: r.status === 'CAPTURED' && r.capturedAt && +at - +r.capturedAt > 15 * 60_000 ? 'DELAYED' : 'ON_TIME',
     };
     for (const s of r.sessions) { const k = String(s); if (!out.has(k)) out.set(k, []); out.get(k)!.push(v); }
