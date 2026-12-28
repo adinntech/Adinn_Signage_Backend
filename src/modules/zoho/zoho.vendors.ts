@@ -4,6 +4,7 @@ import { exportFormat, tabularFile, type ExportColumn } from '../../common/tabul
 import { escapeRegex, listQuery, pageMeta } from '../../common/query';
 import { Vendor } from '../vendors/vendor.model';
 import { VendorPrice } from '../vendors/vendorPrice.model';
+import { banksOfZohoVendors } from '../vendors/vendorBank.service';
 import { pricedZohoContactIds, pricesOfZohoVendors, zohoSnapshot, zohoVendorContact } from '../vendors/vendorPrice.service';
 import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
 import { zohoGet } from './zoho.client';
@@ -186,6 +187,7 @@ async function decorate(rows: Row[]) {
   const linked = await Vendor.find({ zohoContactId: { $in: ids }, deletedAt: null }).select('zohoContactId code status district address mobile').lean();
   const byZoho = new Map(linked.map((v) => [v.zohoContactId, { id: String(v._id), code: v.code, status: v.status }]));
   const prices = await pricesOfZohoVendors(ids);
+  const banks = await banksOfZohoVendors(ids);
   // The Zoho list call carries no address, so the city / address (and a missing phone) come from what was kept when the vendor's
   // details were read from Zoho (cost added, registered), the same data the "Vendors with cost" list shows.
   const [kept, copies] = await Promise.all([VendorPrice.find({ zohoContactId: { $in: ids } }).select('zohoContactId city address mobile').lean(), ZohoVendorCity.find({ zohoContactId: { $in: ids } }).select('zohoContactId city address').lean()]);
@@ -200,7 +202,7 @@ async function decorate(rows: Row[]) {
     const city = canonicalCity(r.city) ?? canonicalCity(v?.district) ?? canonicalCity(k?.city) ?? copyBy.get(r.zohoContactId)?.city ?? cityFromAddress(address) ?? r.city ?? v?.district ?? k?.city ?? null;
     return { ...r, city, address, mobile: r.mobile ?? v?.mobile ?? k?.mobile ?? undefined };
   });
-  return rows.map((r) => ({ ...r, _id: r.zohoContactId, vendor: byZoho.get(r.zohoContactId) ?? null, price: prices.get(r.zohoContactId) ?? { ratePerShop: null, farRatePerShop: null, source: null } }));
+  return rows.map((r) => ({ ...r, _id: r.zohoContactId, vendor: byZoho.get(r.zohoContactId) ?? null, price: prices.get(r.zohoContactId) ?? { ratePerShop: null, farRatePerShop: null, source: null }, bank: banks.get(r.zohoContactId) ?? null }));
 }
 
 /** A waiting request made before the vendor's details were kept has no name or ID: read them from Zoho once and keep them on the request. */

@@ -1,7 +1,8 @@
 import { z } from 'zod';
 import { AppError } from '../../common/errors';
 import { objectId, type Actor } from '../../common/query';
-import { mobileRule, showMobile } from '../../common/validators/contact';
+import { showMobile } from '../../common/validators/contact';
+import { bankBody, type Bank } from '../../common/validators/bank';
 import { recordAudit } from '../audit/audit.service';
 import { senderIdentities } from '../codeRequests/codeRequest.service';
 import { postSignageMail, signageMailAvailable } from '../codeRequests/signageCodeMail';
@@ -22,21 +23,13 @@ import { Suspense } from '../suspense/suspense.model';
 import { overflowMoney, pendingReleases, settleAdjustments, type OverflowItem } from '../recce-bills/recceBill.overflow';
 import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
 
-const IFSC_RE = /^[A-Z]{4}0[A-Z0-9]{6}$/;
 const text = (min: number, max: number, what: string) => z.string().trim().min(min, `Enter ${what}`).max(max, `${what} is too long`);
 /** Today in India (YYYY-MM-DD), not UTC. */
 export const todayIst = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a valid date');
 
-export const bankBody = z.object({
-  name: text(2, 80, 'the name'),
-  mobile: mobileRule,
-  accountHolderName: text(2, 80, 'the account holder name'),
-  accountNumber: z.string().trim().regex(/^\d{9,18}$/, 'Account number must be 9 to 18 digits'),
-  ifsc: z.string().trim().toUpperCase().regex(IFSC_RE, 'Enter a valid IFSC code (for example ICIC0006122)'),
-  bankName: text(2, 80, 'the bank name'),
-});
-export type Bank = z.infer<typeof bankBody>;
+export { bankBody };
+export type { Bank };
 
 export const rowBody = z
   .object({ fromDate: ymd, toDate: ymd, description: text(2, 200, 'what the amount is for'), days: z.coerce.number().int().min(1, 'Days must be at least 1').max(60), perDay: z.coerce.number().min(0).max(100_000) })
