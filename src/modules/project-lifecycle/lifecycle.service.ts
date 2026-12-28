@@ -74,6 +74,12 @@ type Ev = {
   reverted: string[]; revertNote: string | null;
 };
 
+/**
+ * Top-level history arrays that [shopClass] never reads (immutable version snapshots, reviews, marks, item reviews, report files).
+ * Leaving them out keeps the lifecycle read fast on shops with many versions; the shop state is computed exactly as before.
+ */
+const SHOP_CLASS_SKIP = '-versions -reviews -marks -itemReviews -reports';
+
 /** One shop of the person: 'DONE' (submitted, under review or approved with nothing open), 'REWORK' or 'PENDING'. */
 function shopClass(sub: any): { cls: 'DONE' | 'REWORK' | 'PENDING'; approved: boolean } {
   if (!sub) return { cls: 'PENDING', approved: false };
@@ -92,7 +98,7 @@ export async function evaluate(userId: string, role: string, projectId: string):
   const mine = await Site.find({ ...base, project: oid(projectId), assignedTo: oid(userId) }).select('_id').lean();
   const unclaimed = role === 'VENDOR' ? await Site.countDocuments({ ...base, project: oid(projectId), assignedTo: null }) : 0;
   const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('status').lean();
-  const subs = mine.length ? await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) } }).lean() : [];
+  const subs = mine.length ? await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) } }).select(SHOP_CLASS_SKIP).lean() : [];
   const bySite = new Map(subs.map((s) => [String(s.site), s]));
   // Latest refusal per shop: APPROVED = resolved (not a recce), PENDING_REVIEW = still open, REJECTED / REVERTED = normal recce again.
   const refusals = mine.length ? await ShopRefusal.find({ site: { $in: mine.map((s) => s._id) } }).sort({ createdAt: -1 }).select('site status revert.reason revert.at').lean() : [];
