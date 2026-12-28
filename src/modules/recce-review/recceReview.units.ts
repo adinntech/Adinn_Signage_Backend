@@ -788,7 +788,7 @@ export async function presentBoards(rawItems: Row[]) {
           reviews: await Promise.all((u.reviews ?? []).filter((r: Row) => r.version === v.version).map(async (r: Row) => {
             const rw = r.reworkId ? (u.reworks ?? []).find((x: Row) => x.reworkId === r.reworkId) : null;
             return {
-              stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], decision: r.decision, reviewer: r.reviewer ? (names.get(String(r.reviewer)) ?? null) : null, decidedAt: r.decidedAt ?? null,
+              stage: r.stage, stageLabel: STAGE_LABEL[r.stage as ReviewStage], decision: r.decision, reviewer: r.reviewer ? (names.get(String(r.reviewer)) ?? null) : null, reviewerRole: r.reviewerRole ?? null, decidedAt: r.decidedAt ?? null,
               comment: r.comment ?? '', rejectMode: r.rejectMode ?? null, reworkId: r.reworkId ?? null, revertReason: r.revertReason ?? null, voiceNoteUrl: await voice(r.voiceNote), override: r.override?.reason ? { reason: r.override.reason, by: names.get(String(r.override.by)) ?? null } : null,
               items: (rw?.items ?? []).map((it: Row) => ({ kind: it.kind, ref: it.photoId ? String(it.photoId) : null, category: it.category ?? null, categoryLabel: it.category ? (CATEGORY_LABEL[it.category as keyof typeof CATEGORY_LABEL] ?? it.category) : null, field: it.field ?? null, reason: it.reason, fixedInVersion: rw?.resolvedInVersion ?? null })),
             };
@@ -847,7 +847,7 @@ export async function unitVersionHistory(submissionId: Types.ObjectId | string) 
       versions: (u.versions ?? []).map((v: Row) => ({
         version: v.version, current: v.version === u.currentVersion, shopVersion: v.shopVersion ?? null, submittedAt: v.submittedAt, submittedBy: v.submittedBy, installationType: v.installationType, measurement: v.measurement,
         photos: (v.photos ?? []).map(slim).filter(Boolean),
-        reviews: (v.reviews ?? []).map((r: Row) => ({ stage: r.stage, stageLabel: r.stageLabel, decision: r.decision, reviewer: r.reviewer, decidedAt: r.decidedAt, comment: r.comment, reworkId: r.reworkId, items: r.items })),
+        reviews: (v.reviews ?? []).map((r: Row) => ({ stage: r.stage, stageLabel: r.stageLabel, decision: r.decision, reviewer: r.reviewer, reviewerRole: r.reviewerRole ?? null, decidedAt: r.decidedAt, comment: r.comment, reworkId: r.reworkId, items: r.items })),
       })),
       reworks: u.reworks,
     };
