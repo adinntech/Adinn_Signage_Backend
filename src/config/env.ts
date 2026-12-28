@@ -62,6 +62,19 @@ const schema = z
      */
     /** MOCK = deterministic fake geometry for local visual testing (never a network request, labelled MOCK); refused in production. */
     TRACKING_ROAD_ROUTE: z.enum(['OFF', 'GOOGLE', 'MOCK']).default('OFF'),
+    /**
+     * Phase 8 route verification (Operations / Admin only, explicit button, never automatic). OFF by default: GOOGLE sends paid requests
+     * and needs business approval + the API enabled on the server-side key. MOCK = deterministic local geometry (refused in production).
+     *  GOOGLE_ROADS_MATCH: Roads API snapToRoads (Actual GPS Road-Matched Route), interpolate=true, <= 100 points per request.
+     *  GOOGLE_ROUTES_ESTIMATE: Routes API computeRoutes (Estimated Road Route, DRIVE) from Start through the chosen shops to End.
+     * Keys stay on the server: GOOGLE_ROADS_API_KEY / GOOGLE_ROUTES_API_KEY, each falling back to GOOGLE_MAPS_API_KEY when empty.
+     */
+    GOOGLE_ROADS_MATCH: z.enum(['OFF', 'GOOGLE', 'MOCK']).default('OFF'),
+    GOOGLE_ROADS_API_KEY: z.string().default(''),
+    GOOGLE_ROADS_DAILY_REQUESTS: z.coerce.number().int().min(0).max(100000).default(200),
+    GOOGLE_ROUTES_ESTIMATE: z.enum(['OFF', 'GOOGLE', 'MOCK']).default('OFF'),
+    GOOGLE_ROUTES_API_KEY: z.string().default(''),
+    GOOGLE_ROUTES_ESTIMATE_DAILY_REQUESTS: z.coerce.number().int().min(0).max(100000).default(100),
     /** Progressive road route: the newest N accepted points of an ACTIVE session stay provisional (no road request for their pairs). */
     TRACKING_ROAD_CONFIRM_BUFFER: z.coerce.number().int().min(1).max(5).default(2),
     /**
@@ -270,7 +283,7 @@ const schema = z
      * 2026-12-24: 25 m movement / stationary radius, 20 s stationary GPS + network samples kept on the phone, 10-min STAY_UPDATE points.
      * Older sessions keep the version they started with (null = 1), so their timeline is never re-computed with the new radius.
      */
-    TRACKING_CONFIG_VERSION: z.enum(['1', '2']).default('1'),
+    TRACKING_CONFIG_VERSION: z.enum(['1', '2', '3']).default('1'), // '3' = Phase 6 (10 s moving / 30 s evaluation); default stays '1'
     /** Stationary radius for sessions with tracking config version 2 (older sessions keep STATIONARY_RADIUS_M). */
     STATIONARY_RADIUS_V2_M: z.coerce.number().int().min(10).max(1000).default(25),
     /** Place labels on stays: ADINN Factory / Head Office and assigned shops are matched within this radius of the stay centre. */
@@ -309,6 +322,8 @@ const schema = z
       if (v.LOGIN_LOCKOUT === 'off') ctx.addIssue({ code: 'custom', path: ['LOGIN_LOCKOUT'], message: 'Production must keep LOGIN_LOCKOUT=on' });
       if (v.STORAGE_TYPE === 'local') ctx.addIssue({ code: 'custom', path: ['STORAGE_TYPE'], message: 'Production must use STORAGE_TYPE=space (local disk is not durable on the host)' });
       if (v.TRACKING_ROAD_ROUTE === 'MOCK') ctx.addIssue({ code: 'custom', path: ['TRACKING_ROAD_ROUTE'], message: 'TRACKING_ROAD_ROUTE=MOCK is for local testing only and is refused in production' });
+      if (v.GOOGLE_ROADS_MATCH === 'MOCK') ctx.addIssue({ code: 'custom', path: ['GOOGLE_ROADS_MATCH'], message: 'GOOGLE_ROADS_MATCH=MOCK is for local testing only and is refused in production' });
+      if (v.GOOGLE_ROUTES_ESTIMATE === 'MOCK') ctx.addIssue({ code: 'custom', path: ['GOOGLE_ROUTES_ESTIMATE'], message: 'GOOGLE_ROUTES_ESTIMATE=MOCK is for local testing only and is refused in production' });
     }
   });
 

@@ -1,0 +1,181 @@
+import { Schema, model } from 'mongoose';
+
+/*
+ * GPS tracking enhancement (Phases 4-8): evidence records kept next to the raw `LocationFix` readings. Raw readings are never edited;
+ * everything here is either a phone-reported summary (stream position, stationary summary), a reviewer decision (gap review) or a
+ * Google-derived result kept only as long as the Google Maps Platform terms allow (road match / estimated route: lat/lng only, 30 days).
+ */
+
+/**
+ * One upload stream of one phone install (encrypted local queue). The phone numbers every queued record (point, heartbeat, fault,
+ * stationary summary) with a monotonic `seq` inside a stream id that changes only when the local database is created again.
+ * `ranges` = sequence numbers the server has received ([from, to] inclusive, merged); a hole below `highestReported` = a record the
+ * phone made but the server never got (lost, still pending or refused). Counter data only: no coordinate.
+ */
+const trackingStreamSchema = new Schema(
+  {
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    deviceId: { type: String, default: null },
+    streamId: { type: String, required: true },
+    ranges: { type: [[Number]], default: [] },
+    /** Highest sequence the phone said it has used, and how many records it still had waiting, at `reportedAt`. */
+    highestReported: { type: Number, default: 0 },
+    pendingReported: { type: Number, default: null },
+    reportedAt: { type: Date, default: null },
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    firstSeenAt: { type: Date, default: Date.now },
+    lastSeenAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false },
+);
+trackingStreamSchema.index({ user: 1, streamId: 1 }, { unique: true });
+trackingStreamSchema.index({ sessions: 1 });
+export const TrackingStream = model('TrackingStream', trackingStreamSchema);
+
+/**
+ * One confirmed stop as the phone summarised it when the person moved on (or the session ended). The raw 30 s stationary readings stay
+ * on the phone (encrypted); this record carries counts and ONE real reading of the stop (`anchor`: its own time, coordinate and
+ * accuracy, never averaged). Never a route point, never part of travelled distance, never sent to Google.
+ */
+const stationarySummarySchema = new Schema(
+  {
+    user: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    eventId: { type: String, required: true },
+    deviceId: { type: String, default: null },
+    streamId: { type: String, default: null },
+    seq: { type: Number, default: null },
+    sessions: { type: [Schema.Types.ObjectId], default: [] },
+    projects: { type: [Schema.Types.ObjectId], default: [] },
+    from: { type: Date, required: true },
+    to: { type: Date, required: true },
+    observations: { type: Number, default: 0 },
+    usableObservations: { type: Number, default: 0 },
+    anchor: { type: new Schema({ lat: Number, lng: Number, accuracy: Number, capturedAt: Date }, { _id: false }), required: true },
+    accuracyP50M: { type: Number, default: null },
+    maxSpreadM: { type: Number, default: null },
+    endReason: { type: String, enum: ['DEPARTED', 'SESSION_ENDED', 'INTERRUPTED', 'SERVICE_STOPPED'], default: 'DEPARTED' },
+    configVersion: { type: Number, default: null },
+    receivedAt: { type: Date, default: Date.now },
+  },
+  { timestamps: false },
+);
+stationarySummarySchema.index({ user: 1, eventId: 1 }, { unique: true });
+stationarySummarySchema.index({ sessions: 1, from: 1 });
+export const StationarySummary = model('StationarySummary', stationarySummarySchema);
+
+/**
+ * Operations review of ONE route gap (the gap itself is derived from the raw readings at read time and identified by a stable id built
+ * from the session and the readings on both sides). Every decision is appended; the newest one is the current status.
+ */
+const gapDecisionSchema = new Schema(
+  {
+    status: { type: String, enum: ['VERIFIED_TRAVEL', 'NOT_TRAVEL', 'UNRESOLVED'], required: true },
+    /** Distance the reviewer accepts for this gap (metres), only with VERIFIED_TRAVEL. Never computed by the server. */
+    distanceM: { type: Number, default: null },
+    note: { type: String, required: true },
+    by: { type: Schema.Types.ObjectId, ref: 'User', required: true },
+    role: { type: String, default: null },
+    at: { type: Date, default: Date.now },
+  },
+  { _id: false },
+);
+const routeGapReviewSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    gapId: { type: String, required: true },
+    from: { type: Date, required: true },
+    to: { type: Date, required: true },
+    reason: { type: String, required: true },
+    decisions: { type: [gapDecisionSchema], default: [] },
+  },
+  { timestamps: true },
+);
+routeGapReviewSchema.index({ session: 1, gapId: 1 }, { unique: true });
+routeGapReviewSchema.index({ project: 1 });
+export const RouteGapReview = model('RouteGapReview', routeGapReviewSchema);
+
+/**
+ * Google Roads API snapToRoads result for one session (Actual GPS Road-Matched Route). Google Maps Platform Service Specific Terms
+ * (Roads API) allow latitude / longitude values to be cached for at most 30 consecutive days: the document expires after 30 days
+ * (TTL on `expireAt`) and keeps ONLY snapped lat/lng plus the source reading references. `distanceM` is computed here from those
+ * cached points (haversine), never a Google field. Raw readings are untouched.
+ */
+const roadMatchSegmentSchema = new Schema(
+  {
+    fromEventId: { type: String, required: true },
+    toEventId: { type: String, required: true },
+    inputPoints: { type: Number, default: 0 },
+    /** [lat, lng, sourceIndex] (sourceIndex = index into `sourceEventIds` of the segment, -1 for an interpolated point). */
+    points: { type: [[Number]], default: [] },
+    sourceEventIds: { type: [String], default: [] },
+    matchedInputs: { type: Number, default: 0 },
+    distanceM: { type: Number, default: 0 },
+    status: { type: String, enum: ['MATCHED', 'PARTIAL', 'FAILED'], default: 'MATCHED' },
+    error: { type: String, default: null },
+  },
+  { _id: false },
+);
+const roadMatchSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    /** Version of the input selection / batching rules (`roads.service.ts`). */
+    processingVersion: { type: Number, required: true },
+    inputHash: { type: String, required: true },
+    status: { type: String, enum: ['PROCESSING', 'COMPLETED', 'PARTIAL', 'FAILED', 'CONFIGURATION_REQUIRED', 'DISABLED', 'BUDGET_EXCEEDED'], required: true },
+    provider: { type: String, enum: ['GOOGLE_ROADS', 'MOCK'], default: 'GOOGLE_ROADS' },
+    inputPoints: { type: Number, default: 0 },
+    matchedPoints: { type: Number, default: 0 },
+    skipped: { type: Schema.Types.Mixed, default: null },
+    requests: { type: Number, default: 0 },
+    segments: { type: [roadMatchSegmentSchema], default: [] },
+    distanceM: { type: Number, default: null },
+    gapCount: { type: Number, default: 0 },
+    error: { type: String, default: null },
+    requestedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    startedAt: { type: Date, default: Date.now },
+    finishedAt: { type: Date, default: null },
+    expireAt: { type: Date, required: true },
+  },
+  { timestamps: false },
+);
+roadMatchSchema.index({ session: 1, inputHash: 1, processingVersion: 1 }, { unique: true });
+roadMatchSchema.index({ session: 1, startedAt: -1 });
+roadMatchSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
+export const RoadMatch = model('RoadMatch', roadMatchSchema);
+
+/**
+ * Google Routes API computeRoutes result (Estimated Road Route) between route points chosen by Operations. Service Specific Terms
+ * (Routes API) allow lat/lng to be cached for at most 30 days and give no permission to cache distance, duration or the encoded
+ * polyline: only the decoded lat/lng path is kept (30-day TTL). Google's distance / duration are returned to the requester in the
+ * answer that produced them and are NOT stored; `pathLengthM` is computed here from the cached points.
+ */
+const routePointSchema = new Schema(
+  { kind: { type: String, enum: ['SESSION_START', 'SESSION_END', 'SHOP'], required: true }, siteId: { type: Schema.Types.ObjectId, default: null }, label: String, lat: Number, lng: Number },
+  { _id: false },
+);
+const estimatedRouteSchema = new Schema(
+  {
+    project: { type: Schema.Types.ObjectId, ref: 'Project', required: true },
+    session: { type: Schema.Types.ObjectId, ref: 'ProjectWorkSession', required: true },
+    inputHash: { type: String, required: true },
+    travelMode: { type: String, enum: ['DRIVE', 'TWO_WHEELER'], default: 'DRIVE' },
+    status: { type: String, enum: ['PROCESSING', 'COMPLETED', 'FAILED', 'NO_ROUTE', 'CONFIGURATION_REQUIRED', 'DISABLED', 'BUDGET_EXCEEDED'], required: true },
+    provider: { type: String, enum: ['GOOGLE_ROUTES', 'MOCK'], default: 'GOOGLE_ROUTES' },
+    points: { type: [routePointSchema], default: [] },
+    /** Decoded route path [lat, lng] (lat/lng only, 30-day cache permitted). */
+    path: { type: [[Number]], default: [] },
+    pathLengthM: { type: Number, default: null },
+    error: { type: String, default: null },
+    requestedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
+    startedAt: { type: Date, default: Date.now },
+    finishedAt: { type: Date, default: null },
+    expireAt: { type: Date, required: true },
+  },
+  { timestamps: false },
+);
+estimatedRouteSchema.index({ session: 1, inputHash: 1 }, { unique: true });
+estimatedRouteSchema.index({ session: 1, startedAt: -1 });
+estimatedRouteSchema.index({ expireAt: 1 }, { expireAfterSeconds: 0 });
+export const EstimatedRoute = model('EstimatedRoute', estimatedRouteSchema);

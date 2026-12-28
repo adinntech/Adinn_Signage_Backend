@@ -16,6 +16,8 @@ import { User } from '../users/user.model';
 import { Vendor } from '../vendors/vendor.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, TrackingAlert, TrackingHeartbeat } from './lifecycle.model';
 import { RecceSubmission } from '../recce-review/recceReview.model';
+import { emitSessionEnded } from './tracking.bus';
+import { trackingStateOf, type StateInput } from './tracking-state';
 import { alertMs, gpsLivenessAt, metres, monitoringStalled, routeOf, stationaryOf, trackingEvidenceAt } from './tracking.service';
 import { isStateNote, sessionPeriods } from './periods';
 import { trustedFixes, trustedLast, type TrustSession } from './trusted';
@@ -60,8 +62,15 @@ export function positionFreshness(fixAt: Date | null | undefined, liveAt: Date |
 
 /** Additive tracking-health facts kept apart (GPS recovery phase): last usable GPS reading and a GPS monitoring stall. */
 function gpsHealth(s: { startedAt: Date; endedAt?: Date | null; tracking?: unknown }, now: Date) {
-  const t = s.tracking as { lastGpsAt?: Date | null; heartbeatGps?: boolean | null } | null | undefined;
-  return { lastGpsAt: t?.lastGpsAt ?? null, monitoringStalled: monitoringStalled(s as Parameters<typeof monitoringStalled>[0], now) };
+  const t = s.tracking as { lastGpsAt?: Date | null; heartbeatGps?: boolean | null; recovery?: { required?: boolean | null; reason?: string | null; at?: Date | null } | null } | null | undefined;
+  // Phase 3 (additive): tracking state kept apart from the lifecycle, with the last GPS evidence and the last heartbeat shown separately.
+  const d = trackingStateOf(s as StateInput, now, alertMs());
+  return {
+    lastGpsAt: t?.lastGpsAt ?? null, monitoringStalled: monitoringStalled(s as Parameters<typeof monitoringStalled>[0], now),
+    state: d.state, stateReason: d.reason, lastGpsEvidenceAt: d.lastGpsAt, lastReadingAt: d.lastReadingAt, lastReadingAccuracyM: d.lastReadingAccuracyM,
+    lastGpsAccuracyM: d.lastGpsAccuracyM, sync: d.sync, pendingReported: d.pending,
+    recovery: t?.recovery?.required ? { required: true, reason: t.recovery.reason ?? null, at: t.recovery.at ?? null } : null,
+  };
 }
 import { buildRoadRoute, confirmationOf, dayKeyIST, endpointHash, LOAD_MAX_REQUESTS, pairId, PERMANENT_UNCERTAIN, planSummary, ROAD_GAP_MS, ROAD_MODE, roadProviderName, roadUsageShared, supportsRoad, travelPairRule, type PairPlan, type RoadPoint, type RoadSegment } from './road-route';
 import { RoadSegmentOutcome } from './road-route.outcome.model';
@@ -836,6 +845,8 @@ export async function forceEnd(actor: Actor, projectId: string, sessionId: strin
   await TrackingAlert.updateMany({ session: s._id, resolvedAt: null }, { $set: { resolvedAt: now } });
   await onSessionForceEnded(String(s._id)).catch(() => undefined); // an open bike journey becomes INCOMPLETE (no evidence is invented)
   await onSessionEndedRoute(String(s._id));
+  // Phase 2: office screens learn about the Force End at once (after the write; payload = ids, kind and times only), then re-read REST.
+  emitSessionEnded({ projectId: String(s.project), sessionId: String(s._id), personId: String(s.assignee), endKind: 'FORCE_END', endedAt: now, processedAt: now, endLocationStatus: 'UNAVAILABLE' });
   await recordAudit({ actor, action: 'PROJECT_FORCE_ENDED', entity: 'ProjectLifecycle', entityId: String(rec._id), project: s.project, reason: input.reason }).catch(() => undefined);
   const project = await Project.findById(s.project).select('code').lean();
   await notify({ recipients: [s.assignee], kind: 'ACTIVITY', title: 'Project session ended by Operations', body: `Recce Operations ended your session on ${project?.code ?? 'the project'}. Reason: ${input.reason}`, ...(project ? { project: { _id: project._id, code: project.code } } : {}), actorId: actor.id, dedupe: () => `force-end:${String(s._id)}` });

@@ -1,3 +1,4 @@
+import { trackingConfigOf, type TrackingConfigVersion } from './tracking-config';
 import crypto from 'node:crypto';
 import type { NextFunction, Request, Response } from 'express';
 import { Types } from 'mongoose';
@@ -26,21 +27,22 @@ export async function issueGrant(actor: Actor, deviceId: string) {
   // setting change in the middle of a session cannot make the phone and the server use different rules. A v2 session needs MOTION,
   // so it keeps MOTION even if the person left the allow-list meanwhile; the new setting applies from the next session.
   const active = await activeConfigVersion(actor.id);
-  const captureMode = active === 2 ? 'MOTION' : captureModeFor(actor.id);
+  const captureMode = active !== undefined && active >= 2 ? 'MOTION' : captureModeFor(actor.id);
   await TrackingGrant.create({ tokenHash: sha(token), user: new Types.ObjectId(actor.id), deviceId, expiresAt, captureMode });
   // Additive: older apps ignore captureMode and keep the 10-minute capture; older apps also ignore trackingConfigVersion.
-  const trackingConfigVersion = active === undefined ? trackingConfigFor(captureMode) : active === 2 ? 2 : 1;
-  return { token, expiresAt, captureMode, trackingConfigVersion };
+  const trackingConfigVersion = active === undefined ? trackingConfigFor(captureMode) : active;
+  // `trackingConfig` (additive): the numbers of that version, so a phone never needs to hard-code them.
+  return { token, expiresAt, captureMode, trackingConfigVersion, trackingConfig: trackingConfigOf(trackingConfigVersion) };
 }
 
 /**
  * Version of the person's running session(s): undefined = none running; null/1 = original rules; 2 = v2. One phone runs ONE capture
  * engine for all of the person's sessions, so the newest running session decides (all running sessions share it, see startVersion).
  */
-export async function activeConfigVersion(userId: string): Promise<1 | 2 | undefined> {
+export async function activeConfigVersion(userId: string): Promise<TrackingConfigVersion | undefined> {
   const s = await ProjectWorkSession.findOne({ assignee: new Types.ObjectId(userId), endedAt: null }).sort({ startedAt: -1, _id: -1 }).select('trackingConfigVersion').lean();
   if (!s) return undefined;
-  return s.trackingConfigVersion === 2 ? 2 : 1;
+  return s.trackingConfigVersion === 3 ? 3 : s.trackingConfigVersion === 2 ? 2 : 1;
 }
 
 /**
@@ -50,10 +52,14 @@ export async function activeConfigVersion(userId: string): Promise<1 | 2 | undef
  * - no other session of the person is already running with v1 (one engine per phone: a running session keeps its rules).
  * Everything else is null (= v1, the historical 50 m rules). The env switch alone never makes a session v2.
  */
-export function startVersion(userId: string, clientVersion: number | undefined, active: 1 | 2 | undefined): 2 | null {
-  if (active !== undefined) return active === 2 && (clientVersion ?? 1) >= 2 ? 2 : null;
-  if (trackingConfigFor(captureModeFor(userId)) !== 2) return null;
-  return (clientVersion ?? 1) >= 2 ? 2 : null;
+export function startVersion(userId: string, clientVersion: number | undefined, active: TrackingConfigVersion | undefined): 2 | 3 | null {
+  // A running session keeps its rules; a new one joins them only when the app runs at least that version (else v1, as before).
+  if (active !== undefined) return active >= 2 && (clientVersion ?? 1) >= active ? (active as 2 | 3) : null;
+  const target = trackingConfigFor(captureModeFor(userId));
+  if (target === 1) return null;
+  // An app that only knows v2 while the server offers v3 keeps v2 (both are MOTION); older apps keep v1.
+  const client = clientVersion ?? 1;
+  return client >= target ? target : client >= 2 ? 2 : null;
 }
 
 /**
@@ -66,8 +72,9 @@ export function captureModeFor(userId: string): 'INTERVAL' | 'MOTION' {
 }
 
 /** Tracking config version for a grant: 2 only for a MOTION grant while TRACKING_CONFIG_VERSION=2 (the v2 rules need MOTION). */
-export function trackingConfigFor(captureMode: 'INTERVAL' | 'MOTION'): 1 | 2 {
-  return captureMode === 'MOTION' && env.TRACKING_CONFIG_VERSION === '2' ? 2 : 1;
+export function trackingConfigFor(captureMode: 'INTERVAL' | 'MOTION'): TrackingConfigVersion {
+  if (captureMode !== 'MOTION') return 1;
+  return env.TRACKING_CONFIG_VERSION === '3' ? 3 : env.TRACKING_CONFIG_VERSION === '2' ? 2 : 1;
 }
 
 /** Sign out (and any other security event): every background-upload permission of the person stops at once. */

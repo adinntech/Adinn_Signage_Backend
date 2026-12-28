@@ -341,6 +341,23 @@ describe('in-house travel: Force End, review and financial isolation', () => {
     expect(await money()).toBe(before); // verification / correction changed no suspense, bill or return
     expect(await RecceBill.countDocuments({})).toBe(0);
   });
+
+  it('Phase 9: a different approved distance needs a reason; odometer, approved and GPS figures are stored side by side; money unchanged', async () => {
+    const { id } = await readyClaim([10, 20]);
+    const d0 = (await api().get(`/api/v1/cost/petrol-claims/${id}`).set(as('OPS'))).body.data;
+    expect(d0.gpsDistance).toMatchObject({ distanceVersion: 2 });
+    expect(typeof d0.gpsDistance.rawGpsM).toBe('number');
+    const bad = await api().post(`/api/v1/cost/petrol-claims/${id}/verify`).set(as('OPS')).send({ expectedRev: d0.rev, approvedDistanceKm: 8 });
+    expect(bad.body.error.code).toBe('DISTANCE_REASON_REQUIRED');
+    expect((await api().post(`/api/v1/cost/petrol-claims/${id}/verify`).set(as('OPS')).send({ expectedRev: d0.rev, approvedDistanceKm: 8.123, distanceReason: 'x' })).status).toBe(422);
+    const ok = await api().post(`/api/v1/cost/petrol-claims/${id}/verify`).set(as('OPS')).send({ expectedRev: d0.rev, approvedDistanceKm: 8, distanceReason: 'Two km was a personal detour' });
+    expect(ok.status).toBe(200);
+    const d1 = (await api().get(`/api/v1/cost/petrol-claims/${id}`).set(as('OPS'))).body.data;
+    expect(d1.review.distance).toMatchObject({ odometerKm: 10, approvedKm: 8, reason: 'Two km was a personal detour' });
+    expect(d1.review.distance.gps).toMatchObject({ distanceVersion: 2 });
+    expect(d1.review.verifiedAmount).toBe(35); // the amount follows `amount`, not the distance (billing unchanged)
+    expect(d1.journeys[0]).toMatchObject({ distanceKm: 10 }); // evidence untouched
+  });
 });
 
 describe('in-house travel: two-option selector (Start with Bike / Start without Bike)', () => {
@@ -440,5 +457,28 @@ describe('in-house travel: two-option selector (Start with Bike / Start without 
     const d = await api().get(`/api/v1/recce/shops/${p.ids[0]}`).set(as('EXEC'));
     expect(d.body.data).toMatchObject({ lat: 9.9, lng: 78.1, geoQuality: 'ADDRESS' });
     expect((await api().get(`/api/v1/recce/shops/${p.ids[0]}`).set(as('EXEC2'))).status).toBe(404);
+  });
+  it('a travel Start passes the app tracking config version (v3 only when the app runs it); older apps keep v1', async () => {
+    const env = (await import('../src/config/env')).env as unknown as { TRACKING_CAPTURE_MODE: string; TRACKING_CONFIG_VERSION: string };
+    const before = { mode: env.TRACKING_CAPTURE_MODE, version: env.TRACKING_CONFIG_VERSION };
+    const { ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
+    try {
+      env.TRACKING_CAPTURE_MODE = 'MOTION';
+      env.TRACKING_CONFIG_VERSION = '3';
+      const a = await makeProject(1, 'EXEC2');
+      const s = await post('EXEC2', `${T(a.projectId)}/start`, { idempotencyKey: k(), mode: 'PUBLIC_TRANSPORT', gps: GPS, trackingConfigVersion: 3 }, false);
+      expect(s.status).toBe(200);
+      expect((await ProjectWorkSession.findOne({ project: a.projectId }).lean())?.trackingConfigVersion).toBe(3);
+      expect((await endT('EXEC2', a.projectId)).status).toBe(200);
+      const b = await makeProject(1, 'EXEC2');
+      expect((await startT('EXEC2', b.projectId, 'PUBLIC_TRANSPORT')).status).toBe(200);
+      expect((await ProjectWorkSession.findOne({ project: b.projectId }).lean())?.trackingConfigVersion ?? null).toBeNull();
+      expect((await endT('EXEC2', b.projectId)).status).toBe(200);
+      const c = await makeProject(1, 'EXEC2');
+      expect((await post('EXEC2', `${T(c.projectId)}/start`, { idempotencyKey: k(), mode: 'PUBLIC_TRANSPORT', gps: GPS, trackingConfigVersion: 0 }, false)).status).toBe(422);
+    } finally {
+      env.TRACKING_CAPTURE_MODE = before.mode;
+      env.TRACKING_CONFIG_VERSION = before.version;
+    }
   });
 });
