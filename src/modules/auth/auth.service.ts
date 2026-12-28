@@ -7,6 +7,7 @@ import { User, toPublicUser, type UserDoc } from '../users/user.model';
 import { RefreshToken } from './refreshToken.model';
 import { Vendor } from '../vendors/vendor.model';
 import { sendAuthMail } from './authMail';
+import { assertBomIdentityFree, isBomRole } from '../bom-link/bomLink.account';
 import { mpinRule, passwordRule } from '../../common/validators/credentials';
 import { LOGIN_ROLE_GROUPS, ROLE_HOME, ROLE_PLATFORMS, permissionsFor, type LoginRoleKey, type Platform, type Role } from '../roles/roles';
 
@@ -183,10 +184,13 @@ export interface RegisterInput {
  */
 /** The first super admin may register themselves; after that admin accounts are created by an existing admin. */
 export const adminRegistrationOpen = async () => (await User.countDocuments({ role: 'SUPER_ADMIN', isActive: true, deletedAt: null })) === 0;
-/** Operation Head and CMD may self-register only until the first account of that role exists; more are added by an admin. */
-export const ONE_TIME_ROLES = ['OPERATION_HEAD', 'CMD'] as const;
+/**
+ * Operation Head, CMD and BOM Admin may self-register only until the first account of that role exists; more are added by an
+ * admin. Accounts with a made-up email (the demo BOM logins) do not count: nobody can reset them by mail.
+ */
+export const ONE_TIME_ROLES = ['OPERATION_HEAD', 'CMD', 'BOM_ADMIN'] as const;
 const isOneTime = (r: string): r is (typeof ONE_TIME_ROLES)[number] => (ONE_TIME_ROLES as readonly string[]).includes(r);
-export const roleRegistrationOpen = async (role: (typeof ONE_TIME_ROLES)[number]) => (await User.countDocuments({ role, deletedAt: null })) === 0;
+export const roleRegistrationOpen = async (role: (typeof ONE_TIME_ROLES)[number]) => (await User.countDocuments({ role, deletedAt: null, emailIsPlaceholder: { $ne: true } })) === 0;
 
 export async function register(input: RegisterInput, meta: ClientMeta) {
   if (input.role === 'SUPER_ADMIN' && !(await adminRegistrationOpen())) {
@@ -203,6 +207,7 @@ export async function register(input: RegisterInput, meta: ClientMeta) {
     const field = clash.email === input.email ? 'email' : clash.employeeId === input.employeeId ? 'employee ID' : 'phone number';
     throw AppError.conflict(`An account with this ${field} already exists`);
   }
+  if (isBomRole(input.role)) await assertBomIdentityFree(input.email, input.employeeId);
   const user = await User.create({
     name: input.name,
     email: input.email,

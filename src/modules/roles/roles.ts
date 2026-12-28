@@ -143,7 +143,7 @@ export const ROLE_PLATFORMS: Record<Role, readonly Platform[]> = {
 // Roles a person may pick when self-registering, per app. Management/coordinator accounts are created by an admin.
 // SUPER_ADMIN is only accepted while no active super admin exists (first-run bootstrap); see auth.service register().
 export const SELF_REGISTER_ROLES: Record<Platform, readonly Role[]> = {
-  web: ['BD', 'CLIENT_SERVICING', 'OPERATIONS', 'SUPER_ADMIN', 'OPERATION_HEAD', 'CMD'],
+  web: ['BD', 'CLIENT_SERVICING', 'OPERATIONS', 'SUPER_ADMIN', 'OPERATION_HEAD', 'CMD', 'BOM_ADMIN', 'BOM_OPERATIONS', 'BOM_INVENTORY'],
   // Vendors are onboarded through the vendor master (vendor logins), never by self-registration.
   mobile: ['RECCE_EXECUTIVE'],
 };
