@@ -45,19 +45,25 @@ const expiry = (now: Date) => new Date(+now + CACHE_DAYS * 24 * 3600_000);
 const sha = (v: string) => crypto.createHash('sha256').update(v).digest('hex');
 
 type Mode = 'OFF' | 'GOOGLE' | 'MOCK';
-const roadsKey = () => env.GOOGLE_ROADS_API_KEY || env.GOOGLE_MAPS_API_KEY;
+// Actual Roads matching uses ONLY the dedicated Roads key (no GOOGLE_MAPS_API_KEY fallback). Empty = CONFIGURATION_REQUIRED, no request.
+const roadsKey = () => env.GOOGLE_ROADS_API_KEY;
 const routesKey = () => env.GOOGLE_ROUTES_API_KEY || env.GOOGLE_MAPS_API_KEY;
 
 /** Configuration status for the screen (names only, never a key value). */
 export function verifyConfig() {
-  const one = (mode: Mode, hasKey: boolean, keyName: string, api: string, budget: number) => ({
+  // dedicated = true: only keyName is accepted, so the setup text offers no GOOGLE_MAPS_API_KEY alternative.
+  const one = (mode: Mode, hasKey: boolean, keyName: string, api: string, budget: number, dedicated = false) => ({
     mode,
     status: mode === 'OFF' ? 'DISABLED' : mode === 'MOCK' ? 'MOCK' : hasKey ? 'READY' : 'CONFIGURATION_REQUIRED',
     dailyRequests: budget,
-    setup: mode === 'GOOGLE' && !hasKey ? `Set ${keyName} (or GOOGLE_MAPS_API_KEY) on the server with the ${api} enabled, billing on and the key restricted to that API and the server.` : null,
+    setup: mode === 'GOOGLE' && !hasKey
+      ? dedicated
+        ? `Set the dedicated ${keyName} on the server with the ${api} enabled, billing on and the key restricted to that API and the server. GOOGLE_MAPS_API_KEY is not used for the ${api}.`
+        : `Set ${keyName} (or GOOGLE_MAPS_API_KEY) on the server with the ${api} enabled, billing on and the key restricted to that API and the server.`
+      : null,
   });
   return {
-    roads: one(env.GOOGLE_ROADS_MATCH as Mode, !!roadsKey(), 'GOOGLE_ROADS_API_KEY', 'Roads API', env.GOOGLE_ROADS_DAILY_REQUESTS),
+    roads: one(env.GOOGLE_ROADS_MATCH as Mode, !!roadsKey(), 'GOOGLE_ROADS_API_KEY', 'Roads API', env.GOOGLE_ROADS_DAILY_REQUESTS, true),
     estimate: one(env.GOOGLE_ROUTES_ESTIMATE as Mode, !!routesKey(), 'GOOGLE_ROUTES_API_KEY', 'Routes API', env.GOOGLE_ROUTES_ESTIMATE_DAILY_REQUESTS),
     attribution: 'Google Maps',
     cacheDays: CACHE_DAYS,

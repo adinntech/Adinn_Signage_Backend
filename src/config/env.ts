@@ -67,7 +67,8 @@ const schema = z
      * and needs business approval + the API enabled on the server-side key. MOCK = deterministic local geometry (refused in production).
      *  GOOGLE_ROADS_MATCH: Roads API snapToRoads (Actual GPS Road-Matched Route), interpolate=true, <= 100 points per request.
      *  GOOGLE_ROUTES_ESTIMATE: Routes API computeRoutes (Estimated Road Route, DRIVE) from Start through the chosen shops to End.
-     * Keys stay on the server: GOOGLE_ROADS_API_KEY / GOOGLE_ROUTES_API_KEY, each falling back to GOOGLE_MAPS_API_KEY when empty.
+     * Keys stay on the server. Roads matching uses ONLY GOOGLE_ROADS_API_KEY (no fallback; empty = CONFIGURATION_REQUIRED).
+     * The Routes estimate uses GOOGLE_ROUTES_API_KEY, falling back to GOOGLE_MAPS_API_KEY when empty.
      */
     GOOGLE_ROADS_MATCH: z.enum(['OFF', 'GOOGLE', 'MOCK']).default('OFF'),
     /** Automatic Roads match after every session End (road-match.auto.ts). Off by default; needs GOOGLE_ROADS_MATCH configured too. */
