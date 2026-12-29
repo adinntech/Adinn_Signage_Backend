@@ -7,6 +7,7 @@ import { User, toPublicUser, type UserDoc } from '../users/user.model';
 import { RefreshToken } from './refreshToken.model';
 import { Vendor } from '../vendors/vendor.model';
 import { sendAuthMail } from './authMail';
+import { assertBomIdentityFree, isBomRole } from '../bom-link/bomLink.account';
 import { mpinRule, passwordRule } from '../../common/validators/credentials';
 import { LOGIN_ROLE_GROUPS, ROLE_HOME, ROLE_PLATFORMS, permissionsFor, type LoginRoleKey, type Platform, type Role } from '../roles/roles';
 
@@ -183,10 +184,13 @@ export interface RegisterInput {
  */
 /** The first super admin may register themselves; after that admin accounts are created by an existing admin. */
 export const adminRegistrationOpen = async () => (await User.countDocuments({ role: 'SUPER_ADMIN', isActive: true, deletedAt: null })) === 0;
-/** Operation Head and CMD may self-register only until the first account of that role exists; more are added by an admin. */
-export const ONE_TIME_ROLES = ['OPERATION_HEAD', 'CMD'] as const;
+/**
+ * Operation Head, CMD and BOM Admin may self-register only until the first account of that role exists; more are added by an
+ * admin. Accounts with a made-up email (the demo BOM logins) do not count: nobody can reset them by mail.
+ */
+export const ONE_TIME_ROLES = ['OPERATION_HEAD', 'CMD', 'BOM_ADMIN'] as const;
 const isOneTime = (r: string): r is (typeof ONE_TIME_ROLES)[number] => (ONE_TIME_ROLES as readonly string[]).includes(r);
-export const roleRegistrationOpen = async (role: (typeof ONE_TIME_ROLES)[number]) => (await User.countDocuments({ role, deletedAt: null })) === 0;
+export const roleRegistrationOpen = async (role: (typeof ONE_TIME_ROLES)[number]) => (await User.countDocuments({ role, deletedAt: null, emailIsPlaceholder: { $ne: true } })) === 0;
 
 export async function register(input: RegisterInput, meta: ClientMeta) {
   if (input.role === 'SUPER_ADMIN' && !(await adminRegistrationOpen())) {
@@ -203,6 +207,7 @@ export async function register(input: RegisterInput, meta: ClientMeta) {
     const field = clash.email === input.email ? 'email' : clash.employeeId === input.employeeId ? 'employee ID' : 'phone number';
     throw AppError.conflict(`An account with this ${field} already exists`);
   }
+  if (isBomRole(input.role)) await assertBomIdentityFree(input.email, input.employeeId);
   const user = await User.create({
     name: input.name,
     email: input.email,
@@ -310,16 +315,24 @@ export async function logout(token?: string) {
   const stored = await RefreshToken.findOne({ tokenHash: sha256(token) });
   // A field person with a running project session cannot sign out normally (the token is left valid when refused).
   // Security revocation, expiry and suspension do not go through here.
-  if (stored && !stored.revokedAt && stored.expiresAt > new Date()) {
+  const valid = !!stored && !stored.revokedAt && stored.expiresAt > new Date();
+  const u = stored ? await User.findById(stored.user).select('role').lean() : null;
+  const field = !!u && (u.role === 'VENDOR' || u.role === 'RECCE_EXECUTIVE');
+  if (valid && field) {
     const { assertNoActiveSessions } = await import('../project-lifecycle/tracking.service.js');
-    const u = await User.findById(stored.user).select('role').lean();
-    if (u && (u.role === 'VENDOR' || u.role === 'RECCE_EXECUTIVE')) await assertNoActiveSessions(String(stored.user));
+    await assertNoActiveSessions(String(stored!.user));
   }
   if (stored) {
     await RefreshToken.updateMany({ family: stored.family, revokedAt: null }, { revokedAt: new Date() });
-    // The Android background tracking permission ends with the sign out too.
-    const { revokeUserGrants } = await import('../project-lifecycle/tracking.grant.js');
-    await revokeUserGrants(String(stored.user));
+    // The Android background tracking permission ends with the sign out too. A logout with an already revoked / expired refresh token
+    // (e.g. right after an MPIN change, which revokes every refresh token) proves nothing and skips the session guard, so it must not
+    // cut the upload permission of a project session that is still running: the phone would keep capturing with nothing to upload.
+    const { activeSessionsOf } = await import('../project-lifecycle/tracking.service.js');
+    const keepGrants = !valid && field && (await activeSessionsOf(String(stored.user))).length > 0;
+    if (!keepGrants) {
+      const { revokeUserGrants } = await import('../project-lifecycle/tracking.grant.js');
+      await revokeUserGrants(String(stored.user));
+    }
   }
 }
 

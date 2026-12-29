@@ -11,6 +11,8 @@ import { exportZohoVendors, listZohoVendors, zohoExportQuery, zohoVendorListQuer
 import { exportVendors, importVendors, vendorTemplate } from './vendor.excel';
 import { discardRegistrationDraft, registrationDraftBody, registrationMailBody, registrationMailDraft, saveRegistrationDraft, sendRegistrationMail } from './vendor.mail.service';
 import * as svc from './vendor.service';
+import { bankBody } from '../../common/validators/bank';
+import { saveVendorBank } from './vendorBank.service';
 import { lookupPincode, pincodeParam } from './pincode.service';
 import { addVendorSkill, changeRateApprovalStatus, listVendorSkills, priceHistoryOfZohoVendor, setZohoVendorPrice } from './vendorPrice.service';
 import { companyRates } from './vendorRateApproval.service';
@@ -71,6 +73,8 @@ vendorRouter.get('/zoho-directory/status', ...read, asyncHandler(async (req, res
 // Vendor price management: price per shop of one Zoho vendor (typed in the list).
 const zohoContactParam = z.object({ contactId: z.string().regex(/^\d{10,25}$/, 'Invalid Zoho contact id') });
 vendorRouter.put('/zoho-directory/:contactId/price', ...write, asyncHandler(async (req, res) => ok(res, await setZohoVendorPrice(zohoContactParam.parse(req.params).contactId, svc.priceBody.parse(req.body), actorOf(req)))));
+// Account details of a vendor with a cost (same fields as the in-house people).
+vendorRouter.put('/zoho-directory/:contactId/bank', ...write, asyncHandler(async (req, res) => ok(res, await saveVendorBank(zohoContactParam.parse(req.params).contactId, bankBody.parse(req.body), actorOf(req)))));
 vendorRouter.get('/zoho-directory/:contactId/price-history', ...read, asyncHandler(async (req, res) => ok(res, await priceHistoryOfZohoVendor(zohoContactParam.parse(req.params).contactId))));
 vendorRouter.get('/zoho-directory/:contactId/details', ...write, asyncHandler(async (req, res) => ok(res, await zohoVendorDetails(z.object({ contactId: z.string().regex(/^\d{10,25}$/, 'Invalid Zoho contact id') }).parse(req.params).contactId))));
 // Fill the registration form from a Zoho Books vendor number (e.g. 12543). Must stay above '/:id'.

@@ -69,6 +69,8 @@ const sessionSchema = new Schema(
      * timeline). Null (every older session) = version 1: its timeline keeps STATIONARY_RADIUS_M and is never re-computed with 25 m.
      */
     trackingConfigVersion: { type: Number, default: null },
+    /** Phase 6 (additive): the numbers of that version, frozen at Start (null on older sessions = read from the version). */
+    trackingConfig: { type: Schema.Types.Mixed, default: null },
     endedAt: { type: Date, default: null },
     endedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     endKind: { type: String, enum: ['END', 'COMPLETE_END', 'FORCE_END', 'AUTO_END', null], default: null },
@@ -129,6 +131,22 @@ const sessionSchema = new Schema(
            * above is what the phone itself reported; this one is what the server handed out (INTERVAL phones report nothing).
            */
           grantCaptureMode: String,
+          /**
+           * Tracking state (GPS tracking enhancement, additive). Derived by the server from the timestamps below and kept here for filters /
+           * alerts only; every read API derives it again (`tracking-state.ts`). Never a lifecycle state: a session ends only through End.
+           */
+          state: { type: String, enum: ['ACTIVE', 'ACTIVE_MOVING', 'STATIONARY_ACTIVE', 'GPS_WEAK', 'LOCATION_BLOCKED', 'INTERRUPTED', 'RECOVERY_REQUIRED', null], default: null },
+          stateReason: { type: String, default: null },
+          stateAt: { type: Date, default: null },
+          /** Accuracy (m) of the newest stored fix (with `lastFixAt`). */
+          lastGpsAccuracyM: { type: Number, default: null },
+          /** Heartbeat v3: newest reading of ANY accuracy the phone received (time + accuracy only; a poor reading is never a point). */
+          lastReadingAt: { type: Date, default: null },
+          lastReadingAccuracyM: { type: Number, default: null },
+          /** Upload stream as the phone last reported it: pending records still on the phone, highest sequence used, stream id. */
+          sync: { type: new Schema({ pending: Number, highestSeq: Number, streamId: String, reportedAt: Date }, { _id: false }), default: undefined },
+          /** The phone found its tracking service stopped by the system / user and asks the person to resume or End (never silent). */
+          recovery: { type: new Schema({ required: Boolean, reason: String, at: Date, resolvedAt: Date }, { _id: false }), default: undefined },
         },
         { _id: false },
       ),
@@ -139,6 +157,15 @@ const sessionSchema = new Schema(
     autoEnd: { type: new Schema({ reason: String, businessDate: String, executionId: String, late: Boolean }, { _id: false }), default: undefined },
     /** What the person had when the session closed (server counted). */
     endSummary: { type: Schema.Types.Mixed, default: null },
+    /** Where the End came from (additive): ONLINE = End request at the time; OFFLINE = End recorded on the phone without internet and synced later; SERVER = Force / Auto End. */
+    endSource: { type: String, enum: ['ONLINE', 'OFFLINE', 'SERVER', null], default: null },
+    endRequestSource: { type: String, enum: ['NORMAL_END', 'END_LOGOUT', null], default: null },
+    /**
+     * Offline End as the phone recorded it (additive). `at` = when the person pressed End on the phone (GPS collection stopped then),
+     * `receivedAt` = when the server got it, `result` = APPLIED (it closed this session) | SUPERSEDED (the server had already ended it, e.g.
+     * the 9:30 PM automatic End or a Force End: the server End stays, this record is kept as evidence) | COMPLETE_DOWNGRADED.
+     */
+    offlineEnd: { type: new Schema({ at: Date, receivedAt: Date, result: String, requestedKind: String, idempotencyKey: String }, { _id: false }), default: undefined },
   },
   { timestamps: { createdAt: true, updatedAt: false } },
 );
@@ -171,7 +198,7 @@ export const UploadIntent = model('UploadIntent', intentSchema);
 export const FIX_SOURCES = ['START', 'PERIODIC', 'END', 'ON_DEMAND'] as const;
 /** Optional phone-reported motion state of a periodic reading (informational; never changes how the reading is used). */
 export const MOTION_STATES = ['INITIALIZING', 'MOVING', 'STATIONARY_CANDIDATE', 'STATIONARY', 'UNKNOWN'] as const;
-export const FAULT_REASONS = ['GPS_DISABLED', 'PERMISSION_DENIED', 'TIMEOUT', 'POOR_ACCURACY', 'SERVICE_INTERRUPTED', 'UNKNOWN'] as const;
+export const FAULT_REASONS = ['GPS_DISABLED', 'PERMISSION_DENIED', 'TIMEOUT', 'POOR_ACCURACY', 'SERVICE_INTERRUPTED', 'UNKNOWN', 'RECOVERY_REQUIRED', 'RECOVERY_RESUMED', 'LOCATION_APPROXIMATE'] as const;
 
 /**
  * One physical GPS reading of a person's phone. Stored once; `sessions` = the person's work sessions it belongs to, decided by the
@@ -218,6 +245,11 @@ const fixSchema = new Schema(
     via: { type: String, enum: ['APP', 'NATIVE', null], default: null },
     /** ON_DEMAND only: the Operations request this reading answers. Never counted as a periodic fix. */
     captureRequest: { type: Schema.Types.ObjectId, default: null },
+    /** Upload stream of the phone (encrypted local queue, additive): per-install stream id + monotonic sequence. Null = older app. */
+    streamId: { type: String, default: null },
+    seq: { type: Number, default: null },
+    /** Tracking config version of the phone's capture engine for this reading (null = not reported). */
+    configVersion: { type: Number, default: null },
   },
   { timestamps: false },
 );
@@ -244,6 +276,12 @@ const heartbeatSchema = new Schema(
     motionState: { type: String, default: null },
     /** Newest usable GPS reading the phone had when it sent this heartbeat (time only). Undefined = older phone (field not sent). */
     gpsAt: { type: Date, default: undefined },
+    /** Heartbeat v3 (additive): newest reading of any accuracy (time + accuracy, never a coordinate), phone queue size, stream position. */
+    lastReadingAt: { type: Date, default: undefined },
+    lastReadingAccuracyM: { type: Number, default: undefined },
+    pending: { type: Number, default: undefined },
+    streamId: { type: String, default: undefined },
+    seq: { type: Number, default: undefined },
     sessions: { type: [Schema.Types.ObjectId], default: [] },
     projects: { type: [Schema.Types.ObjectId], default: [] },
     expireAt: { type: Date, default: () => new Date(Date.now() + 30 * 24 * 3600_000) },

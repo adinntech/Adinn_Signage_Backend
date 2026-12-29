@@ -126,6 +126,8 @@ const travelRecordSchema = new Schema(
       verifiedAmountPaise: Number,
       /** Engine estimate read at verification time (read only copy for history). */
       engineSnapshot: { amountPaise: Number, source: String, versionNo: Number },
+      /** Phase 9 (additive): odometer vs Ops-approved distance, reason and the GPS distance snapshot at verification (never money). */
+      distance: { type: Schema.Types.Mixed, default: undefined },
       correctionJourney: { type: Schema.Types.ObjectId },
       correctionSide: { type: String, enum: ['START', 'END', 'BOTH', null], default: null },
     },

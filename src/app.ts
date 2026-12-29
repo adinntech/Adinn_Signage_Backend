@@ -26,6 +26,7 @@ import { projectLifecycleRouter } from './modules/project-lifecycle/lifecycle.ro
 import { expenseRouter } from './modules/expenses/expense.routes';
 import { recceCostRouter } from './modules/recce-cost/recceCost.routes';
 import { vendorRouter } from './modules/vendors/vendor.routes';
+import { bankScanRouter } from './modules/bank/bankScan.routes';
 import { vendorJobsRouter } from './modules/vendor-jobs/vendorJobs.routes';
 import { bomLinkRouter } from './modules/bom-link/bomLink.routes';
 import { recceFieldRouter, recceReviewRouter } from './modules/recce-review/recceReview.routes';
@@ -95,6 +96,7 @@ export function createApp() {
   app.use('/api/v1', inhouseApprovalRouter);
   app.use('/api/v1', suspenseRouter);
   app.use('/api/v1', inhouseAllowanceRouter);
+  app.use('/api/v1', bankScanRouter);
   app.use('/api/v1', recceBillRouter);
   app.use('/api/v1', recceReturnRouter);
   app.use('/api/v1', travelRouter);

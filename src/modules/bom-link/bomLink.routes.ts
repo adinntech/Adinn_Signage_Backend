@@ -25,7 +25,7 @@ bomLinkRouter.use(authenticate);
 
 bomLinkRouter.post('/launch', asyncHandler(async (req, res) => {
   if (!req.auth) throw AppError.unauthorized();
-  ok(res, { url: s.launchUrl(req.auth.role, req.auth.sub) });
+  ok(res, { url: await s.launchUrl(req.auth.role, req.auth.sub) });
 }));
 
 const senders = requireRole('OPERATIONS', 'RECCE_COORDINATOR', 'CLIENT_SERVICING', 'SUPER_ADMIN');

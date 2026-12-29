@@ -3,6 +3,7 @@ import { AppError } from '../../common/errors';
 import type { Actor } from '../../common/query';
 import { clientApprovedBoards, INCH } from '../recce-review/recceReview.client';
 import { User } from '../users/user.model';
+import { ensureBomAccount } from './bomLink.account';
 import { BomBridgeSend } from './bomLink.model';
 import { catalogLookup, mediaBom, type CatalogLookup } from './bomLink.media';
 import { signSsoToken } from './bomLink.token';
@@ -14,9 +15,10 @@ export function requireBom() {
 }
 
 /** Address the BOM Studio web app opens on; the token travels in the fragment, so it never reaches a server log. */
-export function launchUrl(role: string, userId: string): string {
+export async function launchUrl(role: string, userId: string): Promise<string> {
   requireBom();
   if (!BOM_ROLES.includes(role)) throw AppError.forbidden('Only BOM logins open BOM Studio');
+  await ensureBomAccount(userId);
   return `${env.bomWebUrl}/sso#token=${encodeURIComponent(signSsoToken(userId))}`;
 }
 
@@ -42,6 +44,7 @@ const bomMessage = (d: unknown) => (d as { error?: { message?: string } } | null
 async function operationsSession(): Promise<string> {
   const ops = await User.findOne({ role: 'BOM_OPERATIONS', isActive: true, deletedAt: null }).sort({ createdAt: 1 }).select('_id');
   if (!ops) throw new AppError(409, 'NO_BOM_OPERATIONS', 'There is no active BOM Operations login to receive the boards.');
+  await ensureBomAccount(String(ops._id));
   const r = await bomCall<{ token?: string }>('/api/auth/sso', { method: 'POST', body: { token: signSsoToken(String(ops._id)) } });
   if (r.status !== 200 || !r.data.token) throw new AppError(502, 'BOM_SIGNIN_FAILED', `BOM Studio did not accept the CRM sign-in: ${bomMessage(r.data)}`);
   return r.data.token;

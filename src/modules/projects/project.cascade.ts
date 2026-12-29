@@ -17,6 +17,7 @@ import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
 import { RoadRouteRequest } from '../project-lifecycle/road-route.model';
 import { RoadSegmentOutcome } from '../project-lifecycle/road-route.outcome.model';
+import { EstimatedRoute, RoadMatch, RouteGapReview, StationaryCheckpoint, StationaryObservation, StationarySummary, TrackingStream } from '../project-lifecycle/tracking-evidence.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert, CaptureRequest } from '../project-lifecycle/lifecycle.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
 import { SurveyArea } from './surveyArea.model';
@@ -57,6 +58,9 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'Capture requests', model: CaptureRequest, field: 'project' },
   { name: 'Road route requests', model: RoadRouteRequest, field: 'project' },
   { name: 'Road route pair outcomes', model: RoadSegmentOutcome, field: 'project' },
+  { name: 'Route gap reviews', model: RouteGapReview, field: 'project' },
+  { name: 'Road-matched routes (Google Roads, 30-day cache)', model: RoadMatch, field: 'project' },
+  { name: 'Estimated routes (Google Routes, 30-day cache)', model: EstimatedRoute, field: 'project' },
   { name: 'Shop interaction events', model: ShopInteraction, field: 'project' },
   { name: 'Recce trip claims', model: RecceTrip, field: 'project' },
   { name: 'Vendor recce costs', model: VendorRecceCost, field: 'project' },
@@ -130,9 +134,26 @@ export async function sweepOrphanRecords(apply: boolean): Promise<Record<string,
 export async function detachProjectFixes(id: Types.ObjectId) {
   const sessionIds = (await ProjectWorkSession.find({ project: id }).select('_id').lean()).map((s) => s._id);
   const touched = (await LocationFix.find({ $or: [{ projects: id }, { sessions: { $in: sessionIds } }] }).select('_id').lean()).map((d) => d._id);
-  if (!touched.length) return { 'GPS fixes removed': 0, 'GPS fixes kept for other projects': 0 };
+  if (!touched.length) return { 'GPS fixes removed': 0, 'GPS fixes kept for other projects': 0, ...(await detachProjectSummaries(id, sessionIds)) };
   // `otherDeviceSessions` (device binding: another phone's raw reading) is cleaned the same way; such a fix never had a session, so it goes.
   await LocationFix.updateMany({ _id: { $in: touched } }, { $pull: { projects: id, sessions: { $in: sessionIds }, otherDeviceSessions: { $in: sessionIds } } });
   const gone = (await LocationFix.deleteMany({ _id: { $in: touched }, sessions: { $size: 0 } })).deletedCount ?? 0;
-  return { 'GPS fixes removed': gone, 'GPS fixes kept for other projects': touched.length - gone };
+  const summaries = await detachProjectSummaries(id, sessionIds);
+  return { 'GPS fixes removed': gone, 'GPS fixes kept for other projects': touched.length - gone, ...summaries };
+}
+
+/** Stationary summaries and upload-stream counters are shared the same way as fixes (sessions of several projects). */
+async function detachProjectSummaries(id: Types.ObjectId, sessionIds: Types.ObjectId[]) {
+  const touched = (await StationarySummary.find({ $or: [{ projects: id }, { sessions: { $in: sessionIds } }] }).select('_id').lean()).map((d) => d._id);
+  if (touched.length) await StationarySummary.updateMany({ _id: { $in: touched } }, { $pull: { projects: id, sessions: { $in: sessionIds } } });
+  const removed = touched.length ? (await StationarySummary.deleteMany({ _id: { $in: touched }, sessions: { $size: 0 } })).deletedCount ?? 0 : 0;
+  // Checkpoints and raw readings of the deleted project's sessions go the same way (a record another project still uses is kept).
+  const link = { $or: [{ projects: id }, { sessions: { $in: sessionIds } }] };
+  const cut = { $pull: { projects: id, sessions: { $in: sessionIds } } };
+  const cps = (await StationaryCheckpoint.find(link).select('_id').lean()).map((d) => d._id);
+  if (cps.length) { await StationaryCheckpoint.updateMany({ _id: { $in: cps } }, cut); await StationaryCheckpoint.deleteMany({ _id: { $in: cps }, sessions: { $size: 0 } }); }
+  const obs = (await StationaryObservation.find(link).select('_id').lean()).map((d) => d._id);
+  if (obs.length) { await StationaryObservation.updateMany({ _id: { $in: obs } }, cut); await StationaryObservation.deleteMany({ _id: { $in: obs }, sessions: { $size: 0 } }); }
+  if (sessionIds.length) await TrackingStream.updateMany({ sessions: { $in: sessionIds } }, { $pull: { sessions: { $in: sessionIds } } });
+  return { 'Stationary summaries removed': removed };
 }
