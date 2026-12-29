@@ -17,6 +17,7 @@ import { BikeJourney, TravelRecord } from '../travel/travel.model';
 import { ShopContact, ShopContactAttempt } from '../shop-contact/shopContact.model';
 import { RoadRouteRequest } from '../project-lifecycle/road-route.model';
 import { RoadSegmentOutcome } from '../project-lifecycle/road-route.outcome.model';
+import { EstimatedRouteSegment } from '../project-lifecycle/estimated-route.model';
 import { EstimatedRoute, RoadMatch, RouteGapReview, StationaryCheckpoint, StationaryObservation, StationarySummary, TrackingStream } from '../project-lifecycle/tracking-evidence.model';
 import { LocationFix, ProjectLifecycle, ProjectWorkSession, ShopInteraction, UploadIntent, TrackingAlert, CaptureRequest } from '../project-lifecycle/lifecycle.model';
 import { RecceTrip, VendorRecceCost } from '../recce-cost/recceCost.model';
@@ -58,6 +59,7 @@ export const PROJECT_OWNED: { name: string; model: Model<any>; field: string }[]
   { name: 'Capture requests', model: CaptureRequest, field: 'project' },
   { name: 'Road route requests', model: RoadRouteRequest, field: 'project' },
   { name: 'Road route pair outcomes', model: RoadSegmentOutcome, field: 'project' },
+  { name: 'Saved estimated road routes (Google Routes lat/lng, 30-day cache)', model: EstimatedRouteSegment, field: 'project' },
   { name: 'Route gap reviews', model: RouteGapReview, field: 'project' },
   { name: 'Road-matched routes (Google Roads, 30-day cache)', model: RoadMatch, field: 'project' },
   { name: 'Estimated routes (Google Routes, 30-day cache)', model: EstimatedRoute, field: 'project' },
