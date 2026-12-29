@@ -157,6 +157,7 @@ async function readBoxes(q: { subject?: string; ids?: string[]; where?: 'subject
             // An HTML-only reply is turned into text with its quoted history already removed.
             text: mail.text?.trim() ? mail.text : typeof mail.html === 'string' ? htmlToText(mail.html) : '',
             ...(mail.date ? { receivedAt: mail.date } : {}),
+            ...(mail.inReplyTo ? { inReplyTo: String(mail.inReplyTo) } : {}),
           });
           result.outcomes[outcome] = (result.outcomes[outcome] ?? 0) + 1;
           // Read for good (saved, confirmed, a repeat, or not ours): not downloaded again in this run.

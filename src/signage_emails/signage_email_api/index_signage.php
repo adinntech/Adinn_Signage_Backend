@@ -47,7 +47,7 @@ try{
   respond(200,['status'=>'success','message'=>'Piece stored','index'=>$idx]);
  }
  $type=clean($data['mailtype']??'');
- $templates=['combined'=>'signage_client_&_project_code_requests.php','client'=>'signage_client_code_request.php','project'=>'signage_project_code_request.php','vendor'=>'signage_vendor_registration_request.php','rateapproval'=>'signage_vendor_rate_approval.php','allowance'=>'signage_inhouse_allowance_request.php','allowance_balance'=>'signage_inhouse_balance_request.php','vendor_payment'=>'signage_vendor_payment_request.php','forgot_mpin'=>'signage_forgot_credential.php','forgot_password'=>'signage_forgot_credential.php'];
+ $templates=['combined'=>'signage_client_&_project_code_requests.php','client'=>'signage_client_code_request.php','project'=>'signage_project_code_request.php','vendor'=>'signage_vendor_registration_request.php','rateapproval'=>'signage_vendor_rate_approval.php','allowance'=>'signage_inhouse_allowance_request.php','allowance_balance'=>'signage_inhouse_balance_request.php','allowance_reply'=>'signage_inhouse_release_reply.php','vendor_payment'=>'signage_vendor_payment_request.php','forgot_mpin'=>'signage_forgot_credential.php','forgot_password'=>'signage_forgot_credential.php'];
  if(!isset($templates[$type]))throw new InvalidArgumentException('Invalid mailtype');
  $isAuth=in_array($type,['forgot_mpin','forgot_password'],true);
  $to=emails($data['toEmail']??[]);$cc=emails($data['ccEmail']??[]);$bcc=emails($data['bccEmail']??[]);
@@ -67,6 +67,7 @@ try{
  $vendor=is_array($data['vendor']??null)?$data['vendor']:[];
  if($type==='vendor'&&clean($vendor['vendorName']??'')==='')throw new InvalidArgumentException('vendor.vendorName required');
  if($type==='allowance_balance'&&!is_array($data['settlement']??null))throw new InvalidArgumentException('settlement required');
+ if($type==='allowance_reply'&&(!is_string($data['message']??null)||trim($data['message'])===''||strlen($data['message'])>20000))throw new InvalidArgumentException('message required');
  if($type==='vendor_payment'){
   $pay=is_array($data['payment']??null)?$data['payment']:null;
   if(!$pay)throw new InvalidArgumentException('payment required');
@@ -74,7 +75,7 @@ try{
  }
  $data['bodyHtml']=safeHtml($data['bodyHtml']??'');
  $subject=clean($data['subject']??'');
-if($subject==='')$subject=$isAuth?'Your Signage Verification Code':($type==='vendor_payment'?(['advance'=>'Vendor Advance Payment Request','balance'=>'Vendor Balance Payment Request','extra'=>'Vendor Extra Amount Approval Request','recover'=>'Vendor Excess Payment Adjustment'][clean($data['payment']['kind']??'')]??'Vendor Payment Request').' - '.$requestId:($type==='allowance_balance'?(['balance'=>'Inhouse Allowance Balance Release Request','extra'=>'Inhouse Allowance Extra Amount Approval Request','recover'=>'Inhouse Allowance Excess Release Adjustment'][clean($data['settlement']['kind']??'')]??'Inhouse Allowance Balance Request').' - '.$requestId:($type==='allowance'?'Labour Food Allowance & Transport Expenses Request - '.$requestId:($type==='rateapproval'?'Vendor Rate Approval Request - '.$requestId:($type==='vendor'?'Vendor Registration Request - '.$requestId:(['combined'=>'Client and Project Code Request','client'=>'Client Code Request','project'=>'Project Code Request'][$type]??'Code Request').' - '.$requestId))))); if(!$isAuth && !preg_match('/^\s*action required\s*[-:]/i',$subject))$subject='Action Required - '.$subject;
+if($subject==='')$subject=$isAuth?'Your Signage Verification Code':($type==='vendor_payment'?(['advance'=>'Vendor Advance Payment Request','balance'=>'Vendor Balance Payment Request','extra'=>'Vendor Extra Amount Approval Request','recover'=>'Vendor Excess Payment Adjustment'][clean($data['payment']['kind']??'')]??'Vendor Payment Request').' - '.$requestId:($type==='allowance_balance'?(['balance'=>'Inhouse Allowance Balance Release Request','extra'=>'Inhouse Allowance Extra Amount Approval Request','recover'=>'Inhouse Allowance Excess Release Adjustment'][clean($data['settlement']['kind']??'')]??'Inhouse Allowance Balance Request').' - '.$requestId:($type==='allowance'?'Labour Food Allowance & Transport Expenses Request - '.$requestId:($type==='rateapproval'?'Vendor Rate Approval Request - '.$requestId:($type==='vendor'?'Vendor Registration Request - '.$requestId:(['combined'=>'Client and Project Code Request','client'=>'Client Code Request','project'=>'Project Code Request'][$type]??'Code Request').' - '.$requestId))))); if(!$isAuth && !preg_match('/^\s*(action required\s*[-:]|re\s*:)/i',$subject))$subject='Action Required - '.$subject;
  if(strlen($subject)>200||preg_match('/[\r\n]/',$subject))throw new InvalidArgumentException('Invalid subject');
  $attachments=[];
  foreach(($data['attachments']??[]) as $a){
@@ -113,6 +114,14 @@ if($subject==='')$subject=$isAuth?'Your Signage Verification Code':($type==='ven
  foreach($cc as $email)if(!in_array($email,$to,true))$mail->addCC($email);
  foreach($bcc as $email)if(!in_array($email,$to,true)&&!in_array($email,$cc,true))$mail->addBCC($email);
  if(!empty($data['replyTo'])&&filter_var($data['replyTo'],FILTER_VALIDATE_EMAIL))$mail->addReplyTo($data['replyTo']);
+ // 2026-12-28: thread headers, only when the backend sends them (it makes and saves the Message-ID).
+ $isMid=fn($v)=>is_string($v)&&preg_match('/^<[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+>$/',trim($v));
+ if($isMid($data['messageId']??null))$mail->MessageID=trim($data['messageId']);
+ if($isMid($data['inReplyTo']??null)){
+  $mail->addCustomHeader('In-Reply-To',trim($data['inReplyTo']));
+  $refs=array_values(array_filter(preg_split('/\s+/',trim((string)($data['references']??$data['inReplyTo']))),$isMid));
+  if($refs)$mail->addCustomHeader('References',implode(' ',$refs));
+ }
  foreach($attachments as $a)$mail->addStringAttachment($a['binary'],$a['filename'],'base64',$a['mime']);
  $mail->isHTML(true);$mail->Subject=$subject;$mail->Body=$body;
  $mail->AltBody=trim(html_entity_decode(strip_tags(preg_replace('/<\/(tr|p|div)>/i',"\n",$body))));

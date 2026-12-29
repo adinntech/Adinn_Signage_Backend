@@ -552,3 +552,22 @@ export function readDecision(text: string): DecisionRead {
   return done(null, null, flags.includes('QUESTION') ? 'The reply is a question, not an answer' : 'No clear decision word', flags);
 }
 export const findDecision = (text: string): Decision | 'HOLD' | null => readDecision(text).decision;
+
+// ---------- 2026-12-28: Accounts' answer to an allowance payment mail ----------
+const PAY_NO = /\b(not\s+approved|disapproved?|reject(?:ed|s)?|declined?|denied|not\s+(?:yet\s+)?(?:paid|processed|released|transferred|credited|uploaded|done|cleared)|(?:cannot|can'?t|could\s*not|couldn'?t|unable\s+to|will\s+not|won'?t)\s+(?:be\s+)?(?:\w+\s+)?(?:pay|paid|process|processed|release|transfer|approve)\w*|on\s+hold|hold|holding|returned|bounced|failed|failure|wrong\s+(?:account|a\/c|ifsc|bank|details?)|invalid\s+(?:account|a\/c|ifsc|bank|details?)|insufficient|cancel(?:led)?)\b/;
+const PAY_YES = /\b(payment\s+(?:uploaded|done|made|processed|completed|released|credited|transferred|initiated|approved)|uploaded|paid|processed|transferred|credited|released|disbursed|completed|approved(?:\s+thro(?:ugh|w)?\s+\w+(?:\s+bank)?)?|neft|rtgs|imps|utr|txn|transaction\s+(?:id|ref\w*|no)|done)\b/;
+export interface PaymentRead { status: 'PAID' | 'REJECTED' | null; matched: string | null; reason: string }
+/**
+ * "Payment Uploaded", "Approved thro axis bank", "Paid, UTR 1234" = PAID. "Rejected", "Not processed", "Wrong account", "Hold" = REJECTED.
+ * Both kinds, a question or no such word = null (a person checks it). Negatives are cut out first ("not paid" holds "paid").
+ */
+export function readPayment(text: string): PaymentRead {
+  let t = text.toLowerCase().replace(/_+/g, ' ');
+  t = t.replace(/[^.\n]*\?/g, ' ').replace(/\s+/g, ' ').trim();
+  const no = PAY_NO.exec(t)?.[0] ?? null;
+  const yes = PAY_YES.exec(t.replace(new RegExp(PAY_NO.source, 'g'), ' '))?.[0] ?? null;
+  if (no && yes) return { status: null, matched: null, reason: `Both "${yes}" and "${no}" in the reply: a person checks it` };
+  if (no) return { status: 'REJECTED', matched: no, reason: `The reply says "${no}"` };
+  if (yes) return { status: 'PAID', matched: yes, reason: `The reply says "${yes}"` };
+  return { status: null, matched: null, reason: 'No clear paid / rejected word in the reply' };
+}
