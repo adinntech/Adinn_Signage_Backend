@@ -10,6 +10,7 @@ import { Vendor } from '../vendors/vendor.model';
 import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
 import { decideRateApproval } from '../vendors/vendorPrice.service';
 import { requestKindOf } from '../mailSettings/requestIdTags';
+import { allowanceReply, allowanceReplyTo, ownAllowanceMail } from '../inhouse-allowance/inhouseAllowance.reply';
 import { extractAmounts, extractProjectCode, extractVendorId, findClientCode, findDecision, readDecision, findEstimates, freshText, requestIdsIn, rulesFromEnv, senderAllowed, snippetOf } from './replyParser';
 
 /** The saved project code of a read: only a clear one (EXTRACTED) is offered, everything else is left for a person with the reason shown. */
@@ -22,6 +23,8 @@ export interface IncomingReply {
   subject: string;
   text: string;
   receivedAt?: Date;
+  /** The Message-ID this mail answers (In-Reply-To header). */
+  inReplyTo?: string;
 }
 
 /**
@@ -43,8 +46,16 @@ export async function processReply(msg: IncomingReply): Promise<ReplyOutcome> {
   const rank: ReplyOutcome[] = ['unknown', 'duplicate', 'rejected', 'saved', 'confirmed'];
   const keep = (o: ReplyOutcome) => { if (rank.indexOf(o) > rank.indexOf(best)) best = o; };
 
+  // 2026-12-28: an answer to an allowance mail (our own Message-ID in In-Reply-To) is matched to that exact mail first.
+  // Our own release mail (sent in the CMD mail thread, so it looks like a reply) is never read as Accounts' answer.
+  if (await ownAllowanceMail(msg.messageId)) return 'duplicate';
+  if (msg.inReplyTo) {
+    const o = await allowanceReplyTo(msg.inReplyTo, msg, fresh, from, receivedAt);
+    if (o !== 'unknown') return o;
+  }
   for (const id of ids) {
     const kind = requestKindOf(id);
+    if (kind === 'allowance') { keep(await allowanceReply(id, msg, fresh, from, receivedAt)); if (best !== 'unknown') break; continue; }
     keep(kind === 'vendor' ? await vendorReply(id, msg, fresh, from, receivedAt) : kind === 'rate' ? await rateApprovalReply(id, msg, fresh, from, receivedAt) : await codeReply(id, msg, fresh, from, receivedAt));
     if (best !== 'unknown') break; // the first request ID that belongs to us is the one answered
   }

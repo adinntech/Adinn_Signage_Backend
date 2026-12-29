@@ -28,6 +28,20 @@ const text = (min: number, max: number, what: string) => z.string().trim().min(m
 export const todayIst = () => new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Kolkata', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date());
 const ymd = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use a valid date');
 
+// ---------- 2026-12-28: mail threads (Node makes the Message-ID and saves it; the mail API only sets the header) ----------
+const MAIL_DOMAIN = (env.IMAP_USER?.split('@')[1] ?? '').trim() || 'adinn.co.in';
+/** A new Message-ID: the request ID + time, on our domain. */
+const newMessageId = (requestId: string) => `<${requestId.replace(/[^A-Za-z0-9._-]/g, '')}.${Date.now().toString(36)}@${MAIL_DOMAIN}>`;
+/** The subject as the mail API delivers it (it adds "Action Required - " unless the subject starts with it or with "Re:"). */
+const deliveredSubject = (s: string) => (/^\s*(action required\s*[-:]|re\s*:)/i.test(s) ? s : `Action Required - ${s}`);
+/** The CMD approval mail of this person on this project (latest sent, with a Message-ID): a release mail replies in its thread. */
+async function cmdThreadOf(projectId: unknown, userId: unknown) {
+  const r = await InhouseAllowanceRequest.findOne({ project: projectId as never, user: userId as never, source: 'CMD_APPROVAL', status: 'SENT', messageId: { $type: 'string' } })
+    .sort({ sentAt: -1, createdAt: -1 }).select('messageId threadSubject subject requestId mailRequestId sentAt').lean();
+  if (!r?.messageId) return null;
+  return { messageId: r.messageId, subject: `Re: ${r.threadSubject ?? deliveredSubject(r.subject ?? '')}`.slice(0, 200), requestId: r.mailRequestId ?? r.requestId, sentAt: r.sentAt ?? null };
+}
+
 export const bankBody = z.object({
   name: text(2, 80, 'the name'),
   mobile: mobileRule,
@@ -270,6 +284,7 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const missingBank = people.filter((p) => !p.hasBank).map((p) => p.name);
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
   const subject = `In-house recce allowance · ${project.code}`.slice(0, 200);
+  const messageId = newMessageId(requestId);
   const shopCount = people.reduce((n, p) => n + (p.shops ?? 0), 0) || null;
   // 2026-12-21: one block per person in the mail (same person on several lines, e.g. Slot 1 + Slot 4: rows and totals added).
   const groups = [...people.reduce((m, p) => {
@@ -292,7 +307,7 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
   const later = r2(grand - firstTotal);
   const allowance = { project: projectBlock, amounts: { approvedTotal: inr(grand), firstReleaseTotal: inr(firstTotal), balanceLaterTotal: inr(later), balanceLaterTotalValue: later, persons: groups.length }, requestedBy, people: groups.map(personOf) };
   const payload = {
-    mailtype: 'allowance', source: 'CMD Approval', subject, requestId, requestDate: new Date().toISOString(),
+    mailtype: 'allowance', source: 'CMD Approval', subject, requestId, requestDate: new Date().toISOString(), messageId,
     toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
     bodyHtml: sanitizeHtml(body), allowance, attachments: [] as unknown[],
   };
@@ -300,7 +315,7 @@ export async function mailCmdApproved(projectId: string, versionNo: number, item
     requestId: people.length === 1 ? requestId : `${requestId}-${n + 1}`, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name,
     ...(p.shops != null ? { shopCount: p.shops } : {}), user: p.userId, userName: p.name, ...(p.employeeId ? { employeeId: p.employeeId } : {}),
     rows: p.rows, totalAmount: p.first, account: p.account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id,
-    source: 'CMD_APPROVAL', lineKey: p.item.key, versionNo, status,
+    source: 'CMD_APPROVAL', lineKey: p.item.key, versionNo, status, messageId, threadSubject: deliveredSubject(subject),
     ...(status === 'SENT' ? { sentAt: new Date(), idempotencyKey: cmdKey(projectId, p.item) } : { error, payload, retryKey: cmdKey(projectId, p.item) }),
   });
   const tell = (title: string, text: string) => notify({
@@ -351,7 +366,9 @@ export async function balanceReleases() {
  * mails Accounts. 2026-12-24: the whole balance is paid; approved overflow above the first release (inside the allocation) is
  * the person's own money already spent, reimbursed in it and settled against those bills.
  */
-export async function releaseBalance(id: string, actor: Actor) {
+/** 2026-12-28: the text Operations typed in the reply box (empty = the default text). */
+export const releaseBody = z.object({ message: z.string().max(5000).optional() });
+export async function releaseBalance(id: string, actor: Actor, message?: string) {
   const r = await Suspense.findById(id);
   if (!r || !r.auto || !['ISSUED', 'SETTLED'].includes(r.status)) throw AppError.notFound('That suspense is not open');
   if (r.issuedPaise >= r.amountPaise) throw AppError.conflict('The whole amount is already released');
@@ -379,43 +396,104 @@ export async function releaseBalance(id: string, actor: Actor) {
   const net = bal;
   await recordAudit({ actor, action: 'SUSPENSE_BALANCE_RELEASE', entity: 'Suspense', entityId: r._id, project: String(r.project), reason: `Balance ₹${bal / 100} released for ${r.legName ?? r.legKey}${adjust ? ` (₹${net / 100} to pay, of it ₹${adjust / 100} reimburses overflow already spent)${adjusted < adjust ? `; ₹${(adjust - adjusted) / 100} of it still to settle against the bills` : ''}` : ''}` });
   const mail = net > 0
-    ? await mailBalance(done, first / 100, net / 100, actor, adjust / 100).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }))
+    ? await mailBalance(done, first / 100, net / 100, actor, adjust / 100, message).catch((e) => ({ sent: 0, error: e instanceof Error ? e.message : 'The mail could not be sent' }))
     : { sent: 0 };
   return { released: net / 100, balance: bal / 100, adjusted: adjust / 100, mail };
 }
 
-/** The 2nd allowance mail: only the balance, with the approved total and the first release shown. */
-async function mailBalance(s: { _id: unknown; project: unknown; user: import('mongoose').Types.ObjectId; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor, adjusted = 0) {
+/**
+ * 2026-12-28: the mail server's PHP may not know the plain reply (allowance_reply) yet, when its new index_signage.php and
+ * templates/signage_inhouse_release_reply.php are not deployed ("Invalid mailtype"). Then the same mail goes in the allowance
+ * layout with the typed text as its message, so the release mail is never lost.
+ */
+async function postReply(payload: Record<string, unknown>, fallback: () => Record<string, unknown>) {
+  try {
+    return await postSignageMail(payload);
+  } catch (e) {
+    if (payload.mailtype !== 'allowance_reply' || !(e instanceof Error && /invalid mailtype/i.test(e.message))) throw e;
+    console.warn('Mail server does not know allowance_reply yet (deploy index_signage.php + the reply template): sent in the allowance layout');
+    return postSignageMail({ ...payload, mailtype: 'allowance', ...fallback() });
+  }
+}
+const rs = (n: number) => `Rs.${n.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}/-`;
+/** 2026-12-28: the default reply to Accounts on a balance release (Operations can change it before sending). */
+function balanceReplyText(t: { name: string; employeeId?: string | null; code: string; projectName: string; area: string; bal: number; first: number; total: number; adjusted: number; by: string }) {
+  return [
+    'Dear Sir,', '',
+    `Please release the balance amount of ${rs(t.bal)} to ${t.name}${t.employeeId ? ` (Emp ID ${t.employeeId})` : ''} for the project ${t.code} - ${t.projectName} (${t.area}).`,
+    `The 1st release of ${rs(t.first)} is cleared with approved bills. Total approved by CMD: ${rs(t.total)}`,
+    ...(t.adjusted ? [`Of it, ${rs(t.adjusted)} pays back the amount the person already spent above the 1st release (approved bills).`] : []),
+    '', 'Kindly process the payment.', '', 'Thanks & Regards,', t.by, 'Recce Operations',
+  ].join('\n');
+}
+
+/** 2026-12-28: the reply box of a balance release: recipients, the thread it goes in, the default text. Nothing is saved or sent. */
+export async function balanceReplyDraft(id: string, actor: Actor) {
+  const r = await Suspense.findById(id).lean();
+  if (!r || !r.auto) throw AppError.notFound('That suspense is not open');
+  const [project, user, by, routing, thread, info] = await Promise.all([
+    Project.findById(r.project).select('code name').lean(), User.findById(r.user).select('name employeeId').lean(), User.findById(actor.id).select('name').lean(),
+    routingOf('INHOUSE_ALLOWANCE'), cmdThreadOf(r.project, r.user),
+    pendingReleases(String(r.project), String(r.user)).then((l) => l.find((x) => x.id === String(r._id))).catch(() => undefined),
+  ]);
+  if (!project) throw AppError.notFound('Project not found');
+  const bal = (r.amountPaise - r.issuedPaise) / 100;
+  return {
+    to: routing.to, cc: routing.cc,
+    subject: thread?.subject ?? deliveredSubject(`In-house recce allowance · ${project.code} · balance`),
+    thread: thread ? { requestId: thread.requestId, sentAt: thread.sentAt } : null,
+    message: balanceReplyText({ name: user?.name ?? 'the person', employeeId: user?.employeeId ?? null, code: project.code, projectName: project.name, area: r.legName ?? r.legKey, bal, first: r.issuedPaise / 100, total: r.amountPaise / 100, adjusted: info?.adjust ?? 0, by: by?.name ?? 'Operations' }),
+    amount: bal,
+  };
+}
+
+/**
+ * The 2nd allowance mail. 2026-12-28: a plain text reply in the person's CMD approval mail thread (mailtype allowance_reply):
+ * the text Operations typed in the reply box, or the default text. No thread found (older CMD mail) = the same text as a new mail.
+ */
+async function mailBalance(s: { _id: unknown; project: unknown; user: import('mongoose').Types.ObjectId; legName?: string | null; legKey: string; shopCount: number; amountPaise: number }, first: number, bal: number, actor: Actor, adjusted = 0, message?: string) {
   const key = `bal:${String(s._id)}`;
   if (await InhouseAllowanceRequest.exists({ idempotencyKey: key })) return { sent: 0 };
-  const [project, user, profile, by, routing] = await Promise.all([
+  const [project, user, profile, by, routing, thread] = await Promise.all([
     Project.findById(s.project).select('code name').lean(), User.findById(s.user).select('name employeeId').lean(), InhouseProfile.findOne({ user: s.user }).lean(),
-    User.findById(actor.id).select('name').lean(), routingOf('INHOUSE_ALLOWANCE'),
+    User.findById(actor.id).select('name').lean(), routingOf('INHOUSE_ALLOWANCE'), cmdThreadOf(s.project, s.user),
   ]);
   if (!project) return { sent: 0 };
   const name = user?.name ?? 'Person';
   const total = s.amountPaise / 100;
   const account = (profile?.bank?.accountNumber ? profile.bank : {}) as Record<string, string | undefined>;
   const today = todayIst();
-  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${s.legName ?? s.legKey} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared${adjusted ? `, includes ${rupees(adjusted)} the person already spent above the 1st release` : ''})`, days: 1, perDay: bal, amount: bal }];
+  const area = s.legName ?? s.legKey;
+  const rows = [{ fromDate: today, toDate: today, description: `Balance release · ${area} (approved ${rupees(total)}, 1st release ${rupees(first)} cleared${adjusted ? `, includes ${rupees(adjusted)} the person already spent above the 1st release` : ''})`, days: 1, perDay: bal, amount: bal }];
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
-  const subject = `${defaultSubject(project.code)} · balance`.slice(0, 200);
-  const body = `<p>Dear Finance Team,</p><p>The bills of the 1st release are approved for <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. Please release the <strong>balance ${rupees(bal)}</strong>.</p><ul><li>Approved total: ${rupees(total)}</li><li>1st release (paid, cleared by approved bills): ${rupees(first)}</li>${adjusted ? `<li>Of it, reimbursement of the amount the person already spent from own money above the 1st release (approved bills): ${rupees(adjusted)}</li>` : ''}<li><strong>2nd release (balance) now: ${rupees(bal)}</strong></li><li>Total released: 1st ${rupees(first)} + 2nd ${rupees(bal)} = ${rupees(total)}</li></ul>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
-  const allowance = mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' });
+  const subject = thread?.subject ?? `In-house recce allowance · ${project.code} · balance`.slice(0, 200);
+  const messageId = newMessageId(requestId);
+  const typed = (message ?? '').trim() || balanceReplyText({ name, employeeId: user?.employeeId ?? null, code: project.code, projectName: project.name, area, bal, first, total, adjusted, by: by?.name ?? 'Operations' });
+  // The Request ID always stays in the mail: Accounts' reply quotes it and is matched by it.
+  const text = typed.includes(requestId) ? typed : `${typed}\n\nRequest ID: ${requestId}`;
+  const body = escapeHtml(text).replace(/\n/g, '<br>');
+  const payload = {
+    mailtype: 'allowance_reply', source: 'Balance release', subject, requestId, requestDate: new Date().toISOString(), messageId,
+    ...(thread ? { inReplyTo: thread.messageId, references: thread.messageId } : {}),
+    toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
+    message: text, attachments: [] as unknown[],
+  };
   const base = {
     requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, user: s.user, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}),
     rows, totalAmount: bal, account, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject, body, attachmentNames: [], sentBy: actor.id, source: 'BALANCE_RELEASE' as const,
+    messageId, threadSubject: deliveredSubject(subject), ...(thread ? { inReplyTo: thread.messageId } : {}),
   };
   try {
     if (!routing.to.length) throw new Error('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
-    await postSignageMail({ mailtype: 'allowance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), subject, requestId, requestDate: new Date().toISOString(), source: 'Balance release', ...(routing.replyTo ? { replyTo: routing.replyTo } : {}), bodyHtml: sanitizeHtml(body), allowance, attachments: [] });
+    await postReply(payload, () => ({ bodyHtml: sanitizeHtml(body), allowance: mailData({ rows, total: bal, account, projectCode: project.code, projectName: project.name, shopCount: s.shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy: by?.name ?? 'Operations' }) }));
   } catch (e) {
     const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
-    await InhouseAllowanceRequest.create({ ...base, status: 'FAILED', error }).catch(() => undefined);
+    // Kept with the mail so Operations can resend it from Recce Tracking > Accounts Payment.
+    await InhouseAllowanceRequest.create({ ...base, status: 'FAILED', error, payload, retryKey: key }).catch(() => undefined);
     return { sent: 0, error };
   }
   await InhouseAllowanceRequest.create({ ...base, status: 'SENT', sentAt: new Date(), idempotencyKey: key }).catch((x) => console.error('allowance record failed', x));
-  return { sent: 1 };
+  return { sent: 1, requestId, threaded: !!thread };
 }
 
 /**
@@ -518,7 +596,10 @@ export async function mailOverflow(projectId: string, userId: string, before: Pa
   const requestedBy = `${cmdName} (CMD)`;
   const d = mailData({ rows, total: pay, account, projectCode: project.code, projectName: project.name, shopCount, employee: name, employeeId: user?.employeeId ?? null, requestedBy, client, orderNo });
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
-  const subject = `In-house recce overflow · ${project.code} · ${name}`.slice(0, 200);
+  // 2026-12-28: a reply in the person's CMD approval mail thread (a new thread when that mail has no Message-ID: sent before this).
+  const thread = await cmdThreadOf(projectId, userId);
+  const subject = thread?.subject ?? `In-house recce overflow · ${project.code} · ${name}`.slice(0, 200);
+  const messageId = newMessageId(requestId);
   const body = `<p>Dear Finance Team,</p><p>CMD (${escapeHtml(cmdName)}) has approved the overflow amount of <strong>${escapeHtml(name)}</strong> on <strong>${escapeHtml(project.code)} - ${escapeHtml(project.name)}</strong>. The approved bills exceed the allocation. Kindly process the <strong>overflow payment of ${inr(pay)}</strong> to the account below.</p>${account.accountNumber ? '' : '<p><strong>Account details not saved yet.</strong> Operations will share them.</p>'}`;
   const allowance = {
     kind: 'OVERFLOW',
@@ -534,7 +615,8 @@ export async function mailOverflow(projectId: string, userId: string, before: Pa
     account: d.account, requestedBy,
   };
   const payload = {
-    mailtype: 'allowance', source: 'Overflow release', subject, requestId, requestDate: new Date().toISOString(),
+    mailtype: 'allowance', source: 'Overflow release', subject, requestId, requestDate: new Date().toISOString(), messageId,
+    ...(thread ? { inReplyTo: thread.messageId, references: thread.messageId } : {}),
     toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
     bodyHtml: sanitizeHtml(body), allowance, attachments: [] as unknown[],
   };
@@ -542,6 +624,7 @@ export async function mailOverflow(projectId: string, userId: string, before: Pa
     requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, ...(shopCount != null ? { shopCount } : {}),
     user: userId, userName: name, ...(user?.employeeId ? { employeeId: user.employeeId } : {}), rows, totalAmount: pay, account, to: routing.to, cc: routing.cc, bcc: routing.bcc,
     subject, body, attachmentNames: [], sentBy: actor.id, source: 'OVERFLOW_RELEASE' as const,
+    messageId, threadSubject: deliveredSubject(subject), ...(thread ? { inReplyTo: thread.messageId } : {}),
   };
   try {
     if (!routing.to.length) throw new Error('No recipient is set for INHOUSE_ALLOWANCE (In-house allowance > Mail recipients)');
@@ -559,13 +642,25 @@ export async function mailOverflow(projectId: string, userId: string, before: Pa
 export const mailOverflowSafe = (...a: Parameters<typeof mailOverflow>) =>
   mailOverflow(...a).catch((e) => { console.error('overflow mail failed', e); return { sent: 0, error: 'The overflow mail could not be prepared' }; });
 
-export const MAIL_SOURCES = ['CMD_APPROVAL', 'OVERFLOW_RELEASE'] as const;
-export const mailHistoryQuery = z.object({ source: z.enum(MAIL_SOURCES), projectId: objectId.optional() });
+export const MAIL_SOURCES = ['CMD_APPROVAL', 'OVERFLOW_RELEASE', 'BALANCE_RELEASE'] as const;
+// 2026-12-28: no source = every allowance mail (Operations' Recce Tracking); userId = one person's lines.
+export const mailHistoryQuery = z.object({ source: z.enum(MAIL_SOURCES).optional(), projectId: objectId.optional(), userId: objectId.optional() });
+
+type PayReply = { status?: string | null; from?: string | null; receivedAt?: Date | null; snippet?: string | null; reason?: string | null; markedBy?: unknown; at?: Date | null };
+const replyOut = (p: PayReply) => ({ status: p.status ?? null, from: p.from ?? null, receivedAt: p.receivedAt ?? null, snippet: p.snippet ?? null, reason: p.reason ?? null, manual: !!p.markedBy, at: p.at ?? null });
+/** 2026-12-28: what Accounts answered on a mail (its sent lines): AWAITING until a reply; MIXED when the people of one mail differ. Failed mail = null. */
+function paymentOf(list: { status: string; paymentStatus?: string | null; paymentReply?: PayReply | null }[]) {
+  const sent = list.filter((x) => x.status === 'SENT');
+  if (!sent.length) return null;
+  const st = [...new Set(sent.map((x) => x.paymentStatus ?? 'AWAITING'))];
+  const latest = sent.map((x) => x.paymentReply).filter((x): x is PayReply => !!x).sort((a, b) => new Date(b.at ?? 0).getTime() - new Date(a.at ?? 0).getTime())[0];
+  return { status: st.length === 1 ? st[0]! : 'MIXED', reply: latest ? replyOut(latest) : null };
+}
 
 /** CMD: the mails sent (or failed) on CMD approval / overflow release, one row per mail (a bulk approval mail carries several people). */
 export async function mailHistory(q: z.infer<typeof mailHistoryQuery>) {
-  const recs = await InhouseAllowanceRequest.find({ source: q.source, ...(q.projectId ? { project: q.projectId } : {}) })
-    .select('requestId mailRequestId project projectCode projectName user userName totalAmount to cc subject versionNo status error sentAt createdAt attempts resentAt payload')
+  const recs = await InhouseAllowanceRequest.find({ source: q.source ?? { $in: [...MAIL_SOURCES] }, ...(q.projectId ? { project: q.projectId } : {}), ...(q.userId ? { user: q.userId } : {}) })
+    .select('requestId mailRequestId source project projectCode projectName user userName totalAmount to cc subject versionNo status error sentAt createdAt attempts resentAt payload paymentStatus paymentReply')
     .sort({ createdAt: -1, _id: -1 }).limit(600).lean();
   const by = new Map<string, typeof recs>();
   for (const r of recs) { const k = r.mailRequestId ?? r.requestId; by.set(k, [...(by.get(k) ?? []), r]); }
@@ -582,6 +677,7 @@ export async function mailHistory(q: z.infer<typeof mailHistoryQuery>) {
       to: r.to ?? [], cc: r.cc ?? [], status: failed.length ? 'FAILED' : 'SENT', error: failed[0]?.error ?? null,
       sentAt: r.sentAt ?? null, createdAt: (r as { createdAt?: Date }).createdAt ?? null, attempts: Math.max(...list.map((x) => x.attempts ?? 1)), resentAt: r.resentAt ?? null,
       canResend: failed.length > 0 && failed.some((x) => x.payload),
+      source: r.source ?? null, payment: paymentOf(list as never),
     };
   });
 }
@@ -598,13 +694,30 @@ export async function mailDetail(id: string) {
     status: failed ? 'FAILED' : 'SENT', error: failed?.error ?? null, sentAt: r.sentAt ?? null, createdAt: (r as { createdAt?: Date }).createdAt ?? null,
     attempts: Math.max(...recs.map((x) => x.attempts ?? 1)), resentAt: r.resentAt ?? null,
     versions: [...new Set(recs.map((x) => x.versionNo).filter((v): v is number => typeof v === 'number'))],
-    people: recs.map((x) => ({ name: x.userName ?? null, employeeId: x.employeeId ?? null, version: x.versionNo ?? null, total: x.totalAmount, rows: x.rows ?? [] })),
+    people: recs.map((x) => ({
+      userId: String(x.user), name: x.userName ?? null, employeeId: x.employeeId ?? null, version: x.versionNo ?? null, total: x.totalAmount, rows: x.rows ?? [],
+      payment: paymentOf([x] as never), history: ((x.paymentHistory ?? []) as PayReply[]).map(replyOut),
+    })),
+    payment: paymentOf(recs as never),
   };
 }
 
+/** 2026-12-28: a person marks Accounts' answer by hand (an unclear reply, or a reply that never came). Status only: no money moves. */
+export const paymentMarkBody = z.object({ status: z.enum(['PAID', 'REJECTED']), note: z.string().trim().max(300).optional(), userId: objectId.optional() });
+export async function markPayment(id: string, b: z.infer<typeof paymentMarkBody>, actor: Actor) {
+  const recs = await InhouseAllowanceRequest.find({ $or: [{ mailRequestId: id }, { requestId: id }], status: 'SENT', ...(b.userId ? { user: b.userId } : {}) }).select('_id project').lean();
+  if (!recs.length) throw AppError.conflict('Only a sent mail can be marked');
+  const entry = { status: b.status, reason: b.note || `Marked ${b.status === 'PAID' ? 'paid' : 'rejected'} by hand`, markedBy: actor.id, at: new Date() };
+  await InhouseAllowanceRequest.updateMany({ _id: { $in: recs.map((r) => r._id) } }, { $set: { paymentStatus: b.status, paymentReply: entry }, $push: { paymentHistory: entry } });
+  await recordAudit({ actor, action: 'UPDATE', entity: 'InhouseAllowanceRequest', entityId: id, project: String(recs[0]!.project), reason: `Allowance mail ${id} marked ${b.status}${b.note ? `: ${b.note}` : ''}`, changes: [] }).catch(() => undefined);
+  return { id, status: b.status, count: recs.length };
+}
+
 /** CMD: send a failed mail again, to the recipients saved now (In-house allowance > Mail recipients). */
-export async function resendMail(id: string, actor: Actor) {
+export async function resendMail(id: string, actor: Actor, only?: string[]) {
   const recs = await InhouseAllowanceRequest.find({ $or: [{ mailRequestId: id }, { requestId: id }], status: 'FAILED' });
+  // 2026-12-28: Operations may resend only the balance release mails (the rest is CMD's).
+  if (only && recs.some((r) => !only.includes(r.source ?? ''))) throw AppError.forbidden('Only CMD can resend this mail');
   const payload = recs.find((r) => r.get('payload'))?.get('payload') as Record<string, unknown> | undefined;
   if (!recs.length) throw AppError.conflict('This mail is not waiting to be resent');
   if (!payload) throw AppError.conflict('This mail was saved before resend was added; it cannot be resent from here');
@@ -614,7 +727,12 @@ export async function resendMail(id: string, actor: Actor) {
   const mail = { ...rest, toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}), requestDate: new Date().toISOString() };
   const now = new Date();
   try {
-    await postSignageMail(mail);
+    // A balance release reply saved before the mail server knew allowance_reply goes in the allowance layout (see postReply).
+    const r0 = recs[0]!.toObject();
+    await postReply(mail, () => ({
+      bodyHtml: sanitizeHtml(r0.body ?? ''),
+      allowance: mailData({ rows: r0.rows ?? [], total: r0.totalAmount, account: (r0.account ?? {}) as Record<string, string | undefined>, projectCode: r0.projectCode ?? '', projectName: r0.projectName ?? '', shopCount: r0.shopCount ?? null, employee: r0.userName ?? '', employeeId: r0.employeeId ?? null, requestedBy: 'Recce Operations' }),
+    }));
   } catch (e) {
     const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
     await InhouseAllowanceRequest.updateMany({ _id: { $in: recs.map((r) => r._id) } }, { $set: { error, to: routing.to, cc: routing.cc, bcc: routing.bcc }, $inc: { attempts: 1 } });

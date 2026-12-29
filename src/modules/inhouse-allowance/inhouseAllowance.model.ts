@@ -39,6 +39,21 @@ const rowSchema = new Schema(
   { _id: false },
 );
 
+/** One answer from Accounts on an allowance mail: their reply (messageId, from) or a person's manual mark (markedBy). */
+const paymentReplySchema = new Schema(
+  {
+    status: { type: String, enum: ['PAID', 'REJECTED', 'REVIEW'], required: true },
+    messageId: String,
+    from: String,
+    receivedAt: Date,
+    snippet: String,
+    reason: String,
+    markedBy: { type: Schema.Types.ObjectId, ref: 'User' },
+    at: { type: Date, default: () => new Date() },
+  },
+  { _id: false },
+);
+
 /** The request is a record of what was mailed to Accounts: account details are copied in so later edits never change an old mail. */
 const requestSchema = new Schema(
   {
@@ -77,6 +92,16 @@ const requestSchema = new Schema(
     versionNo: Number,
     /** One mail can carry several people (bulk approval): the Request ID printed in that mail. */
     mailRequestId: String,
+    /** 2026-12-28: our own Message-ID of the mail (made by Node, the mail API only puts it in the header): a release mail replies in its thread. */
+    messageId: { type: String, index: true },
+    /** The subject as delivered (with the "Action Required - " the mail API adds), for the "Re:" of a mail in this thread. */
+    threadSubject: String,
+    /** The Message-ID of the CMD approval mail this mail replied to (sent in that thread). */
+    inReplyTo: String,
+    /** 2026-12-28: what Accounts answered to this mail (read from their reply, or marked by a person). None yet = awaiting Accounts. */
+    paymentStatus: { type: String, enum: ['PAID', 'REJECTED', 'REVIEW'] },
+    paymentReply: { type: paymentReplySchema },
+    paymentHistory: { type: [paymentReplySchema], default: undefined },
   },
   { timestamps: true },
 );

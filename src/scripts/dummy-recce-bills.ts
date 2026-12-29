@@ -79,6 +79,10 @@ async function make(project: { _id: Types.ObjectId; code: string } & Record<stri
   const clientName = (await clientNameOf(project as never)) ?? 'Client';
   const names = new Map((await User.find({ _id: { $in: [...byUser.keys()] } }).select('name').lean()).map((u) => [String(u._id), String(u.name ?? '')]));
   const order = [...byUser.keys()].sort((a, b) => (names.get(a) ?? '').localeCompare(names.get(b) ?? ''));
+  // 2026-12-28: --person <name> = only that in-house person (name, any case).
+  const only = arg('--person')?.trim().toLowerCase();
+  if (only) order.splice(0, order.length, ...order.filter((id) => (names.get(id) ?? '').toLowerCase() === only));
+  if (only && !order.length) return console.log(`No in-house person named "${only}" with an issued suspense on this project.`);
   for (const [i, userId] of order.entries()) {
     const m = byUser.get(userId)!;
     const user = await User.findById(userId).select('name role').lean();

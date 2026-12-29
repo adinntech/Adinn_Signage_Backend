@@ -4,14 +4,14 @@
  */
 export const REQUEST_ID_TAGS = { CLIENT_CODE: 'CliCode', PROJECT_CODE: 'ProCode', COMBINED_CODE: 'CliProCode', VENDOR_REGISTRATION: 'VenReg', VENDOR_RATE_APPROVAL: 'VenRate', INHOUSE_ALLOWANCE: 'InhAllow' } as const;
 export type RequestIdType = keyof typeof REQUEST_ID_TAGS;
-export type RequestKind = 'vendor' | 'rate' | 'code';
+export type RequestKind = 'vendor' | 'rate' | 'code' | 'allowance';
 
 const LEGACY_TAGS: Record<string, RequestKind> = { prj: 'code', cli: 'code', cp: 'code', vnd: 'vendor', vap: 'rate' };
-const NEW_KIND: Record<string, RequestKind> = { procode: 'code', clicode: 'code', cliprocode: 'code', venreg: 'vendor', venrate: 'rate' };
+const NEW_KIND: Record<string, RequestKind> = { procode: 'code', clicode: 'code', cliprocode: 'code', venreg: 'vendor', venrate: 'rate', inhallow: 'allowance' };
 const NEW_SPELLING: Record<string, string> = Object.fromEntries(Object.values(REQUEST_ID_TAGS).map((t) => [t.toLowerCase(), t]));
 
 /** Matches both spellings, any letter case. Group 1 = tag, group 2 = date + serial. */
-export const REQUEST_ID_PATTERN = 'ADN-Signage-(prj|cli|cp|vnd|vap|procode|clicode|cliprocode|venreg|venrate)-(\\d{7,})';
+export const REQUEST_ID_PATTERN = 'ADN-Signage-(prj|cli|cp|vnd|vap|procode|clicode|cliprocode|venreg|venrate|inhallow)-(\\d{7,})';
 
 /** The stored spelling of a tag found in a mail: old tags stay lower case, new tags use their CamelCase form. */
 export function canonicalRequestId(tag: string, digits: string): string {
