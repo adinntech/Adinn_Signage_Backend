@@ -2,6 +2,7 @@ import { AppError } from '../../common/errors';
 import { env } from '../../config/env';
 import { ProjectWorkSession } from './lifecycle.model';
 import { requestRoadMatch, verifyConfig } from './route-verify.service';
+import { emitRouteMatch } from './tracking.bus';
 
 /**
  * Automatic Google Roads match after a session ended (End, Complete & End, Force End, automatic End).
@@ -29,12 +30,13 @@ export const autoRoadMatchOn = () => env.GOOGLE_ROADS_AUTO_MATCH && ['READY', 'M
 /** Called when a session ends (all four End kinds). Idempotent: an existing queue entry is never reset or duplicated. */
 export async function queueAutoRoadMatch(sessionId: string, now = new Date()) {
   if (!autoRoadMatchOn()) return false;
-  const s = (await ProjectWorkSession.findById(sessionId).select('endedAt endKind autoRoadMatch').lean()) as { endedAt?: Date | null; endKind?: string | null; autoRoadMatch?: unknown } | null;
+  const s = (await ProjectWorkSession.findById(sessionId).select('endedAt endKind autoRoadMatch project').lean()) as { endedAt?: Date | null; endKind?: string | null; autoRoadMatch?: unknown; project?: unknown } | null;
   if (!s?.endedAt) return false;
   const r = await ProjectWorkSession.updateOne(
     { _id: sessionId, endedAt: { $ne: null }, autoRoadMatch: { $exists: false } },
     { $set: { autoRoadMatch: { state: 'QUEUED', trigger: s.endKind ?? 'END', queuedAt: now, nextAt: now, attempts: 0, requests: 0 } } },
   );
+  if (r.modifiedCount === 1) emitRouteMatch({ projectId: String(s.project), sessionId, state: 'QUEUED', at: now });
   return r.modifiedCount === 1;
 }
 
@@ -42,7 +44,7 @@ const nextUtcDay = (now: Date) => new Date(Date.UTC(now.getUTCFullYear(), now.ge
 
 /** Decide the next state from one run (pure, tested). */
 export function nextAfter(
-  result: { status?: string; requests?: number } | { error: string },
+  result: { status?: string; requests?: number; retry?: 'BUDGET' | 'TRANSIENT' | null } | { error: string },
   ctx: { attempts: number; endedAt: Date; now: Date },
 ): { state: string; nextAt: Date | null; lastStatus: string; lastError: string | null; attempts: number } {
   const { now, endedAt } = ctx;
@@ -55,6 +57,17 @@ export function nextAfter(
     return { state: 'RETRY_PENDING', nextAt: new Date(+now + 15 * 60_000 * 2 ** (attempts - 1)), lastStatus: 'FAILED', lastError: result.error, attempts };
   }
   const st = result.status ?? 'FAILED';
+  // PARTIAL with recoverable failed segments: wait for the next UTC budget day, or back off for a passing service problem. The next run
+  // re-sends ONLY those segments (route-verify.service retakes the same record).
+  if (st === 'PARTIAL' && result.retry === 'BUDGET') {
+    const at = nextUtcDay(now);
+    return { state: 'BUDGET_DEFERRED', nextAt: +at - +endedAt < GIVE_UP_MS ? at : null, lastStatus: st, lastError: 'DAILY_BUDGET_REACHED', attempts: ctx.attempts };
+  }
+  if (st === 'PARTIAL' && result.retry === 'TRANSIENT') {
+    const attempts = ctx.attempts + 1;
+    if (attempts >= MAX_ATTEMPTS) return { state: 'PARTIAL', nextAt: null, lastStatus: st, lastError: 'SEGMENT_RETRIES_EXHAUSTED', attempts };
+    return { state: 'RETRY_PENDING', nextAt: new Date(+now + 15 * 60_000 * 2 ** (attempts - 1)), lastStatus: st, lastError: 'SEGMENT_SERVICE_FAILED', attempts };
+  }
   if (st === 'COMPLETED' || st === 'PARTIAL') return { state: st, nextAt: recheck, lastStatus: st, lastError: null, attempts: ctx.attempts };
   if (st === 'BUDGET_EXCEEDED') {
     const at = nextUtcDay(now);
@@ -77,9 +90,10 @@ export async function runAutoRoadMatch(now = () => new Date()): Promise<number> 
       { sort: { 'autoRoadMatch.nextAt': 1 }, returnDocument: 'after' },
     ).lean()) as (Record<string, any> & { autoRoadMatch: { attempts?: number; requests?: number }; endedAt: Date }) | null;
     if (!s) break;
-    let result: { status?: string; requests?: number } | { error: string };
+    emitRouteMatch({ projectId: String(s.project), sessionId: String(s._id), state: 'PROCESSING', at: t });
+    let result: { status?: string; requests?: number; retry?: 'BUDGET' | 'TRANSIENT' | null } | { error: string };
     try {
-      result = (await requestRoadMatch(null, s as never)) as { status?: string; requests?: number };
+      result = (await requestRoadMatch(null, s as never)) as { status?: string; requests?: number; retry?: 'BUDGET' | 'TRANSIENT' | null };
     } catch (e) {
       result = { error: e instanceof AppError ? e.code : 'SERVICE_FAILED' };
     }
@@ -90,6 +104,7 @@ export async function runAutoRoadMatch(now = () => new Date()): Promise<number> 
       { _id: s._id, 'autoRoadMatch.state': 'PROCESSING', 'autoRoadMatch.lastRunAt': t },
       { $set: { 'autoRoadMatch.state': n.state, 'autoRoadMatch.nextAt': n.nextAt, 'autoRoadMatch.lastStatus': n.lastStatus, 'autoRoadMatch.lastError': n.lastError, 'autoRoadMatch.attempts': n.attempts }, $inc: { 'autoRoadMatch.requests': used } },
     );
+    emitRouteMatch({ projectId: String(s.project), sessionId: String(s._id), state: n.state, at: now() });
     // Sanitised operational line: no coordinates, no person, no key.
     console.info(JSON.stringify({ evt: 'auto_road_match', state: n.state, status: n.lastStatus, requests: used, error: n.lastError }));
     ran++;
