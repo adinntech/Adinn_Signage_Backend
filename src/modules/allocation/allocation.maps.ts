@@ -123,6 +123,19 @@ export async function geocode(q: GeocodeQuery, pause: () => Promise<void> = asyn
   return await keepInOwnPincode(q, await keepInOwnLocality(q, hit));
 }
 
+/**
+ * A place name reduced to how it sounds, because one Tamil name is spelt many ways in English: "Palanganatham", "Palangantham"
+ * (Google's spelling) and "Pazhanganatham" are the same place. zh reads as l, th / dh as t / d, double letters count once and
+ * the vowels after the first letter are ignored.
+ */
+const soundKey = (s: string) => key(s).replace(/zh/g, 'l').replace(/([td])h/g, '$1').replace(/(?!^)[aeiouy]/g, '').replace(/(.)\1+/g, '$1');
+/** True when the two names are the same place: one holds the other, or they sound alike (short names must match as written). */
+export function samePlaceName(typed: string, listed: string): boolean {
+  const a = key(typed), b = key(listed);
+  if (a.includes(b) || b.includes(a)) return true;
+  return soundKey(typed).length >= 4 && soundKey(typed) === soundKey(listed);
+}
+
 /** A found pin farther than this from the centre of the shop's own locality (its "Location" / area name) is checked again near that locality. */
 const LOCALITY_CHECK_KM = 2.5;
 /** Farther than this and nothing named near the locality was found: the pin is a different part of the city, so the locality centre is used. */
@@ -149,7 +162,7 @@ async function keepInOwnLocality(q: GeocodeQuery, hit: GeocodeHit): Promise<Geoc
   const centre = await googlePlace([area, district, 'India'].filter(Boolean).join(', '));
   if (!centre) return hit;
   const named = key(centre.name);
-  if (named.length < 4 || !(key(area).includes(named) || named.includes(key(area)))) return hit; // Google did not find a place of that name
+  if (named.length < 4 || !samePlaceName(area, centre.name)) return hit; // Google did not find a place of that name
   const away = haversineKm(hit, centre);
   if (away <= LOCALITY_CHECK_KM) return hit;
   const lines = withoutDoorNo(written).split(',').map(clean).filter((l) => l && key(l) !== key(district));
