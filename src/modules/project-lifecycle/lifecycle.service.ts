@@ -17,7 +17,9 @@ import { Vendor } from '../vendors/vendor.model';
 import { FAULT_REASONS, ProjectLifecycle, ProjectWorkSession, UploadIntent, type Lifecycle, type SessionState } from './lifecycle.model';
 import { recordLifecycleFix } from './tracking.service';
 import { onSessionEndedRoute } from './road-route.state';
+import { emitSessionEnded } from './tracking.bus';
 import { activeConfigVersion, startVersion } from './tracking.grant';
+import { trackingConfigOf } from './tracking-config';
 
 type Channel = 'VENDOR' | 'IN_HOUSE';
 const oid = (v: string | Types.ObjectId) => new Types.ObjectId(String(v));
@@ -47,7 +49,17 @@ export const endBody = z.object({
   gps: gpsIn.optional(),
   locationUnavailable: z.object({ reason: z.enum(FAULT_REASONS), attemptedAt: z.coerce.date() }).strict().optional(),
   deviceId: z.string().trim().min(1).max(80).optional(),
+  /**
+   * Phase 5 (additive): the person pressed End while offline. The phone stopped GPS at once and sends the End later with the time it was
+   * pressed and the session it ended. The server keeps that time (never earlier than the session start) and records where it came from.
+   */
+  offline: z.object({ endedAt: z.coerce.date(), sessionId: objectId }).strict().optional(),
+  /** Additive and optional: where the End was pressed (older apps omit it). Stored for audit only; it never changes End behaviour. */
+  endSource: z.enum(['NORMAL_END', 'END_LOGOUT']).optional(),
 }).strict().refine((b) => !(b.gps && b.locationUnavailable), { message: 'Send either the location or why it is missing, not both' });
+
+/** How old an offline End may be when it finally reaches the server. */
+const OFFLINE_END_MAX_AGE_MS = 7 * 24 * 3600_000;
 export const intentBody = z.object({ clientIds: z.array(z.string().trim().min(8).max(80)).min(1).max(50) }).strict();
 
 /* ------------------------------------------------ what the person owns ------------------------------------------------ */
@@ -61,6 +73,12 @@ type Ev = {
   /** Unresolved shops whose latest refusal was reverted by a reviewer, with the latest revert reason (lifecycle history note). */
   reverted: string[]; revertNote: string | null;
 };
+
+/**
+ * Top-level history arrays that [shopClass] never reads (immutable version snapshots, reviews, marks, item reviews, report files).
+ * Leaving them out keeps the lifecycle read fast on shops with many versions; the shop state is computed exactly as before.
+ */
+const SHOP_CLASS_SKIP = '-versions -reviews -marks -itemReviews -reports';
 
 /** One shop of the person: 'DONE' (submitted, under review or approved with nothing open), 'REWORK' or 'PENDING'. */
 function shopClass(sub: any): { cls: 'DONE' | 'REWORK' | 'PENDING'; approved: boolean } {
@@ -80,7 +98,7 @@ export async function evaluate(userId: string, role: string, projectId: string):
   const mine = await Site.find({ ...base, project: oid(projectId), assignedTo: oid(userId) }).select('_id').lean();
   const unclaimed = role === 'VENDOR' ? await Site.countDocuments({ ...base, project: oid(projectId), assignedTo: null }) : 0;
   const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('status').lean();
-  const subs = mine.length ? await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) } }).lean() : [];
+  const subs = mine.length ? await RecceSubmission.find({ site: { $in: mine.map((s) => s._id) } }).select(SHOP_CLASS_SKIP).lean() : [];
   const bySite = new Map(subs.map((s) => [String(s.site), s]));
   // Latest refusal per shop: APPROVED = resolved (not a recce), PENDING_REVIEW = still open, REJECTED / REVERTED = normal recce again.
   const refusals = mine.length ? await ShopRefusal.find({ site: { $in: mine.map((s) => s._id) } }).sort({ createdAt: -1 }).select('site status revert.reason revert.at').lean() : [];
@@ -244,7 +262,7 @@ export async function startProject(actor: Actor, projectId: string, input: z.inf
   const sid = new Types.ObjectId();
   const trackingConfigVersion = startVersion(actor.id, input.trackingConfigVersion, await activeConfigVersion(actor.id));
   try {
-    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey, deviceId: input.deviceId ?? null, trackingConfigVersion, assignedAtStart: { count: ev.ids.length, ids: ev.ids.map(oid) }, tracking: { health: 'TRACKING', lastFixAt: input.gps.deviceTime ?? new Date(), lastSyncAt: new Date(), lastFix: { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy }, fixCount: 1, boundDeviceId: env.trackingDeviceBound && input.deviceId ? input.deviceId : null } });
+    await ProjectWorkSession.create({ _id: sid, lifecycle: r0._id, project: oid(projectId), assignee: oid(actor.id), channel: ev.channel, startedBy: oid(actor.id), startGps: { ...input.gps, deviceTime: input.gps.deviceTime ?? null, flags }, startKey: input.idempotencyKey, deviceId: input.deviceId ?? null, trackingConfigVersion, trackingConfig: trackingConfigOf(trackingConfigVersion), assignedAtStart: { count: ev.ids.length, ids: ev.ids.map(oid) }, tracking: { health: 'TRACKING', lastFixAt: input.gps.deviceTime ?? new Date(), lastSyncAt: new Date(), lastFix: { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy }, fixCount: 1, boundDeviceId: env.trackingDeviceBound && input.deviceId ? input.deviceId : null } });
   } catch (e) {
     if ((e as { code?: number }).code === 11000) return myLifecycle(actor, projectId); // the same request arrived twice at once
     throw e;
@@ -267,19 +285,42 @@ export async function startProject(actor: Actor, projectId: string, input: z.inf
 }
 
 async function closeSession(actor: Actor, projectId: string, input: z.infer<typeof endBody>, kind: 'END' | 'COMPLETE_END') {
+  const requested = kind;
   const { rec: r0, ev } = await ownRecord(actor, projectId);
   const replay = await ProjectWorkSession.findOne({ assignee: oid(actor.id), project: oid(projectId), endKey: input.idempotencyKey }).lean();
   if (replay) return view(r0, ev, await activeOf(r0));
+  const off = input.offline;
+  if (off) {
+    // The session the phone ended was already closed here (Force End, automatic End, an earlier End): nothing is ended twice. The
+    // phone's End is kept on that session as SUPERSEDED evidence and the answer is the current state, so the phone stops retrying.
+    const target = await ProjectWorkSession.findOne({ _id: oid(off.sessionId), assignee: oid(actor.id), project: oid(projectId) }).select('endedAt offlineEnd startedAt').lean();
+    if (!target) throw new AppError(404, 'SESSION_NOT_FOUND', 'This session was not found.');
+    if (target.endedAt || String(r0.activeSession ?? '') !== String(target._id)) {
+      if (target.endedAt && !target.offlineEnd?.at) await ProjectWorkSession.updateOne({ _id: target._id, 'offlineEnd.at': null }, { $set: { offlineEnd: { at: off.endedAt, receivedAt: new Date(), result: 'SUPERSEDED', requestedKind: kind, idempotencyKey: input.idempotencyKey } } });
+      return myLifecycle(actor, projectId);
+    }
+    const now0 = Date.now();
+    if (+off.endedAt > now0 + 2 * 60_000 || now0 - +off.endedAt > OFFLINE_END_MAX_AGE_MS) throw new AppError(422, 'OFFLINE_END_TIME_INVALID', 'The offline End time is not valid.');
+  }
   if (r0.sessionState !== 'IN_PROGRESS' || !r0.activeSession) throw new AppError(409, 'NO_ACTIVE_SESSION', 'There is no active session to end. Start the project first.');
+  // An offline Complete & End that is no longer eligible (a shop was added meanwhile) is applied as a plain End: GPS already stopped on
+  // the phone, so the session must close; the person completes the project after the next Start.
+  let offlineResult: 'APPLIED' | 'APPLIED_AS_END' | 'APPLIED_NOT_COMPLETED' = 'APPLIED';
+  if (off && kind === 'COMPLETE_END' && !(ev.allSubmitted && !ev.projectClosed)) { kind = 'END'; offlineResult = 'APPLIED_AS_END'; }
   // Everything assigned is submitted: a plain End would leave the project open and let Start run again (a bypass of the completion
   // lock). The person must use Complete & End, which records the completion. Force End by Operations is a separate path.
-  if (kind === 'END' && ev.allSubmitted && !ev.projectClosed) {
+  // An offline End is still applied (GPS already stopped); the project stays open and needs Complete & End later.
+  if (off && kind === 'END' && ev.allSubmitted && !ev.projectClosed && offlineResult === 'APPLIED') offlineResult = 'APPLIED_NOT_COMPLETED';
+  else if (kind === 'END' && ev.allSubmitted && !ev.projectClosed && !off) {
     throw new AppError(409, 'COMPLETE_END_REQUIRED', 'All your shops are submitted. Use Complete & End to finish this project.', ev.counts);
   }
   if (kind === 'COMPLETE_END' && !(ev.allSubmitted && !ev.projectClosed)) {
     throw new AppError(409, 'NOT_ELIGIBLE', 'Some of your shops are not finished yet, so the project cannot be completed. Use End instead.', ev.counts);
   }
-  const now = new Date();
+  const received = new Date();
+  // Offline End: the End time is when the person pressed it (never before the session start); online: server time.
+  const startedAt = off ? (await ProjectWorkSession.findById(r0.activeSession).select('startedAt').lean())?.startedAt : null;
+  const now = off ? new Date(Math.max(+off.endedAt, startedAt ? +startedAt : 0)) : received;
   const set: Record<string, unknown> = { sessionState: 'ENDED', activeSession: null, endedAt: now };
   if (kind === 'COMPLETE_END') Object.assign(set, { lifecycle: 'COMPLETED', completedAt: now, completedBy: oid(actor.id) });
   const won = await ProjectLifecycle.findOneAndUpdate(
@@ -292,7 +333,8 @@ async function closeSession(actor: Actor, projectId: string, input: z.infer<type
     if (again) return myLifecycle(actor, projectId);
     throw new AppError(409, 'STALE_LIFECYCLE', 'The project changed. Refresh and try again.');
   }
-  const endSet: Record<string, unknown> = { endedAt: now, endedBy: oid(actor.id), endKind: kind, endKey: input.idempotencyKey, endSummary: ev.counts, assignedAtEnd: { count: ev.ids.length, ids: ev.ids.map(oid) }, 'tracking.health': 'STOPPED' };
+  const endSet: Record<string, unknown> = { endedAt: now, endedBy: oid(actor.id), endKind: kind, endKey: input.idempotencyKey, endSummary: ev.counts, assignedAtEnd: { count: ev.ids.length, ids: ev.ids.map(oid) }, 'tracking.health': 'STOPPED', endSource: off ? 'OFFLINE' : 'ONLINE', ...(input.endSource ? { endRequestSource: input.endSource } : {}) };
+  if (off) endSet.offlineEnd = { at: off.endedAt, receivedAt: received, result: offlineResult, requestedKind: requested, idempotencyKey: input.idempotencyKey };
   if (input.gps) endSet.endGps = { lat: input.gps.lat, lng: input.gps.lng, accuracy: input.gps.accuracy, deviceTime: input.gps.deviceTime ?? null, flags: [...(input.gps.accuracy > 50 ? ['UNVERIFIED'] : []), ...(input.gps.accuracy > 200 ? ['WEAK'] : [])] };
   else endSet.endLocation = { unavailable: true, reason: input.locationUnavailable?.reason ?? 'NOT_SENT', attemptedAt: input.locationUnavailable?.attemptedAt ?? now };
   await ProjectWorkSession.updateOne({ _id: r0.activeSession, endedAt: null }, { $set: endSet });
@@ -308,6 +350,8 @@ async function closeSession(actor: Actor, projectId: string, input: z.infer<type
   }
   await audit(actor, projectId, kind === 'COMPLETE_END' ? 'PROJECT_COMPLETED' : 'PROJECT_ENDED', r0._id);
   await onSessionEndedRoute(String(r0.activeSession)); // last outstanding road-route batch (metadata only)
+  // Phase 2: office screens learn about the End at once (after every write; ids, kind and times only), then re-read REST.
+  emitSessionEnded({ projectId, sessionId: String(r0.activeSession), personId: actor.id, endKind: kind, endedAt: now, processedAt: received, endLocationStatus: input.gps ? 'CAPTURED' : 'UNAVAILABLE' });
   return myLifecycle(actor, projectId);
 }
 export const endProject = (actor: Actor, projectId: string, input: z.infer<typeof endBody>) => closeSession(actor, projectId, input, 'END');

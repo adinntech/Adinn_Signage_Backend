@@ -315,16 +315,24 @@ export async function logout(token?: string) {
   const stored = await RefreshToken.findOne({ tokenHash: sha256(token) });
   // A field person with a running project session cannot sign out normally (the token is left valid when refused).
   // Security revocation, expiry and suspension do not go through here.
-  if (stored && !stored.revokedAt && stored.expiresAt > new Date()) {
+  const valid = !!stored && !stored.revokedAt && stored.expiresAt > new Date();
+  const u = stored ? await User.findById(stored.user).select('role').lean() : null;
+  const field = !!u && (u.role === 'VENDOR' || u.role === 'RECCE_EXECUTIVE');
+  if (valid && field) {
     const { assertNoActiveSessions } = await import('../project-lifecycle/tracking.service.js');
-    const u = await User.findById(stored.user).select('role').lean();
-    if (u && (u.role === 'VENDOR' || u.role === 'RECCE_EXECUTIVE')) await assertNoActiveSessions(String(stored.user));
+    await assertNoActiveSessions(String(stored!.user));
   }
   if (stored) {
     await RefreshToken.updateMany({ family: stored.family, revokedAt: null }, { revokedAt: new Date() });
-    // The Android background tracking permission ends with the sign out too.
-    const { revokeUserGrants } = await import('../project-lifecycle/tracking.grant.js');
-    await revokeUserGrants(String(stored.user));
+    // The Android background tracking permission ends with the sign out too. A logout with an already revoked / expired refresh token
+    // (e.g. right after an MPIN change, which revokes every refresh token) proves nothing and skips the session guard, so it must not
+    // cut the upload permission of a project session that is still running: the phone would keep capturing with nothing to upload.
+    const { activeSessionsOf } = await import('../project-lifecycle/tracking.service.js');
+    const keepGrants = !valid && field && (await activeSessionsOf(String(stored.user))).length > 0;
+    if (!keepGrants) {
+      const { revokeUserGrants } = await import('../project-lifecycle/tracking.grant.js');
+      await revokeUserGrants(String(stored.user));
+    }
   }
 }
 

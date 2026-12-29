@@ -119,6 +119,21 @@ describe('project Start / End / Complete & End', () => {
     expect(sessions[0]!.startGps).toMatchObject({ lat: 9.9, lng: 78.1, accuracy: 12 });
   });
 
+  it('End accepts an optional endSource for audit; omitted works; unknown value and other people are refused', async () => {
+    const { ProjectWorkSession } = await import('../src/modules/project-lifecycle/lifecycle.model');
+    const post = (u: string, p: string, body: Record<string, unknown>) => api().post(`/api/v1/recce/projects/${p}/lifecycle/end`).set(as(u)).send(body);
+    const a = await makeProject(1, 'IN_HOUSE');
+    await start('EXEC', a.projectId);
+    expect((await post('EXEC', a.projectId, { idempotencyKey: k(), gps: GPS, endSource: 'BOGUS' })).status).toBe(422);
+    expect((await post('EXEC2', a.projectId, { idempotencyKey: k(), gps: GPS, endSource: 'END_LOGOUT' })).status).toBeGreaterThanOrEqual(400);
+    expect((await post('EXEC', a.projectId, { idempotencyKey: k(), gps: GPS, endSource: 'END_LOGOUT' })).status).toBe(200);
+    expect((await ProjectWorkSession.findOne({ project: a.projectId, assignee: uid.EXEC }).lean())!.endRequestSource).toBe('END_LOGOUT');
+    const b = await makeProject(1, 'IN_HOUSE');
+    await start('EXEC', b.projectId);
+    expect((await end('EXEC', b.projectId)).status).toBe(200);
+    expect((await ProjectWorkSession.findOne({ project: b.projectId, assignee: uid.EXEC }).lean())!.endRequestSource ?? null).toBeNull();
+  });
+
   it('Start needs a valid GPS fix; accuracy worse than 50 m is kept as UNVERIFIED', async () => {
     const p = await makeProject(1, 'IN_HOUSE');
     expect((await start('EXEC', p.projectId, { idempotencyKey: k() })).status).toBe(422);

@@ -1,3 +1,4 @@
+import { DISTANCE_VERSION, sessionEvidence } from '../project-lifecycle/route-evidence';
 import path from 'node:path';
 import { Types } from 'mongoose';
 import { z } from 'zod';
@@ -67,7 +68,9 @@ const kmIn = z
 export const odometerIn = z.object({ km: kmIn, capturedAt: z.coerce.date(), gps: gpsIn }).strict();
 const projectGps = z.object({ lat: z.number().min(-90).max(90), lng: z.number().min(-180).max(180), accuracy: z.number().min(0).max(100000), deviceTime: z.coerce.date().optional() }).strict();
 
-export const startMeta = z.object({ idempotencyKey: key, mode: z.enum(TRAVEL_MODES), gps: projectGps, deviceId: z.string().trim().min(1).max(80).optional(), odometer: odometerIn.optional() }).strict();
+export const startMeta = z.object({ idempotencyKey: key, mode: z.enum(TRAVEL_MODES), gps: projectGps, deviceId: z.string().trim().min(1).max(80).optional(), odometer: odometerIn.optional(),
+  /** Highest tracking config the app runs (same optional field as the plain Start); missing = older app. */
+  trackingConfigVersion: z.number().int().min(1).max(9).optional() }).strict();
 export const endMeta = z.object({
   idempotencyKey: key,
   gps: projectGps.optional(),
@@ -75,6 +78,8 @@ export const endMeta = z.object({
   deviceId: z.string().trim().min(1).max(80).optional(),
   odometer: odometerIn.optional(),
   returnTravelPending: z.boolean().optional(),
+  /** Phase 5 (additive): End pressed offline (see lifecycle `endBody.offline`). */
+  offline: z.object({ endedAt: z.coerce.date(), sessionId: z.string().trim().regex(/^[a-f\d]{24}$/i) }).strict().optional(),
 }).strict();
 export const journeyStartMeta = z.object({ idempotencyKey: key, kind: z.enum(['PROJECT', 'RETURN']), odometer: odometerIn }).strict();
 export const journeyEndMeta = z.object({ idempotencyKey: key, odometer: odometerIn }).strict();
@@ -82,7 +87,12 @@ export const finishBody = z.object({ idempotencyKey: key.optional(), noFurtherRe
 export const correctionMeta = z.object({ idempotencyKey: key, expectedRev: z.number().int().min(0), side: z.enum(['START', 'END']), odometer: odometerIn }).strict();
 /** 2026-12-24 part approval: amount = the petrol amount to approve (at most the odometer amount); reason required when it changes. */
 const petrolAmount = z.number().finite().gt(0, 'The amount must be more than zero').max(1_000_000).refine((v) => Math.abs(v * 100 - Math.round(v * 100)) < 1e-6, 'Use at most 2 decimal places');
-export const reviewBody = z.object({ expectedRev: z.number().int().min(0), remarks: z.string().trim().max(500).optional(), amount: petrolAmount.optional(), reason: z.string().trim().max(500).optional() }).strict();
+export const reviewBody = z.object({
+  expectedRev: z.number().int().min(0), remarks: z.string().trim().max(500).optional(), amount: petrolAmount.optional(), reason: z.string().trim().max(500).optional(),
+  /** Phase 9 (additive): the distance Operations accept (km, 2 decimals). Evidence is never changed; the money stays with `amount`. */
+  approvedDistanceKm: z.number().min(0).max(5000).refine((v) => Math.abs(v * 100 - Math.round(v * 100)) < 1e-6, 'At most 2 decimals').optional(),
+  distanceReason: z.string().trim().min(5).max(500).optional(),
+}).strict();
 
 /** 2026-12-24: checks a changed petrol amount; returns the paise to approve and the history entry (null = unchanged). */
 function petrolCut(actor: Actor, stage: 'OPS' | 'HEAD' | 'CMD', claimedPaise: number, currentPaise: number, amount: number | undefined, reason: string | undefined) {
@@ -301,7 +311,7 @@ async function presentRecord(r: RecordLean, withHistory = true) {
     engine: engine ? { amount: rupees(engine.amountPaise), routeKm: engine.routeKm, source: engine.source, versionNo: engine.versionNo } : null,
     // Informational only. Null (never zero) when the engine has no figure for this person or there is no closed journey yet.
     difference: comparable ? rupees(odometerAmount - engine!.amountPaise) : null,
-    review: { status: rev.status ?? null, by: rev.by ? (names.get(String(rev.by)) ?? null) : null, role: rev.role ?? null, at: rev.at ?? null, remarks: rev.remarks ?? null, verifiedAmount: rev.verifiedAmountPaise != null ? rupees(rev.verifiedAmountPaise) : null, cutAmount: rev.verifiedAmountPaise != null && odometerAmount > rev.verifiedAmountPaise ? rupees(odometerAmount - rev.verifiedAmountPaise) : null, verifiedEvidenceVersion: rev.verifiedEvidenceVersion ?? null, correction: rev.status === 'CORRECTION_REQUIRED' ? { journeyId: rev.correctionJourney ? String(rev.correctionJourney) : null, side: rev.correctionSide ?? 'BOTH', reason: rev.remarks ?? '' } : null },
+    review: { status: rev.status ?? null, by: rev.by ? (names.get(String(rev.by)) ?? null) : null, role: rev.role ?? null, at: rev.at ?? null, remarks: rev.remarks ?? null, verifiedAmount: rev.verifiedAmountPaise != null ? rupees(rev.verifiedAmountPaise) : null, cutAmount: rev.verifiedAmountPaise != null && odometerAmount > rev.verifiedAmountPaise ? rupees(odometerAmount - rev.verifiedAmountPaise) : null, verifiedEvidenceVersion: rev.verifiedEvidenceVersion ?? null, distance: distanceView((rev as { distance?: DistanceSnap | null }).distance), correction: rev.status === 'CORRECTION_REQUIRED' ? { journeyId: rev.correctionJourney ? String(rev.correctionJourney) : null, side: rev.correctionSide ?? 'BOTH', reason: rev.remarks ?? '' } : null },
     // 2026-12-23: Operations verify -> Operation Head -> CMD (final). stage null = not in the chain (not verified / rejected).
     approval: {
       stage: approvalStageOf(r, status),
@@ -332,7 +342,7 @@ async function bumpEvidence(recordId: Types.ObjectId, action: string, actor: Act
   const reopen = fresh || (!approved && (r?.review?.status === 'VERIFIED' || r?.review?.status === 'REJECTED'));
   await TravelRecord.updateOne(
     { _id: recordId },
-    { $inc: { evidenceVersion: 1, rev: 1 }, ...(reopen ? { $set: { 'review.status': null, 'approval.stage': null, 'approval.rejectedStage': null }, $unset: { 'review.verifiedAmountPaise': 1, 'review.verifiedEvidenceVersion': 1, ...(fresh ? { 'approval.headBy': 1, 'approval.headAt': 1, 'approval.headRemarks': 1, 'approval.cmdBy': 1, 'approval.cmdAt': 1, 'approval.cmdRemarks': 1 } : {}) } } : {}), $push: { history: { $each: [push(action, actor, journey ? { journey } : {}), ...(reopen ? [push('REVIEW_REOPENED_BY_NEW_EVIDENCE', null)] : [])], $slice: -300 } } },
+    { $inc: { evidenceVersion: 1, rev: 1 }, ...(reopen ? { $set: { 'review.status': null, 'approval.stage': null, 'approval.rejectedStage': null }, $unset: { 'review.verifiedAmountPaise': 1, 'review.verifiedEvidenceVersion': 1, 'review.distance': 1, ...(fresh ? { 'approval.headBy': 1, 'approval.headAt': 1, 'approval.headRemarks': 1, 'approval.cmdBy': 1, 'approval.cmdAt': 1, 'approval.cmdRemarks': 1 } : {}) } } : {}), $push: { history: { $each: [push(action, actor, journey ? { journey } : {}), ...(reopen ? [push('REVIEW_REOPENED_BY_NEW_EVIDENCE', null)] : [])], $slice: -300 } } },
   );
 }
 
@@ -469,7 +479,7 @@ export async function startWithTravel(actor: Actor, projectId: string, meta: z.i
   const start = bike ? await buildEvidence(actor, project, journeyId, meta.odometer!, file!, meta.deviceId) : null;
   let view;
   try {
-    view = await lifecycle.startProject(actor, projectId, { idempotencyKey: meta.idempotencyKey, gps: meta.gps, ...(meta.deviceId ? { deviceId: meta.deviceId } : {}) });
+    view = await lifecycle.startProject(actor, projectId, { idempotencyKey: meta.idempotencyKey, gps: meta.gps, ...(meta.deviceId ? { deviceId: meta.deviceId } : {}), ...(meta.trackingConfigVersion ? { trackingConfigVersion: meta.trackingConfigVersion } : {}) });
   } catch (e) {
     if (start) await discardStoredFiles([start.photo]);
     throw e;
@@ -514,6 +524,11 @@ export async function endWithTravel(actor: Actor, projectId: string, meta: z.inf
     if (String(replayJourney.project) !== projectId) throw AppError.conflict('This request key was already used for another project');
     return { lifecycle: await lifecycle.myLifecycle(actor, projectId), travel: await stateOf(actor, projectId) };
   }
+  // Offline End of a session the server already closed: the lifecycle keeps it as SUPERSEDED evidence and answers the current state.
+  if (meta.offline && (!session || String(session) !== meta.offline.sessionId)) {
+    const lc = kind === 'END' ? await lifecycle.endProject(actor, projectId, { idempotencyKey: meta.idempotencyKey, offline: meta.offline } as never) : await lifecycle.completeAndEnd(actor, projectId, { idempotencyKey: meta.idempotencyKey, offline: meta.offline } as never);
+    return { lifecycle: lc, travel: await stateOf(actor, projectId) };
+  }
   if (!session) throw new AppError(409, 'NO_ACTIVE_SESSION', 'There is no active session to end. Start the project first.');
   if (open && !meta.odometer) throw new AppError(422, 'ODOMETER_REQUIRED', 'Ending odometer photo, reading and location are required to end bike travel.', [{ path: 'odometer', message: 'Required' }]);
   if (open && meta.odometer && hundredths(meta.odometer.km) < open.start.kmHundredths) throw new AppError(422, 'ODOMETER_LOWER_THAN_START', 'The ending reading cannot be lower than the starting reading.');
@@ -521,7 +536,7 @@ export async function endWithTravel(actor: Actor, projectId: string, meta: z.inf
   const file = open ? pickOne(files) : null;
   if (!open && (meta.odometer || files.length)) throw AppError.badRequest('There is no bike journey to end in this session');
   const end = open ? await buildEvidence(actor, project, open._id, meta.odometer!, file!, meta.deviceId) : null;
-  const lcInput = { idempotencyKey: meta.idempotencyKey, ...(meta.gps ? { gps: meta.gps } : {}), ...(meta.locationUnavailable ? { locationUnavailable: meta.locationUnavailable } : {}), ...(meta.deviceId ? { deviceId: meta.deviceId } : {}) };
+  const lcInput = { idempotencyKey: meta.idempotencyKey, ...(meta.gps ? { gps: meta.gps } : {}), ...(meta.locationUnavailable ? { locationUnavailable: meta.locationUnavailable } : {}), ...(meta.deviceId ? { deviceId: meta.deviceId } : {}), ...(meta.offline ? { offline: meta.offline } : {}) };
   let view;
   try {
     view = kind === 'END' ? await lifecycle.endProject(actor, projectId, lcInput as never) : await lifecycle.completeAndEnd(actor, projectId, lcInput as never);
@@ -736,14 +751,34 @@ async function reviewerRecord(actor: Actor, recordId: string, viewOnly = false) 
   return r;
 }
 export async function reviewDetail(actor: Actor, recordId: string) {
-  return presentRecord(await reviewerRecord(actor, recordId, true), true);
+  const r = await reviewerRecord(actor, recordId, true);
+  // Phase 9 (additive): live GPS distance figures next to the odometer distance (cross-verification only; never money).
+  return { ...(await presentRecord(r, true)), gpsDistance: await gpsDistanceSnapshot(r) };
+}
+type DistanceSnap = { odometerHundredths: number; approvedHundredths: number; reason: string | null; gps: Record<string, unknown>; at: Date };
+function distanceView(d: DistanceSnap | null | undefined) {
+  if (!d) return null;
+  return { odometerKm: d.odometerHundredths / 100, approvedKm: d.approvedHundredths / 100, reason: d.reason, gps: d.gps, at: d.at };
 }
 export async function reviewFile(actor: Actor, recordId: string, fileId: string) {
   const r = await reviewerRecord(actor, recordId, true);
   return streamFile(await findFile(r._id, fileId));
 }
 
-async function decide(actor: Actor, recordId: string, expectedRev: number, to: 'VERIFIED' | 'CORRECTION_REQUIRED' | 'REJECTED', opts: { remarks?: string | undefined; journeyId?: string; side?: string; amount?: number | undefined; reason?: string | undefined }) {
+/** GPS distance figures of every session of this record (raw GPS, Ops-approved incl. reviewed gaps, unverified gaps). Read only. */
+async function gpsDistanceSnapshot(r: RecordLean) {
+  const ids = (r.sessions ?? []).map((x) => x.session);
+  const sessions = await ProjectWorkSession.find({ _id: { $in: ids } }).select('project assignee startedAt endedAt trackingConfigVersion deviceId tracking.boundDeviceId').lean();
+  let rawGpsM = 0, opsApprovedM = 0, unverifiedGapM = 0, unresolvedGaps = 0, roadMatchedM = 0, roadMatchedSessions = 0;
+  for (const s of sessions) {
+    const e = await sessionEvidence(s as never);
+    rawGpsM += e.distances.rawGpsM; opsApprovedM += e.distances.opsApprovedM; unverifiedGapM += e.distances.unverifiedGapM; unresolvedGaps += e.counts.unresolved;
+    if (e.distances.roadMatchedM != null) { roadMatchedM += e.distances.roadMatchedM; roadMatchedSessions++; }
+  }
+  return { distanceVersion: DISTANCE_VERSION, sessions: sessions.length, rawGpsM, opsApprovedM, unverifiedGapM, unresolvedGaps, roadMatchedM: roadMatchedSessions ? roadMatchedM : null, roadMatchedSessions };
+}
+
+async function decide(actor: Actor, recordId: string, expectedRev: number, to: 'VERIFIED' | 'CORRECTION_REQUIRED' | 'REJECTED', opts: { remarks?: string | undefined; journeyId?: string; side?: string; amount?: number | undefined; reason?: string | undefined; approvedDistanceKm?: number | undefined; distanceReason?: string | undefined }) {
   const r = await reviewerRecord(actor, recordId);
   const live = await activeSessionIds(r);
   const js = (await BikeJourney.find({ record: r._id }).lean()) as unknown as JourneyLean[];
@@ -761,6 +796,13 @@ async function decide(actor: Actor, recordId: string, expectedRev: number, to: '
   const set: Record<string, unknown> = { 'review.status': to, 'review.by': oid(actor.id), 'review.role': actor.role, 'review.at': new Date(), 'review.remarks': opts.remarks ?? null };
   // 2026-12-23: Verify sends the claim to the Operation Head; a rejection / correction takes it out of the chain.
   Object.assign(set, to === 'VERIFIED' ? { approval: { stage: 'HEAD', rejectedStage: null } } : { 'approval.stage': null, 'approval.rejectedStage': null });
+  if (to === 'VERIFIED') {
+    // Phase 9: odometer distance, GPS distances and the Ops-approved distance stay separate figures (calculation snapshot, versioned).
+    const odo = t.distanceHundredths;
+    const approved = opts.approvedDistanceKm != null ? Math.round(opts.approvedDistanceKm * 100) : odo;
+    if (approved !== odo && !opts.distanceReason) throw new AppError(422, 'DISTANCE_REASON_REQUIRED', 'Give a reason when the approved distance differs from the odometer distance.', [{ path: 'distanceReason', message: 'Required' }]);
+    set['review.distance'] = { odometerHundredths: odo, approvedHundredths: approved, reason: opts.distanceReason ?? null, gps: await gpsDistanceSnapshot(r), at: new Date() };
+  }
   if (to === 'VERIFIED') Object.assign(set, { 'review.verifiedEvidenceVersion': r.evidenceVersion, 'review.verifiedAmountPaise': cut.paise, 'review.engineSnapshot': engine ? { amountPaise: engine.amountPaise, source: engine.source, versionNo: engine.versionNo } : null, 'review.correctionJourney': null, 'review.correctionSide': null });
   if (to === 'CORRECTION_REQUIRED') Object.assign(set, { 'review.correctionJourney': oid(opts.journeyId!), 'review.correctionSide': opts.side ?? 'BOTH' });
   const action = to === 'VERIFIED' ? 'EVIDENCE_VERIFIED' : to === 'REJECTED' ? 'EVIDENCE_REJECTED' : 'CORRECTION_REQUESTED';
@@ -790,7 +832,7 @@ async function notifyApprovers(stage: 'HEAD' | 'CMD', r: RecordLean, amountPaise
   });
 }
 
-export const verifyEvidence = (actor: Actor, id: string, b: z.infer<typeof reviewBody>) => decide(actor, id, b.expectedRev, 'VERIFIED', { remarks: b.remarks, amount: b.amount, reason: b.reason });
+export const verifyEvidence = (actor: Actor, id: string, b: z.infer<typeof reviewBody>) => decide(actor, id, b.expectedRev, 'VERIFIED', { remarks: b.remarks, amount: b.amount, reason: b.reason, approvedDistanceKm: b.approvedDistanceKm, distanceReason: b.distanceReason });
 export const rejectEvidence = (actor: Actor, id: string, b: z.infer<typeof reasonBody>) => decide(actor, id, b.expectedRev, 'REJECTED', { remarks: b.reason });
 export async function requestCorrection(actor: Actor, id: string, b: z.infer<typeof correctionRequestBody>) {
   const r = await reviewerRecord(actor, id);

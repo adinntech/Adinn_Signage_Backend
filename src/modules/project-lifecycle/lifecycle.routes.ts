@@ -12,6 +12,9 @@ import * as grant from './tracking.grant';
 import * as cap from './capture.service';
 import * as auto from './automation.service';
 import * as travel from '../travel/travel.service';
+import * as ev from './route-evidence';
+import * as verify from './route-verify.service';
+import * as raw from './stationary-raw.service';
 
 /** Project Start / End work sessions: the field person's own state (mobile) and the read-only view for the office (web). */
 export const projectLifecycleRouter = Router();
@@ -87,5 +90,16 @@ projectLifecycleRouter.get(`${base}/start-monitor`, ...review, asyncHandler(asyn
 projectLifecycleRouter.get(`${base}/alerts`, ...review, asyncHandler(async (req, res) => ok(res, await sess.sessionAlerts(A(req), P(req)))));
 projectLifecycleRouter.get(`${base}/live`, ...review, asyncHandler(async (req, res) => ok(res, await sess.liveView(A(req), P(req), z.object({ shopId: objectId.optional() }).parse(req.query).shopId))));
 projectLifecycleRouter.post(`${base}/sessions/:sessionId/force-end`, authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await sess.forceEnd(A(req), p.projectId, p.sessionId, sess.forceEndBody.parse(req.body))); }));
+// Phase 7 / 8 route verification. Evidence (gaps, distances, sync holes) is readable by the tracking roles; drawing the full verification
+// view, paid Google requests and gap decisions are Recce Operations / Coordinator (+ Super Admin) only.
+const opsOnly = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
+const verifyLimiter = rateLimit({ windowMs: 60_000, limit: env.NODE_ENV === 'test' ? 10_000 : 10, standardHeaders: true, legacyHeaders: false, keyGenerator: (req) => `verify:${req.auth?.sub ?? 'anon'}`, message: { success: false, error: { code: 'RATE_LIMITED', message: 'Too many route verification requests, try again in a minute' } } });
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/evidence`, ...review, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await ev.sessionEvidence(await sess.sessionOf(A(req), p.projectId, p.sessionId))); }));
+// Raw 10 s readings of ONE stop (config v4), paged. Same people as the verification view.
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/stationary-episodes/:episodeId/observations`, ...opsOnly, asyncHandler(async (req, res) => { const { episodeId, ...rest } = req.params as Record<string, string>; const p = sess.sessionParam.parse(rest); const s = await sess.sessionOf(A(req), p.projectId, p.sessionId); ok(res, await raw.observationsOf(s._id, raw.episodeParam.parse(episodeId), raw.observationsQuery.parse(req.query))); }));
+projectLifecycleRouter.get(`${base}/sessions/:sessionId/verification`, ...opsOnly, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await verify.verificationView(await sess.sessionOf(A(req), p.projectId, p.sessionId) as never)); }));
+projectLifecycleRouter.post(`${base}/sessions/:sessionId/road-match`, ...opsOnly, verifyLimiter, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); z.object({}).strict().parse(req.body ?? {}); ok(res, await verify.requestRoadMatch(A(req), await sess.sessionOf(A(req), p.projectId, p.sessionId) as never)); }));
+projectLifecycleRouter.post(`${base}/sessions/:sessionId/estimated-route`, ...opsOnly, verifyLimiter, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); ok(res, await verify.requestEstimate(A(req), await sess.sessionOf(A(req), p.projectId, p.sessionId) as never, verify.estimateBody.parse(req.body ?? {}))); }));
+projectLifecycleRouter.post(`${base}/sessions/:sessionId/gaps/:gapId/review`, ...opsOnly, asyncHandler(async (req, res) => { const p = sess.sessionParam.parse(req.params); const gapId = z.string().trim().min(10).max(120).parse(req.params.gapId); ok(res, await ev.reviewGap(A(req), await sess.sessionOf(A(req), p.projectId, p.sessionId) as never, gapId, ev.gapReviewBody.parse(req.body))); }));
 projectLifecycleRouter.post(`${base}/sessions/:sessionId/capture-requests`, authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => { const p = cap.captureParam.parse(req.params); ok(res, await cap.requestCapture(A(req), p.projectId, p.sessionId)); }));
 projectLifecycleRouter.get(`${base}/sessions/:sessionId/capture-requests/latest`, ...review, asyncHandler(async (req, res) => { const p = cap.captureParam.parse(req.params); ok(res, await cap.latestCapture(A(req), p.projectId, p.sessionId)); }));
