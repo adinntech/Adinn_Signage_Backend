@@ -21,6 +21,9 @@ async function main() {
   startOrphanCleanup(); // off unless STORAGE_ORPHAN_CLEANUP_HOURS is set
   startTrackingSweep();
   startFixRetention();
+  // Effective Google route switches as THIS process read them (names, modes and key presence only; never a key value). `.env.<NODE_ENV>` is
+  // loaded before `.env` and dotenv never overrides a value already set, so a value in `.env.<NODE_ENV>` wins. A change needs a restart.
+  console.info(JSON.stringify({ evt: 'google_route_config', nodeEnv: env.NODE_ENV, envFileFirst: `.env.${env.NODE_ENV}`, estimatedRoute: env.TRACKING_ROAD_ROUTE, estimatedRouteKey: !!env.GOOGLE_MAPS_API_KEY, roadsMatch: env.GOOGLE_ROADS_MATCH, roadsKey: !!(env.GOOGLE_ROADS_API_KEY || env.GOOGLE_MAPS_API_KEY), roadsAutoMatch: env.GOOGLE_ROADS_AUTO_MATCH }));
   startRouteJobs(); // route-job metadata queue (no road-service calls; off unless TRACKING_ROAD_ROUTE or TRACKING_ROUTE_JOBS is on)
   startAutoRoadMatch(); // automatic Google Roads match after End (off unless GOOGLE_ROADS_AUTO_MATCH=true)
   startAutomation(); // Start reminders, Operations escalation and the 21:30 automatic End (each off until its START_REMINDER_ENABLED / SESSION_AUTO_END_ENABLED flag is true)
