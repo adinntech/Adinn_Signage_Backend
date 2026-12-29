@@ -9,6 +9,7 @@ import { startOrphanCleanup, watchProjectDeletes } from './modules/files/orphans
 import { startTrackingSweep, startFixRetention } from './modules/project-lifecycle/tracking.service';
 import { startAutomation } from './modules/project-lifecycle/automation.service';
 import { startRouteJobs } from './modules/project-lifecycle/road-route.jobs';
+import { startAutoRoadMatch } from './modules/project-lifecycle/road-match.auto';
 import { startNotificationCleanup, startNotificationRetry } from './modules/notifications/notification.service';
 
 async function main() {
@@ -21,6 +22,7 @@ async function main() {
   startTrackingSweep();
   startFixRetention();
   startRouteJobs(); // route-job metadata queue (no road-service calls; off unless TRACKING_ROAD_ROUTE or TRACKING_ROUTE_JOBS is on)
+  startAutoRoadMatch(); // automatic Google Roads match after End (off unless GOOGLE_ROADS_AUTO_MATCH=true)
   startAutomation(); // Start reminders, Operations escalation and the 21:30 automatic End (each off until its START_REMINDER_ENABLED / SESSION_AUTO_END_ENABLED flag is true)
   startNotificationCleanup(); // deletes read notifications after NOTIFICATION_READ_RETENTION_DAYS
   startNotificationRetry(); // re-sends emails that failed or were interrupted by a restart

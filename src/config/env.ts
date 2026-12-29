@@ -70,6 +70,8 @@ const schema = z
      * Keys stay on the server: GOOGLE_ROADS_API_KEY / GOOGLE_ROUTES_API_KEY, each falling back to GOOGLE_MAPS_API_KEY when empty.
      */
     GOOGLE_ROADS_MATCH: z.enum(['OFF', 'GOOGLE', 'MOCK']).default('OFF'),
+    /** Automatic Roads match after every session End (road-match.auto.ts). Off by default; needs GOOGLE_ROADS_MATCH configured too. */
+    GOOGLE_ROADS_AUTO_MATCH: z.enum(['true', 'false']).default('false').transform((v) => v === 'true'),
     GOOGLE_ROADS_API_KEY: z.string().default(''),
     GOOGLE_ROADS_DAILY_REQUESTS: z.coerce.number().int().min(0).max(100000).default(200),
     GOOGLE_ROUTES_ESTIMATE: z.enum(['OFF', 'GOOGLE', 'MOCK']).default('OFF'),

@@ -92,6 +92,28 @@ const sessionSchema = new Schema(
     forcedBy: { type: Schema.Types.ObjectId, ref: 'User', default: null },
     forceReason: { type: String, default: null },
     /**
+     * Automatic Google Roads match after the session ended (metadata only; the geometry lives in RoadMatch, 30-day TTL).
+     * state: QUEUED (waiting for the worker) / PROCESSING (leased) / COMPLETED / PARTIAL / NO_MOVEMENT / FAILED / RETRY_PENDING / BUDGET_DEFERRED / DISABLED.
+     * `nextAt` = when the worker may look at it again (also the lease while PROCESSING). Never changes the session itself.
+     */
+    autoRoadMatch: {
+      type: new Schema(
+        {
+          state: { type: String, enum: ['QUEUED', 'PROCESSING', 'COMPLETED', 'PARTIAL', 'NO_MOVEMENT', 'FAILED', 'RETRY_PENDING', 'BUDGET_DEFERRED', 'DISABLED'], required: true },
+          trigger: { type: String, default: null },
+          queuedAt: Date,
+          nextAt: Date,
+          lastRunAt: { type: Date, default: null },
+          attempts: { type: Number, default: 0 },
+          lastStatus: { type: String, default: null },
+          lastError: { type: String, default: null },
+          requests: { type: Number, default: 0 },
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
+    /**
      * GPS tracking health, kept apart from the work session: a GPS problem never ends, completes or reopens the session.
      * `lastFixAt` = capture time of the newest accepted fix; `lastSyncAt` = when the server last accepted anything for it.
      */
@@ -172,6 +194,7 @@ const sessionSchema = new Schema(
 sessionSchema.index({ assignee: 1, startKey: 1 }, { unique: true });
 sessionSchema.index({ lifecycle: 1, startedAt: -1 });
 sessionSchema.index({ project: 1, startedAt: -1 });
+sessionSchema.index({ 'autoRoadMatch.nextAt': 1 }, { sparse: true });
 sessionSchema.index({ 'endLocation.status': 1 }, { sparse: true }); // PENDING_SYNC sweep of the automatic End location
 export const ProjectWorkSession = model('ProjectWorkSession', sessionSchema);
 

@@ -227,7 +227,8 @@ const RETRY_WAIT_MS = 800;
 
 /* ------------------------------------------------ Roads: request ------------------------------------------------ */
 
-export async function requestRoadMatch(actor: Actor, s: Sess) {
+/** `actor` null = the automatic match after End (no human: requestedBy stays null and no AuditLog row; the session's autoRoadMatch is the trail). */
+export async function requestRoadMatch(actor: Actor | null, s: Sess) {
   const cfg = verifyConfig().roads;
   if (cfg.status === 'DISABLED' || cfg.status === 'CONFIGURATION_REQUIRED') return { status: cfg.status, setup: cfg.setup, match: null };
   const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('eventId lat lng accuracy speed bearing capturedAt captureReason deviceId verification source').sort({ capturedAt: 1 }).lean();
@@ -239,7 +240,7 @@ export async function requestRoadMatch(actor: Actor, s: Sess) {
   const now = new Date();
   const provider = env.GOOGLE_ROADS_MATCH === 'MOCK' ? 'MOCK' : 'GOOGLE_ROADS';
   const claim = await claimRecord(RoadMatch, { session: s._id, inputHash, processingVersion: ROADS_PROCESSING_VERSION }, {
-    project: s.project, session: s._id, processingVersion: ROADS_PROCESSING_VERSION, inputHash, provider, inputPoints: sel.inputPoints, skipped: sel.skipped, requestedBy: new Types.ObjectId(actor.id), expireAt: expiry(now),
+    project: s.project, session: s._id, processingVersion: ROADS_PROCESSING_VERSION, inputHash, provider, inputPoints: sel.inputPoints, skipped: sel.skipped, requestedBy: actor ? new Types.ObjectId(actor.id) : null, expireAt: expiry(now),
   }, now);
   if (!claim.mine) return { status: claim.doc.status, cached: true, match: matchView(claim.doc, readings) };
 
@@ -287,8 +288,8 @@ export async function requestRoadMatch(actor: Actor, s: Sess) {
     { $set: { status, segments, requests, matchedPoints: ok.reduce((n, x) => n + (x.matchedInputs as number), 0), lowConfidenceM: ok.length ? ok.reduce((n, x) => n + (x.lowConfidenceM as number), 0) : null, distanceM: ok.length ? ok.reduce((n, x) => n + (x.distanceM as number), 0) : null, gapCount: Math.max(0, sel.segments.length - 1), error: firstError, finishedAt: new Date() } },
     { returnDocument: 'after' },
   ).lean();
-  await recordAudit({ actor, action: 'ROAD_MATCH_REQUESTED', entity: 'ProjectWorkSession', entityId: String(s._id), project: s.project, reason: `${status} (${requests} request(s))` }).catch(() => undefined);
-  return { status, cached: false, match: doc ? matchView(doc, readings) : null };
+  if (actor) await recordAudit({ actor, action: 'ROAD_MATCH_REQUESTED', entity: 'ProjectWorkSession', entityId: String(s._id), project: s.project, reason: `${status} (${requests} request(s))` }).catch(() => undefined);
+  return { status, cached: false, requests, match: doc ? matchView(doc, readings) : null };
 }
 
 type Reading = { lat: number; lng: number; at: Date };
@@ -437,6 +438,7 @@ export async function verificationView(s: Sess) {
     distances: evidence.distances, counts: evidence.counts, sync: evidence.sync, distanceVersion: evidence.distanceVersion,
     stationaryCheckpoints: checkpoints, stationaryRadiusM: radiusFor(s),
     roadMatch: match ? matchView(match, readingsById(trust.fixes), roadsInputHash(roadsSegments(s, trust.fixes))) : null,
+    autoMatch: (s as unknown as { autoRoadMatch?: Record<string, unknown> | null }).autoRoadMatch ? (({ state, trigger, queuedAt, lastRunAt, attempts, lastStatus, lastError, requests }) => ({ state, trigger, queuedAt, lastRunAt, attempts, lastStatus, lastError, requests }))((s as unknown as { autoRoadMatch: Record<string, unknown> }).autoRoadMatch) : null,
     lastAttempt: newest ? { status: newest.status, error: newest.error ?? null, at: newest.startedAt } : null,
     estimate: est ? estimateView(est, null) : null,
     notes: {
