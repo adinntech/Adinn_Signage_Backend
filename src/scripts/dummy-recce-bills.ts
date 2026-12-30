@@ -90,7 +90,15 @@ async function make(project: { _id: Types.ObjectId; code: string } & Record<stri
     const already = waiting.reduce((n, b) => n + b.amountPaise, 0);
     let amounts: number[];
     let label = '';
-    if (!flows) {
+    const want = arg('--amount');
+    if (want) {
+      // 2026-12-29: --amount <rupees> = bills for exactly this total; the part above the open first release is a separate overflow bill set.
+      const target = Math.round(Number(want) * 100);
+      if (!Number.isFinite(target) || target <= 0) throw new Error('--amount must be a positive number of rupees');
+      const first = Math.min(target, Math.max(0, m.open - already));
+      amounts = [...split(first), ...split(target - first)];
+      label = ` [amount ${rupees(target)}: ${rupees(first)} inside the open first release, ${rupees(target - first)} overflow]`;
+    } else if (!flows) {
       amounts = split(m.open - already);
     } else {
       const flow = FLOWS[i % FLOWS.length]!;

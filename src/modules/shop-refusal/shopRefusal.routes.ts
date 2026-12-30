@@ -1,7 +1,7 @@
-import { Router, type Request, type Response } from 'express';
+import { Router, type NextFunction, type Request, type Response } from 'express';
 import multer from 'multer';
 import { z } from 'zod';
-import { authenticate, requireRole } from '../../common/auth.middleware';
+import { authenticate, requireAnyPermission, requireRole } from '../../common/auth.middleware';
 import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
 import { env } from '../../config/env';
@@ -52,6 +52,17 @@ shopRefusalRouter.post('/recce-review/refusals/:id/reject', ...review, asyncHand
 shopRefusalRouter.post('/recce-review/refusals/:id/revert', ...review, asyncHandler(async (req, res) => ok(res, await svc.revertRefusal(actorOf(req), idParam.parse(req.params).id, svc.revertBody.parse(req.body ?? {})))));
 
 // Recce Tracking -> Recce Bills -> Vendor: consolidated vendor amounts (Recce Operations / Coordinator / Super Admin).
-shopRefusalRouter.get('/cost/vendor-summary', authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR'), asyncHandler(async (req, res) => {
-  ok(res, await svc.vendorSummary(actorOf(req), z.object({ projectId: objectId }).strict().parse(req.query).projectId));
+// 2026-12-29: Operation Head / CMD read the same vendor money (permission inhouse:approve-head / -cmd), every project, read only.
+const OPS_ROLES = ['OPERATIONS', 'RECCE_COORDINATOR', 'SUPER_ADMIN'];
+const opsOrApprover = (req: Request, res: Response, next: NextFunction) =>
+  requireRole('OPERATIONS', 'RECCE_COORDINATOR')(req, res, (e?: unknown) => (e ? requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd')(req, res, next) : next()));
+const isApprover = (req: Request) => !OPS_ROLES.includes(String(req.auth?.role));
+shopRefusalRouter.get('/cost/vendor-summary', authenticate, opsOrApprover, asyncHandler(async (req, res) => {
+  ok(res, await svc.vendorSummary(actorOf(req), z.object({ projectId: objectId }).strict().parse(req.query).projectId, isApprover(req)));
+}));
+shopRefusalRouter.get('/cost/vendor-projects', authenticate, requireAnyPermission('inhouse:approve-head', 'inhouse:approve-cmd'), asyncHandler(async (_req, res) => ok(res, await svc.vendorProjects())));
+// One vendor shop of that summary: boards + recce / refusal history (read only).
+shopRefusalRouter.get('/cost/vendor-summary/shops/:siteId', authenticate, opsOrApprover, asyncHandler(async (req, res) => {
+  const q = z.object({ projectId: objectId }).strict().parse(req.query);
+  ok(res, await svc.vendorShopDetail(actorOf(req), q.projectId, siteParam.parse(req.params).siteId, isApprover(req)));
 }));

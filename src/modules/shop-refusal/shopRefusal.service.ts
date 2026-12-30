@@ -18,7 +18,8 @@ import { assertSessionForWrite, claimUnassignedSite, sessionStatus } from '../pr
 import { Project } from '../projects/project.model';
 import { CLOSED_PROJECT, assertCanSeeProject, assertProjectOpen, nameMap, oid, shopDisplayName, siteLabel, stageRecipients } from '../recce-review/recceReview.common';
 import { mySite } from '../recce-review/recceReview.field';
-import { RecceSubmission } from '../recce-review/recceReview.model';
+import { CATEGORY_LABEL, RecceSubmission } from '../recce-review/recceReview.model';
+import { presentShopUnits } from '../recce-review/recceReview.units';
 import { assignmentKeyOf, contactStateOf, effectiveStatus, reopenContact } from '../shop-contact/shopContact.service';
 import { Site } from '../sites/site.model';
 import { Vendor } from '../vendors/vendor.model';
@@ -566,21 +567,47 @@ async function reconcileShop(r: RefusalLean, site: SiteLean) {
 
 /* ------------------------------------------------------------------ vendor money (Recce Tracking -> Recce Bills -> Vendor) */
 
+/** Where one vendor shop stands (2026-12-29). A rejected recce is shown as REWORK: the shop goes back to the vendor, never closed. */
+export type VendorShopStatus = 'APPROVED' | 'REFUSED' | 'REFUSAL_PENDING' | 'PENDING_APPROVAL' | 'REWORK' | 'NOT_STARTED';
+type SubLean = { status?: string; currentVersion?: number; summary?: { units?: number; approved?: number; underReview?: number; rework?: number }; updatedAt?: Date };
+type VendorShopRow = {
+  siteId: string; siteCode: string; shopName: string; vendorId: string; status: VendorShopStatus;
+  boards: { total: number; approved: number; rework: number; pending: number };
+  ratePaise: number | null; eligible: number; deduction: number; pending: number; refusalId: string | null; updatedAt: Date | null;
+};
+function shopStatusOf(refusal: string | undefined, sub: SubLean | undefined): VendorShopStatus {
+  if (refusal === 'APPROVED') return 'REFUSED';
+  if (refusal === 'PENDING_REVIEW') return 'REFUSAL_PENDING';
+  if (!sub) return 'NOT_STARTED';
+  if (sub.status === 'APPROVED') return 'APPROVED';
+  if (sub.status === 'REWORK_REQUIRED' || sub.status === 'REJECTED' || (sub.summary?.rework ?? 0) > 0 || (sub.status === 'IN_PROGRESS' && (sub.currentVersion ?? 0) > 0)) return 'REWORK';
+  if (sub.status === 'SUBMITTED' || sub.status === 'UNDER_REVIEW') return 'PENDING_APPROVAL';
+  return 'NOT_STARTED';
+}
+
 /**
  * Consolidated vendor amounts of one project, per vendor and in total (paise). Per shop the entitlement is at most 100% of its rate:
  * an approved refusal = its frozen 50% (capped at the current rate), else an APPROVED recce = 100%, else nothing yet (pending work).
  * Never both. No vendor payment ledger exists in this system, so "previously paid" is 0 and payment is locked until the project is
  * COMPLETED; nothing here pays, deducts or recovers anything.
  */
-export async function vendorSummary(actor: Actor, projectId: string) {
-  if (!MONEY_ROLES.includes(actor.role)) throw AppError.forbidden();
-  await assertReviewAccess(actor, projectId);
+export async function vendorSummary(actor: Actor, projectId: string, approver = false) {
+  // Operation Head / CMD (2026-12-29): the route checks their permission; they see every project, read only.
+  if (!approver) {
+    if (!MONEY_ROLES.includes(actor.role)) throw AppError.forbidden();
+    await assertReviewAccess(actor, projectId);
+  }
+  return vendorMoneyOf(projectId);
+}
+
+/** The vendor money of one project, without the access check (callers check it). */
+async function vendorMoneyOf(projectId: string) {
   const project = await Project.findOne({ _id: projectId, deletedAt: null }).select('code name status').lean();
   if (!project) throw AppError.notFound('Project not found');
   const sites = await Site.find({ project: oid(projectId), deletedAt: null, channel: 'VENDOR' }).select('vendor assignedTo siteCode shopName dealerName').lean();
   const [rates, subs, refusals] = await Promise.all([
     vendorRatesFor(projectId),
-    RecceSubmission.find({ site: { $in: sites.map((s) => s._id) } }).select('site status').lean(),
+    RecceSubmission.find({ site: { $in: sites.map((s) => s._id) } }).select('site status currentVersion summary updatedAt').lean(),
     ShopRefusal.find({ site: { $in: sites.map((s) => s._id) } }).sort({ createdAt: -1 }).select('-photo -voice').lean(),
   ]);
   const subBy = new Map(subs.map((s) => [String(s.site), s]));
@@ -592,6 +619,7 @@ export async function vendorSummary(actor: Actor, projectId: string) {
 
   type Row = { vendorId: string; name: string; code: string | null; shops: number; rateMissing: number; allocated: number; normalEligible: number; normalShops: number; refusalEligible: number; refusalShops: number; refusalPending: number; refusalDeduction: number; pending: number; pendingShops: number; totalEligible: number; paid: number; payable: number };
   const rows = new Map<string, Row>();
+  const shops: VendorShopRow[] = [];
   const rowOf = (vid: string) => {
     let row = rows.get(vid);
     if (!row) {
@@ -611,6 +639,13 @@ export async function vendorSummary(actor: Actor, projectId: string) {
     if (ratePaise == null) row.rateMissing++;
     else row.allocated += ratePaise;
     const ref = activeBy.get(String(s._id));
+    const sub = subBy.get(String(s._id)) as SubLean | undefined;
+    const shop: VendorShopRow = {
+      siteId: String(s._id), siteCode: s.siteCode ?? '', shopName: shopDisplayName(s) ?? '', vendorId: vid, status: shopStatusOf(ref?.status, sub),
+      boards: { total: sub?.summary?.units ?? 0, approved: sub?.summary?.approved ?? 0, rework: sub?.summary?.rework ?? 0, pending: sub?.summary?.underReview ?? 0 },
+      ratePaise, eligible: 0, deduction: 0, pending: 0, refusalId: ref ? String(ref._id) : null, updatedAt: (ref?.status === 'APPROVED' ? ref.approval?.at : null) ?? sub?.updatedAt ?? ref?.createdAt ?? null,
+    };
+    shops.push(shop);
     if (ref?.status === 'APPROVED') {
       // Frozen at approval; capped at today's rate so one shop never exceeds 100%.
       const frozen = ref.entitlement?.status === 'ELIGIBLE' ? (ref.entitlement.amountPaise ?? 0) : 0;
@@ -618,16 +653,20 @@ export async function vendorSummary(actor: Actor, projectId: string) {
       row.refusalEligible += amount;
       row.refusalShops++;
       if (ratePaise != null) row.refusalDeduction += ratePaise - amount;
+      shop.eligible = amount;
+      shop.deduction = ratePaise == null ? 0 : ratePaise - amount;
       continue;
     }
     if (ref?.status === 'PENDING_REVIEW') row.refusalPending++;
     if (!ref && subBy.get(String(s._id))?.status === 'APPROVED' && ratePaise != null) {
       row.normalEligible += ratePaise;
       row.normalShops++;
+      shop.eligible = ratePaise;
       continue;
     }
     row.pendingShops++;
     if (ratePaise != null) row.pending += ratePaise;
+    shop.pending = ratePaise ?? 0;
   }
   for (const row of rows.values()) {
     row.totalEligible = row.normalEligible + row.refusalEligible;
@@ -650,6 +689,7 @@ export async function vendorSummary(actor: Actor, projectId: string) {
       totalEligible: sum('totalEligible'), paid: sum('paid'), payable: sum('payable'),
     },
     vendors,
+    shops: shops.sort((a, b) => a.siteCode.localeCompare(b.siteCode, undefined, { numeric: true })),
     revertedHistory: reverted.map((r) => {
       const s = siteBy.get(String(r.site));
       return {
@@ -660,4 +700,102 @@ export async function vendorSummary(actor: Actor, projectId: string) {
       };
     }),
   };
+}
+
+/* ------------------------------------------------------------------ one vendor shop: boards + history (read only, 2026-12-29) */
+
+type HistoryItem = { at: Date | string | null; kind: string; title: string; by: string | null; role: string | null; boards: string[]; note: string; amountPaise: number | null };
+const REFUSAL_EVENT: Record<string, string> = { SUBMITTED: 'Refusal submitted', APPROVED: 'Refusal approved', REJECTED: 'Refusal rejected', REVERTED: 'Refusal reverted (shop reopened)' };
+
+/**
+ * Recce Tracking -> Recce Bills -> Vendor -> a shop: its boards (status, size, current photos, who approved) and one timeline of the
+ * recce versions, Ops / CS decisions and refusal events, oldest first. Same access as the vendor summary.
+ */
+export async function vendorShopDetail(actor: Actor, projectId: string, siteId: string, approver = false) {
+  if (!approver) {
+    if (!MONEY_ROLES.includes(actor.role)) throw AppError.forbidden();
+    await assertReviewAccess(actor, projectId);
+  }
+  const site = await Site.findOne({ _id: oid(siteId), project: oid(projectId), deletedAt: null, channel: 'VENDOR' }).select('siteCode shopName dealerName').lean();
+  if (!site) throw AppError.notFound('Shop not found');
+  const [sub, refusals] = await Promise.all([
+    RecceSubmission.findOne({ site: site._id }).lean<Record<string, any>>(),
+    ShopRefusal.find({ site: site._id }).sort({ createdAt: 1 }).select('-voice').lean<RefusalLean[]>(),
+  ]);
+  const boards = sub ? await presentShopUnits(sub) : [];
+  const history: HistoryItem[] = [];
+  // Recce: one entry per submit and per decision; the boards of the same action at the same minute are put together.
+  const grouped = new Map<string, HistoryItem>();
+  const add = (h: HistoryItem) => {
+    const key = [h.kind, h.by, h.role, h.at ? new Date(h.at).toISOString().slice(0, 16) : '', h.note].join('|');
+    const had = grouped.get(key);
+    if (had) { had.boards.push(...h.boards); return; }
+    grouped.set(key, h);
+    history.push(h);
+  };
+  for (const b of boards as any[]) {
+    for (const u of b.units ?? []) {
+      const label = `${b.name} ${u.unitId}`;
+      for (const v of u.versions ?? []) {
+        add({ at: v.submittedAt, kind: v.version > 1 ? 'RESUBMITTED' : 'SUBMITTED', title: v.version > 1 ? `Recce re-submitted (v${v.version})` : 'Recce submitted', by: v.submittedBy, role: 'Vendor', boards: [label], note: '', amountPaise: null });
+        for (const r of v.reviews ?? []) {
+          if (!['APPROVED', 'REJECTED', 'REVERTED'].includes(r.decision)) continue;
+          const reasons = (r.items ?? []).map((i: any) => `${i.categoryLabel ?? (i.kind === 'MEASUREMENT' ? 'Measurement' : 'Photo')}: ${i.reason}`);
+          const note = [r.decision === 'REVERTED' ? r.revertReason : null, r.comment, ...reasons].filter(Boolean).join(' · ');
+          const title = r.decision === 'APPROVED' ? `Approved by ${r.stageLabel}` : r.decision === 'REVERTED' ? `Approval reverted by ${r.stageLabel}, sent for rework` : `Sent for rework by ${r.stageLabel}`;
+          add({ at: r.decidedAt, kind: r.decision === 'APPROVED' ? 'APPROVED' : 'REWORK', title, by: r.reviewer, role: r.stageLabel, boards: [label], note, amountPaise: null });
+        }
+      }
+    }
+  }
+  const names = await nameMap(refusals.flatMap((r) => (r.events ?? []).map((e: any) => e.by)).filter(Boolean));
+  for (const r of refusals) {
+    for (const e of r.events ?? []) {
+      const note = e.kind === 'SUBMITTED' ? [r.reasonLabel, r.remarks].filter(Boolean).join(' · ') : (e.note ?? '');
+      const amount = e.kind === 'APPROVED' ? (r.entitlement?.amountPaise ?? r.revert?.previousEntitlement?.amountPaise ?? null) : e.kind === 'REVERTED' ? (r.revert?.previousEntitlement?.amountPaise ?? null) : null;
+      history.push({ at: e.at, kind: `REFUSAL_${e.kind}`, title: REFUSAL_EVENT[e.kind] ?? e.kind, by: e.by ? (names.get(String(e.by)) ?? null) : null, role: e.role ?? null, boards: [], note, amountPaise: amount });
+    }
+  }
+  history.sort((a, b) => (a.at ? +new Date(a.at) : 0) - (b.at ? +new Date(b.at) : 0));
+  return {
+    site: { id: String(site._id), siteCode: site.siteCode ?? '', shopName: shopDisplayName(site) },
+    recce: sub ? { status: sub.status as string, version: (sub.currentVersion as number) ?? 0 } : null,
+    boards: (boards as any[]).map((b) => ({
+      key: b.key, name: b.name, units: (b.units ?? []).map((u: any) => {
+        const cur = (u.versions ?? []).find((v: any) => v.version === u.currentVersion);
+        const ok = (cur?.reviews ?? []).find((r: any) => r.decision === 'APPROVED');
+        const ids = new Set((cur?.photos ?? []).map(String));
+        return {
+          unitId: u.unitId, status: u.status, version: u.currentVersion ?? 0, measurement: u.measurement ?? null,
+          approvedBy: ok ? { name: ok.reviewer, stage: ok.stageLabel, at: ok.decidedAt } : null,
+          photos: (u.photos ?? []).filter((p: any) => ids.has(String(p.id))).map((p: any) => ({ id: p.id, url: p.editedUrl ?? p.url, label: CATEGORY_LABEL[p.category as keyof typeof CATEGORY_LABEL] ?? p.category })),
+        };
+      }),
+    })),
+    refusals: refusals.map((r) => ({ id: String(r._id), status: r.status as string, reasonLabel: r.reasonLabel as string, photoFileId: r.photo?.fileId ? String(r.photo.fileId) : null, at: r.createdAt })),
+    history,
+  };
+}
+
+/* ------------------------------------------------------------------ Operation Head / CMD: every project with vendor shops (read only, 2026-12-29) */
+
+/** One row per project that has vendor shops: the vendors, shop counts by status and the money (paise), as the vendor summary shows it. */
+export async function vendorProjects() {
+  const ids = await Site.distinct('project', { deletedAt: null, channel: 'VENDOR', vendor: { $ne: null } });
+  const projects = await Project.find({ _id: { $in: ids }, deletedAt: null }).select('code name status client clientDetails updatedAt').sort({ updatedAt: -1 }).lean();
+  const rows: Record<string, unknown>[] = [];
+  for (let i = 0; i < projects.length; i += 5) {
+    rows.push(...(await Promise.all(projects.slice(i, i + 5).map(async (p) => {
+      const [d, client] = await Promise.all([vendorMoneyOf(String(p._id)), clientNameOf(p as never).catch(() => null)]);
+      const count = (st: VendorShopStatus[]) => d.shops.filter((x) => st.includes(x.status)).length;
+      return {
+        projectId: String(p._id), code: p.code ?? '', name: p.name ?? '', client: client ?? '', status: p.status, completed: d.project.completed, locked: d.paymentLocked,
+        vendors: d.vendors.map((v) => v.name), shops: d.totals.shops,
+        counts: { approved: count(['APPROVED']), refused: count(['REFUSED']), pending: count(['PENDING_APPROVAL', 'REFUSAL_PENDING']), rework: count(['REWORK']), notStarted: count(['NOT_STARTED']) },
+        allocated: d.totals.allocated, totalEligible: d.totals.totalEligible, pending: d.totals.pending, refusalDeduction: d.totals.refusalDeduction, paid: d.totals.paid, payable: d.totals.payable,
+        updatedAt: (p as { updatedAt?: Date }).updatedAt ?? null,
+      };
+    }))));
+  }
+  return rows;
 }

@@ -19,6 +19,55 @@ import { Suspense } from '../suspense/suspense.model';
 import { Site } from '../sites/site.model';
 import { RecceBill, type BillStage, type RecceBillStatus } from './recceBill.model';
 import { overflowMoney, overflowOf, overflowPayouts, pendingReleases, releaseOverflow, splitOf, stateOf } from './recceBill.overflow';
+import { InhouseAllowanceRequest } from '../inhouse-allowance/inhouseAllowance.model';
+
+// ---------- 2026-12-29: Accounts' answer on the overflow release mails (read from their reply, or marked by hand) ----------
+type OverflowAccounts = { paid: number; awaiting: number; rejected: number; review: number; failed: number; mails: number; last: { status: string | null; from: string | null; at: Date | null; snippet: string | null } | null };
+const accStatus = (r: { status: string; paymentStatus?: string | null }) => (r.status === 'FAILED' ? 'FAILED' : r.paymentStatus ?? 'AWAITING');
+const r2a = (n: number) => Math.round(n * 100) / 100;
+/** Per person: the overflow amounts Accounts paid / not answered yet / rejected / to check, and mails that failed. Status only. */
+async function overflowAccounts(projectId: string, userId?: string) {
+  const recs = await InhouseAllowanceRequest.find({ project: projectId, source: 'OVERFLOW_RELEASE', ...(userId ? { user: userId } : {}) })
+    .select('user status totalAmount paymentStatus paymentReply').lean();
+  const out = new Map<string, OverflowAccounts>();
+  for (const r of recs) {
+    const k = String(r.user);
+    const x = out.get(k) ?? { paid: 0, awaiting: 0, rejected: 0, review: 0, failed: 0, mails: 0, last: null };
+    const s = accStatus(r as never);
+    const key = s === 'PAID' ? 'paid' : s === 'REJECTED' ? 'rejected' : s === 'REVIEW' ? 'review' : s === 'FAILED' ? 'failed' : 'awaiting';
+    x[key] = r2a(x[key] + (r.totalAmount ?? 0));
+    x.mails += 1;
+    const p = r.paymentReply as { status?: string; from?: string; receivedAt?: Date; at?: Date; snippet?: string } | null | undefined;
+    const at = p ? p.receivedAt ?? p.at ?? null : null;
+    if (p && (!x.last?.at || (at && at > x.last.at))) x.last = { status: p.status ?? null, from: p.from ?? null, at, snippet: p.snippet ?? null };
+    out.set(k, x);
+  }
+  return out;
+}
+/** The whole project (Recce Tracking with no person picked): every person's amounts added. */
+function addAccounts(list: OverflowAccounts[]): OverflowAccounts | null {
+  if (!list.length) return null;
+  return list.reduce((t, x) => ({
+    paid: r2a(t.paid + x.paid), awaiting: r2a(t.awaiting + x.awaiting), rejected: r2a(t.rejected + x.rejected), review: r2a(t.review + x.review), failed: r2a(t.failed + x.failed),
+    mails: t.mails + x.mails, last: !t.last?.at || (x.last?.at && x.last.at > t.last.at) ? x.last ?? t.last : t.last,
+  }));
+}
+/** Each bill with a released overflow: Accounts' answer on the overflow mail that carried it (its row reads "Overflow · <bill no> ..."). */
+async function withOverflowAccounts<T extends { billNo: string; projectId: string; overflow?: { paidAt?: unknown } | null }>(list: T[]): Promise<T[]> {
+  const paid = list.filter((b) => b.overflow?.paidAt);
+  if (!paid.length) return list;
+  const recs = await InhouseAllowanceRequest.find({ source: 'OVERFLOW_RELEASE', project: { $in: [...new Set(paid.map((b) => b.projectId))] } })
+    .select('project status paymentStatus rows createdAt').sort({ createdAt: 1 }).lean();
+  const st = new Map<string, string>();
+  for (const r of recs) for (const row of r.rows ?? []) {
+    const m = /^Overflow · (\S+)/.exec(row.description ?? '');
+    if (m) st.set(`${String(r.project)}:${m[1]}`, accStatus(r as never));
+  }
+  return list.map((b) => {
+    const s = b.overflow?.paidAt ? st.get(`${b.projectId}:${b.billNo}`) : undefined;
+    return s ? { ...b, overflow: { ...b.overflow!, accounts: s } } : b;
+  });
+}
 
 /* ------------------------------------------------------------------ input rules */
 
@@ -404,6 +453,7 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery
   const releases = await pendingReleases(q.projectId, q.userId);
   const payouts = await overflowPayouts(q.projectId, q.userId);
   const releaseNames = await namesOf([...releases, ...payouts].map((r) => new Types.ObjectId(r.userId)));
+  const accounts = await overflowAccounts(q.projectId, q.userId);
   return {
     projectId: q.projectId,
     summary: overview(all as never),
@@ -415,7 +465,9 @@ export async function reviewList(actor: Actor, q: z.infer<typeof reviewListQuery
     // 2026-12-20: CMD-approved overflow above the allocation waiting for Operations to release it.
     payouts: payouts.map((r) => ({ ...r, name: releaseNames.get(r.userId)?.name ?? null })),
     people: [...people.entries()].map(([id, p]) => ({ id, name: p.name })),
-    bills: await presentAll(shown as never),
+    // 2026-12-29: Accounts' answer on the overflow release mails (the person picked, or the whole project).
+    overflowAccounts: q.userId ? accounts.get(q.userId) ?? null : addAccounts([...accounts.values()]),
+    bills: await withOverflowAccounts(await presentAll(shown as never)),
   };
 }
 
@@ -718,6 +770,7 @@ export async function approverProject(projectId: string) {
     };
   };
   const excess = new Map(await Promise.all([...by.keys()].map(async (id) => [id, (await projectMoney(projectId, id)).excess] as const)));
+  const accounts = await overflowAccounts(projectId);
   return {
     payouts: payouts.map((r) => ({ ...r, name: uname.get(r.userId)?.name ?? null })),
     id: String(p._id), code: p.code, name: p.name, client: (await clientNameOf(p as never)) ?? null,
@@ -730,6 +783,7 @@ export async function approverProject(projectId: string) {
       summary: (({ submittedBillsCount, submittedBillsAmount, approved, rejected }) => ({ submittedBillsCount, submittedBillsAmount, approved, rejected }))(overview(billsOf(id) as never)),
       excessAmount: (excess.get(id) as { excessAmount?: number } | null | undefined)?.excessAmount ?? null,
       ...timesOf(id),
+      overflowAccounts: accounts.get(id) ?? null,
     })),
   };
 }
@@ -740,7 +794,7 @@ export async function approverList(q: z.infer<typeof approverListQuery>) {
   const bills = await RecceBill.find(filter).sort({ submittedAt: -1, billNo: -1 }).limit(1000).lean();
   const projects = await Project.find({ _id: { $in: [...new Set(bills.map((b) => String(b.project)))] } }).select('code name client clientDetails').lean();
   const pInfo = new Map(await Promise.all(projects.map(async (p) => [String(p._id), { code: p.code, name: p.name, client: (await clientNameOf(p as never)) ?? null }] as const)));
-  const list = await presentAll(bills as never);
+  const list = await withOverflowAccounts(await presentAll(bills as never));
   return list.map((b) => ({ ...b, project: pInfo.get(b.projectId) ?? { code: null, name: null, client: null } }));
 }
 
