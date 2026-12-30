@@ -19,7 +19,7 @@ let mongod: MongoMemoryServer;
 let app: Express;
 let disconnectDb: () => Promise<unknown>;
 let root: string;
-let envRef: { trackingDeviceBound: boolean; TRACKING_CAPTURE_MODE: string; trackingMotionUsers: Set<string>; TRACKING_CONFIG_VERSION: string; GOOGLE_ROADS_MATCH: string; GOOGLE_ROUTES_ESTIMATE: string; GOOGLE_MAPS_API_KEY: string; GOOGLE_ROADS_API_KEY: string; GOOGLE_ROADS_DAILY_REQUESTS: number };
+let envRef: { trackingDeviceBound: boolean; TRACKING_CAPTURE_MODE: string; trackingMotionUsers: Set<string>; TRACKING_CONFIG_VERSION: string; GOOGLE_ROADS_MATCH: string; GOOGLE_ROUTES_ESTIMATE: string; GOOGLE_MAPS_API_KEY: string; GOOGLE_ROADS_API_KEY: string; GOOGLE_ROADS_DAILY_REQUESTS: number; GOOGLE_ROADS_AUTO_MATCH: boolean };
 const tokens: Record<string, string> = {};
 const uid: Record<string, string> = {};
 const as = (r: string) => ({ Authorization: `Bearer ${tokens[r]}` });
@@ -75,7 +75,7 @@ afterAll(async () => {
   await mongod.stop();
   fs.rmSync(root, { recursive: true, force: true });
 });
-beforeEach(() => { envRef.trackingDeviceBound = true; envRef.TRACKING_CAPTURE_MODE = 'INTERVAL'; envRef.TRACKING_CONFIG_VERSION = '1'; envRef.GOOGLE_ROADS_MATCH = 'OFF'; envRef.GOOGLE_ROUTES_ESTIMATE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; envRef.GOOGLE_ROADS_API_KEY = ''; envRef.GOOGLE_ROADS_DAILY_REQUESTS = 200; envRef.trackingMotionUsers = new Set(); emits.length = 0; });
+beforeEach(() => { envRef.trackingDeviceBound = true; envRef.TRACKING_CAPTURE_MODE = 'INTERVAL'; envRef.TRACKING_CONFIG_VERSION = '1'; envRef.GOOGLE_ROADS_MATCH = 'OFF'; envRef.GOOGLE_ROUTES_ESTIMATE = 'OFF'; envRef.GOOGLE_MAPS_API_KEY = ''; envRef.GOOGLE_ROADS_API_KEY = ''; envRef.GOOGLE_ROADS_DAILY_REQUESTS = 200; envRef.GOOGLE_ROADS_AUTO_MATCH = false; envRef.trackingMotionUsers = new Set(); emits.length = 0; });
 
 const GPS = { lat: 9.9, lng: 78.1, accuracy: 12 };
 let seq = 0;
@@ -456,7 +456,8 @@ describe('Phase 7/8 API: evidence, gap review, Roads match and Routes estimate',
     expect(v.body.data.roadMatch.status).toBe('COMPLETED');
     expect(v.body.data.distances.roadMatchedM).not.toBeNull();
     expect(JSON.stringify(v.body.data)).not.toMatch(/key=|AIza/);
-    expect((await api().get(`${base(p, s)}/verification`).set(as('CS'))).status).toBe(403);
+    expect((await api().get(`${base(p, s)}/verification`).set(as('CS'))).status).toBe(200); // CS: read-only view (approved 2026-12-29)
+    expect((await api().get(`${base(p, s)}/verification`).set(as('EXEC'))).status).toBe(403);
     setVerifyProvidersForTests({ roads: null });
   });
   it('Roads (GOOGLE, mocked fetch): one repeat for 503, none for 429; uncertain pieces answer raw readings; a failed attempt never hides the good result', async () => {
@@ -529,6 +530,231 @@ describe('Phase 7/8 API: evidence, gap review, Roads match and Routes estimate',
     const other = await makeProject(1, 'IN_HOUSE');
     const foreign = String((await Site.findOne({ project: other }).lean())!._id);
     expect((await api().post(`${base(p, s)}/estimated-route`).set(as('OPS')).send({ siteIds: [foreign] })).status).toBe(422);
+  });
+});
+
+describe('Automatic Roads match after End', () => {
+  const base = (p: string, s: string) => `/api/v1/recce-review/tracking/projects/${p}/sessions/${s}`;
+  const endOf = (u: string, p: string) => api().post(`/api/v1/recce/projects/${p}/lifecycle/end`).set(as(u)).send({ idempotencyKey: k(), locationUnavailable: { reason: 'TIMEOUT', attemptedAt: new Date().toISOString() } });
+  async function moving() {
+    const p = await makeProject(2, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-auto');
+    const s = await sid('EXEC', p);
+    await post('EXEC', [fix(12, [s], { lat: 9.90 }), fix(11, [s], { lat: 9.902 }), fix(10, [s], { lat: 9.904 }), fix(9, [s], { lat: 9.906 })], { deviceId: 'phone-auto' });
+    return { p, s };
+  }
+  async function setup(calls: number[], provider?: (pts: { lat: number; lng: number }[]) => Promise<unknown>) {
+    const m = await import('../src/modules/project-lifecycle/route-verify.service');
+    m.resetVerifyBudgetForTests();
+    m.setVerifyProvidersForTests({ roads: (provider as never) ?? (async (pts: { lat: number; lng: number }[]) => { calls.push(pts.length); return pts.flatMap((x, i) => [{ lat: x.lat, lng: x.lng, originalIndex: i }, { lat: x.lat + 0.0001, lng: x.lng, originalIndex: null }]); }) });
+    return (await import('../src/modules/project-lifecycle/road-match.auto'));
+  }
+  it('off by default: End queues nothing and no Google call', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK';
+    const calls: number[] = [];
+    const auto = await setup(calls);
+    const { p, s } = await moving();
+    expect((await endOf('EXEC', p)).status).toBe(200);
+    expect((await sessionDoc(s)).autoRoadMatch).toBeUndefined();
+    expect(await auto.runAutoRoadMatch()).toBe(0);
+    expect(calls).toHaveLength(0);
+  });
+  it('End -> QUEUED (End does not wait) -> worker matches once with interpolated geometry; repeat End / repeat run = no duplicate', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK'; envRef.GOOGLE_ROADS_AUTO_MATCH = true;
+    const calls: number[] = [];
+    const auto = await setup(calls);
+    const { p, s } = await moving();
+    expect((await endOf('EXEC', p)).status).toBe(200);
+    expect((await sessionDoc(s)).autoRoadMatch).toMatchObject({ state: 'QUEUED', trigger: 'END' });
+    expect(calls).toHaveLength(0); // the End answer never waited for the provider
+    expect(await auto.queueAutoRoadMatch(s)).toBe(false); // already queued
+    expect(await auto.runAutoRoadMatch()).toBe(1);
+    expect(calls).toHaveLength(1);
+    const d = (await sessionDoc(s)).autoRoadMatch!;
+    expect(d).toMatchObject({ state: 'COMPLETED', attempts: 0, requests: 1 });
+    expect(+d.nextAt!).toBeGreaterThan(Date.now()); // re-check later for late offline readings
+    expect(await auto.runAutoRoadMatch()).toBe(0);
+    const v = await api().get(`${base(p, s)}/verification`).set(as('CS'));
+    expect(v.status).toBe(200);
+    expect(v.body.data.autoMatch.state).toBe('COMPLETED');
+    expect(v.body.data.roadMatch.segments[0].interpolated).toBeGreaterThan(0);
+    // re-check with the same input = stored answer, no new request
+    const { ProjectWorkSession } = await models();
+    await ProjectWorkSession.updateOne({ _id: s }, { $set: { 'autoRoadMatch.nextAt': new Date(Date.now() - 1000) } });
+    expect(await auto.runAutoRoadMatch()).toBe(1);
+    expect(calls).toHaveLength(1);
+    const { RoadMatch } = await import('../src/modules/project-lifecycle/tracking-evidence.model');
+    expect(await RoadMatch.countDocuments({ session: new Types.ObjectId(s) })).toBe(1);
+  });
+  it('Force End also queues; CS cannot recompute; OPS can', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK'; envRef.GOOGLE_ROADS_AUTO_MATCH = true;
+    await setup([]);
+    const { p, s } = await moving();
+    expect((await api().post(`${base(p, s)}/force-end`).set(as('OPS')).send({ reason: 'left phone at office', confirm: true })).status).toBe(200);
+    expect((await sessionDoc(s)).autoRoadMatch).toMatchObject({ state: 'QUEUED', trigger: 'FORCE_END' });
+    expect((await api().post(`${base(p, s)}/road-match`).set(as('CS')).send({})).status).toBe(403);
+    expect((await api().post(`${base(p, s)}/road-match`).set(as('OPS')).send({})).status).toBe(200);
+  });
+  it('budget reached -> BUDGET_DEFERRED to the next UTC day; provider failure -> RETRY_PENDING with backoff', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK'; envRef.GOOGLE_ROADS_AUTO_MATCH = true; envRef.GOOGLE_ROADS_DAILY_REQUESTS = 0;
+    const auto = await setup([]);
+    const a = await moving();
+    await endOf('EXEC', a.p);
+    await auto.runAutoRoadMatch();
+    const d = (await sessionDoc(a.s)).autoRoadMatch!;
+    expect(d.state).toBe('BUDGET_DEFERRED');
+    expect(new Date(d.nextAt!).getUTCHours()).toBe(0);
+    envRef.GOOGLE_ROADS_DAILY_REQUESTS = 200;
+    const { VerifyServiceError } = await import('../src/modules/project-lifecycle/route-verify.service');
+    await setup([], async () => { throw new VerifyServiceError('x', 'SERVICE_REJECTED'); });
+    const b = await moving();
+    await endOf('EXEC', b.p);
+    await auto.runAutoRoadMatch();
+    expect((await sessionDoc(b.s)).autoRoadMatch).toMatchObject({ state: 'RETRY_PENDING', attempts: 1 });
+    (await import('../src/modules/project-lifecycle/route-verify.service')).setVerifyProvidersForTests({ roads: null });
+  });
+  async function twoSegments() {
+    const p = await makeProject(2, 'IN_HOUSE');
+    await startOn('EXEC', p, 'phone-auto');
+    const s = await sid('EXEC', p);
+    // two moving stretches separated by a 34-minute gap (> 30 min v1 gap rule) = two Roads segments
+    await post('EXEC', [fix(58, [s], { lat: 9.90 }), fix(57, [s], { lat: 9.902 }), fix(56, [s], { lat: 9.904 }), fix(22, [s], { lat: 9.92 }), fix(21, [s], { lat: 9.922 }), fix(20, [s], { lat: 9.924 })], { deviceId: 'phone-auto' });
+    return { p, s };
+  }
+  it('Fix 1: PARTIAL after the daily limit -> next UTC day re-sends ONLY the failed segment; matched ones never re-sent; then cached', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK'; envRef.GOOGLE_ROADS_AUTO_MATCH = true; envRef.GOOGLE_ROADS_DAILY_REQUESTS = 1;
+    const calls: number[] = [];
+    const auto = await setup(calls);
+    const { p, s } = await twoSegments();
+    await endOf('EXEC', p);
+    await auto.runAutoRoadMatch();
+    expect(calls).toHaveLength(1); // budget 1: first segment only
+    const d1 = (await sessionDoc(s)).autoRoadMatch!;
+    expect(d1).toMatchObject({ state: 'BUDGET_DEFERRED', lastStatus: 'PARTIAL', lastError: 'DAILY_BUDGET_REACHED' });
+    const { RoadMatch } = await import('../src/modules/project-lifecycle/tracking-evidence.model');
+    const m1 = (await RoadMatch.findOne({ session: new Types.ObjectId(s) }).lean())!;
+    expect(m1.status).toBe('PARTIAL');
+    expect(m1.segments.map((x) => x.error)).toEqual([null, 'DAILY_BUDGET_REACHED']);
+    // next UTC day: new budget counter
+    const m = await import('../src/modules/project-lifecycle/route-verify.service');
+    m.resetVerifyBudgetForTests(); envRef.GOOGLE_ROADS_DAILY_REQUESTS = 200;
+    const { ProjectWorkSession } = await models();
+    await ProjectWorkSession.updateOne({ _id: s }, { $set: { 'autoRoadMatch.nextAt': new Date(Date.now() - 1000) } });
+    await auto.runAutoRoadMatch();
+    expect(calls).toHaveLength(2); // exactly ONE more provider request: only the failed segment
+    expect((await sessionDoc(s)).autoRoadMatch!.state).toBe('COMPLETED');
+    const m2 = (await RoadMatch.findOne({ session: new Types.ObjectId(s) }).lean())!;
+    expect(m2.status).toBe('COMPLETED');
+    expect(String(m2._id)).toBe(String(m1._id)); // same record, same input / version
+    expect(m2.requests).toBe(2);
+    expect(JSON.stringify(m2.segments[0]!.points)).toBe(JSON.stringify(m1.segments[0]!.points)); // matched segment untouched
+    expect(await RoadMatch.countDocuments({ session: new Types.ObjectId(s) })).toBe(1);
+    // OPS Recompute on a complete record = cached, no request
+    const r = await api().post(`${base(p, s)}/road-match`).set(as('OPS')).send({});
+    expect(r.body.data.cached).toBe(true);
+    expect(calls).toHaveLength(2);
+  });
+  it('Fix 1: OPS Recompute retries only the recoverable failed segment; a refused (non-recoverable) failure stays cached', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK';
+    const m = await import('../src/modules/project-lifecycle/route-verify.service');
+    m.resetVerifyBudgetForTests();
+    let n = 0; const calls: number[] = [];
+    m.setVerifyProvidersForTests({ roads: async (pts) => { calls.push(pts.length); if (++n === 2 || n === 3) throw new m.VerifyServiceError('down', 'SERVICE_UNAVAILABLE'); return pts.map((x, i) => ({ lat: x.lat, lng: x.lng, originalIndex: i })); } });
+    const { p, s } = await twoSegments();
+    await endOf('EXEC', p);
+    const first = await api().post(`${base(p, s)}/road-match`).set(as('OPS')).send({});
+    expect(first.body.data).toMatchObject({ status: 'PARTIAL', retry: 'TRANSIENT' });
+    const before = calls.length; // 1 ok + 2 tries of the failing segment (one repeat for 503)
+    expect((await api().post(`${base(p, s)}/road-match`).set(as('CS')).send({})).status).toBe(403);
+    const again = await api().post(`${base(p, s)}/road-match`).set(as('OPS')).send({});
+    expect(again.body.data).toMatchObject({ status: 'COMPLETED', cached: false });
+    expect(calls.length - before).toBe(1); // only the failed segment was sent
+    // non-recoverable failure: PARTIAL stays cached
+    m.resetVerifyBudgetForTests();
+    m.setVerifyProvidersForTests({ roads: async (pts) => { calls.push(pts.length); if (calls.length % 2 === 0) throw new m.VerifyServiceError('no', 'SERVICE_REJECTED'); return pts.map((x, i) => ({ lat: x.lat, lng: x.lng, originalIndex: i })); } });
+    const b = await twoSegments();
+    await endOf('EXEC', b.p);
+    calls.length = 0;
+    const r1 = await api().post(`${base(b.p, b.s)}/road-match`).set(as('OPS')).send({});
+    expect(r1.body.data).toMatchObject({ status: 'PARTIAL', retry: null });
+    const c = calls.length;
+    expect((await api().post(`${base(b.p, b.s)}/road-match`).set(as('OPS')).send({})).body.data.cached).toBe(true);
+    expect(calls.length).toBe(c);
+    m.setVerifyProvidersForTests({ roads: null });
+  });
+  it('Fix 2: Complete & End and Auto End queue; repeated End and End + Force End together = one queue, one RoadMatch', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK'; envRef.GOOGLE_ROADS_AUTO_MATCH = true;
+    const calls: number[] = [];
+    const auto = await setup(calls);
+    const { RecceSubmission } = await import('../src/modules/recce-review/recceReview.model');
+    const { Site } = await import('../src/modules/sites/site.model');
+    // Complete & End (all assigned shops submitted; the server's own completion check runs)
+    const a = await moving();
+    for (const site of await Site.find({ project: a.p }).lean()) await RecceSubmission.updateOne({ site: site._id }, { $set: { project: site.project, site: site._id, assignee: uid.EXEC, channel: site.channel, status: 'SUBMITTED' } }, { upsert: true });
+    const ce = await api().post(`/api/v1/recce/projects/${a.p}/lifecycle/complete-end`).set(as('EXEC')).send({ idempotencyKey: k(), locationUnavailable: { reason: 'TIMEOUT', attemptedAt: new Date().toISOString() } });
+    expect(ce.status).toBe(200);
+    expect((await sessionDoc(a.s)).autoRoadMatch).toMatchObject({ state: 'QUEUED', trigger: 'COMPLETE_END' });
+    // Auto End (same service the 21:30 automation uses)
+    const b = await moving();
+    const { autoEndSession } = await import('../src/modules/project-lifecycle/automation.service');
+    await autoEndSession(new Types.ObjectId(b.s), new Date(Date.now() - 60_000), new Date(), 'exec-test', new Date().toISOString().slice(0, 10));
+    expect((await sessionDoc(b.s)).autoRoadMatch).toMatchObject({ state: 'QUEUED', trigger: 'AUTO_END' });
+    // repeated End (same key) and End + Force End at the same moment
+    const c = await moving();
+    const key = k();
+    const body = { idempotencyKey: key, locationUnavailable: { reason: 'TIMEOUT', attemptedAt: new Date().toISOString() } };
+    const [e1, f1] = await Promise.all([
+      api().post(`/api/v1/recce/projects/${c.p}/lifecycle/end`).set(as('EXEC')).send(body),
+      api().post(`${base(c.p, c.s)}/force-end`).set(as('OPS')).send({ reason: 'same moment test', confirm: true }),
+    ]);
+    expect([e1.status, f1.status].filter((x) => x === 200).length).toBeGreaterThanOrEqual(1);
+    await api().post(`/api/v1/recce/projects/${c.p}/lifecycle/end`).set(as('EXEC')).send(body);
+    const q = (await sessionDoc(c.s)).autoRoadMatch!;
+    expect(q.state).toBe('QUEUED');
+    expect(['END', 'FORCE_END']).toContain(q.trigger);
+    const { queueAutoRoadMatch } = auto;
+    expect(await queueAutoRoadMatch(c.s)).toBe(false);
+    await Promise.all([auto.runAutoRoadMatch(), auto.runAutoRoadMatch(), auto.runAutoRoadMatch()]);
+    const { RoadMatch } = await import('../src/modules/project-lifecycle/tracking-evidence.model');
+    for (const x of [a.s, b.s, c.s]) expect(await RoadMatch.countDocuments({ session: new Types.ObjectId(x) })).toBe(1);
+    expect(calls).toHaveLength(3); // one request per session, never twice
+  });
+  it('Fix 3: route-match events carry ids + state + time only', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK'; envRef.GOOGLE_ROADS_AUTO_MATCH = true;
+    const auto = await setup([]);
+    const { p, s } = await moving();
+    await endOf('EXEC', p);
+    await auto.runAutoRoadMatch();
+    const ev = emits.filter((e) => e.event === 'tracking:route-match' && e.payload.sessionId === s);
+    expect(ev.map((e) => e.payload.state)).toEqual(['QUEUED', 'PROCESSING', 'COMPLETED']);
+    for (const e of ev) {
+      expect(e.room).toContain(p);
+      expect(Object.keys(e.payload).sort()).toEqual(['at', 'projectId', 'sessionId', 'state', 'v']);
+    }
+  });
+  it('Fix 4: a completed match whose record expired answers expired:true; recorded GPS still answered; no automatic rematch', async () => {
+    envRef.GOOGLE_ROADS_MATCH = 'MOCK'; envRef.GOOGLE_ROADS_AUTO_MATCH = true;
+    const calls: number[] = [];
+    const auto = await setup(calls);
+    const { p, s } = await moving();
+    await endOf('EXEC', p);
+    await auto.runAutoRoadMatch();
+    const { RoadMatch } = await import('../src/modules/project-lifecycle/tracking-evidence.model');
+    await RoadMatch.deleteMany({ session: new Types.ObjectId(s) }); // what the 30-day TTL index does
+    const v = (await api().get(`${base(p, s)}/verification`).set(as('CS'))).body.data;
+    expect(v.roadMatch).toBeNull();
+    expect(v.autoMatch).toMatchObject({ state: 'COMPLETED', expired: true });
+    expect(v.raw.total).toBeGreaterThan(0);
+    expect(await auto.runAutoRoadMatch()).toBe(0);
+    expect(calls).toHaveLength(1);
+  });
+  it('next state rules (pure)', async () => {
+    const { nextAfter } = await import('../src/modules/project-lifecycle/road-match.auto');
+    const now = new Date('2026-12-29T10:00:00Z'); const endedAt = new Date('2026-12-29T09:00:00Z');
+    expect(nextAfter({ error: 'NOT_ENOUGH_POINTS' }, { attempts: 0, endedAt, now }).state).toBe('NO_MOVEMENT');
+    expect(nextAfter({ error: 'TIMEOUT' }, { attempts: 4, endedAt, now })).toMatchObject({ state: 'FAILED', nextAt: null });
+    expect(nextAfter({ status: 'PARTIAL' }, { attempts: 0, endedAt: new Date('2026-12-20T00:00:00Z'), now })).toMatchObject({ state: 'PARTIAL', nextAt: null });
+    expect(nextAfter({ status: 'DISABLED' }, { attempts: 0, endedAt, now }).state).toBe('DISABLED');
   });
 });
 

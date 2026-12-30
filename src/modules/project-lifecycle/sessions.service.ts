@@ -74,8 +74,9 @@ function gpsHealth(s: { startedAt: Date; endedAt?: Date | null; tracking?: unkno
     recovery: t?.recovery?.required ? { required: true, reason: t.recovery.reason ?? null, at: t.recovery.at ?? null } : null,
   };
 }
-import { buildRoadRoute, confirmationOf, dayKeyIST, endpointHash, LOAD_MAX_REQUESTS, pairId, PERMANENT_UNCERTAIN, planSummary, ROAD_GAP_MS, ROAD_MODE, roadProviderName, roadUsageShared, supportsRoad, travelPairRule, type PairPlan, type RoadPoint, type RoadSegment } from './road-route';
+import { buildRoadRoute, planRoad, type PlanOpts, confirmationOf, dayKeyIST, endpointHash, LOAD_MAX_REQUESTS, pairId, PERMANENT_UNCERTAIN, planSummary, ROAD_GAP_MS, ROAD_MODE, roadProviderName, roadUsageShared, supportsRoad, travelPairRule, type PairPlan, type RoadPoint, type RoadSegment } from './road-route';
 import { RoadSegmentOutcome } from './road-route.outcome.model';
+import { claimBuild, expiredSavedCount, gapDetails, lateArrivalCount, matchSaved, releaseBuild, savedAsSegment, savedSegments, saveSegments, waitForBuild } from './estimated-route.service';
 import { eligibleRoutePoints, onSessionEndedRoute, roadDisabledReason, roadRouteOn, routeJobsOn, routeStateOf, trackedRoadBuild } from './road-route.state';
 import { RoadRouteRequest } from './road-route.model';
 import { BikeJourney, TravelRecord } from '../travel/travel.model';
@@ -105,6 +106,7 @@ const istDay = z.string().regex(/^\d{4}-\d{2}-\d{2}$/, 'Use YYYY-MM-DD').refine(
  * Road route query. `confirmed=1` = progressive "Load Road Route": `fromAt` and `toAt` (ISO) are required and only ELIGIBLE pairs (confirmation
  * buffer) whose END is in (fromAt, toAt] are routed. Without `confirmed` the earlier day / whole-session answer is unchanged.
  */
+export const savedRoadQuery = z.object({ day: istDay.optional() }).strict();
 export const roadQuery = z.object({ day: istDay.optional(), confirmed: z.literal('1').optional(), fromAt: z.iso.datetime({ offset: true }).optional(), toAt: z.iso.datetime({ offset: true }).optional() }).strict()
   .superRefine((v, ctx) => {
     if (v.confirmed) {
@@ -446,7 +448,7 @@ function coverageOf(segs: RoadSegment[], gaps: { fromAt: Date; toAt: Date }[], r
  *  - per-pair outcomes are stored as metadata (no geometry); an older build never overwrites a newer one.
  * The per-load cap, the shared daily budget and in-flight sharing are unchanged.
  */
-async function confirmedRoadRoute(s: RoadSession, day: string | null, range: RoadRange, off: boolean) {
+async function confirmedRoadRoute(s: RoadSession, day: string | null, range: RoadRange, off: boolean, afterWait = false): Promise<Record<string, any>> {
   const sid = String(s._id);
   const base = { sessionId: sid, day, confirmed: true as const, range: { fromAt: range.fromAt, toAt: range.toAt }, enabled: !off, provider: off ? null : roadProviderName(), mock: !off && roadProviderName() === 'MOCK', travelMode: 'PER_SEGMENT', modeAssumed: false,
     note: 'Road-aligned and Suggested lines are planned road routes between two recorded GPS points (Google Routes). They are not proof of the road actually travelled. Recorded points are unchanged; gaps over 30 minutes are never joined.' };
@@ -468,11 +470,19 @@ async function confirmedRoadRoute(s: RoadSession, day: string | null, range: Roa
   const stored = (await RoadSegmentOutcome.find({ session: s._id, toAt: { $gt: range.fromAt, $lte: range.toAt } }).select('segmentId endpointHash routeClass reason').lean()) as { segmentId: string; endpointHash: string; routeClass: string; reason: string | null }[];
   const known = new Map(stored.map((o) => [o.segmentId, o]));
   const fromCache = new Set<string>();
+  // Saved Estimated Road Route (estimated-route.model.ts): a valid saved answer of the SAME pair + endpoints is reused, never asked again.
+  const { usable, changed } = matchSaved(await savedSegments(s._id, range.fromAt, range.toAt), pts, sid);
+  const fromSaved = new Set<string>();
+  let needsProvider = 0;
   const preset = (a: RoadPoint, b: RoadPoint) => {
     if (!supportsRoad(a.accuracy) || !supportsRoad(b.accuracy)) return 'POOR_ACCURACY';
     const id = pairId(sid, a, b);
+    if (usable.has(id)) { fromSaved.add(id); fromCache.add(id); return 'SAVED_ROUTE'; }
     const k = known.get(id);
     if (k && k.routeClass === 'UNCERTAIN' && k.reason && PERMANENT_UNCERTAIN.has(k.reason) && k.endpointHash === endpointHash(a, b)) { fromCache.add(id); return k.reason; }
+    // Another worker already built this scope and found no saved answer for the pair: not asked again by this request.
+    if (afterWait) return 'BUILT_ELSEWHERE';
+    needsProvider++;
     return null;
   };
   const opts = { eligibleTo: conf.eligibleTo, fromAt: +range.fromAt, toAt: +range.toAt, preset, strict: true, maxRequests: LOAD_MAX_REQUESTS };
@@ -482,26 +492,129 @@ async function confirmedRoadRoute(s: RoadSession, day: string | null, range: Roa
   const last = pts[pts.length - 1];
   const key = `${sid}|${day ?? 'ALL'}|${pts.length}|${last ? +last.capturedAt : 0}|C${covered[0] ? +covered[0].capturedAt : 'none'}-${coveredTo ? +coveredTo : 'none'}|E${conf.eligibleTo ?? 'none'}`; // two clicks covering the same eligible pairs share one build
   const builtAt = new Date();
-  const t = await trackedRoadBuild(key, { projectId: String(s.project), sessionId: sid, personId: String(s.assignee), scope: day ?? 'ALL', fromAt: covered[0]?.capturedAt ?? null, toAt: coveredTo, inputPoints: covered.length },
-    async (requestId) => {
-      const b = await buildRoadRoute(key, pts, ROAD_MODE, rule, day, opts);
-      await saveOutcomes(s, pts, b.segments, fromCache, builtAt, requestId);
-      return b;
-    });
+  // Dry pass (no request): which pairs would still go to the road service after saved / known answers.
+  buildPlanOnly(pts, rule, day, opts);
+  let newlySaved = 0;
+  let processing = false;
+  let t: { build: Awaited<ReturnType<typeof buildRoadRoute>>; requestId: string | null; status: string; builtAt: Date | null };
+  if (needsProvider === 0) {
+    // Everything routable is saved / known: answered from the database, no claim, no request, no route-state record.
+    t = { build: await buildRoadRoute(key, pts, ROAD_MODE, rule, day, opts), requestId: null, status: 'COMPLETED', builtAt: null };
+  } else {
+    // One worker per build key across instances (MongoDB claim). The others wait, then answer from what it saved.
+    const claimKey = `est:${key}`;
+    const owner = await claimBuild(claimKey);
+    if (!owner) {
+      const released = await waitForBuild(claimKey);
+      if (released && !afterWait) return confirmedRoadRoute(s, day, range, off, true);
+      processing = true;
+      t = { build: await buildRoadRoute(key, pts, ROAD_MODE, rule, day, { ...opts, preset: (a, b) => preset(a, b) ?? 'BUILT_ELSEWHERE' }), requestId: null, status: 'PENDING', builtAt: null };
+    } else {
+      try {
+        t = await trackedRoadBuild(key, { projectId: String(s.project), sessionId: sid, personId: String(s.assignee), scope: day ?? 'ALL', fromAt: covered[0]?.capturedAt ?? null, toAt: coveredTo, inputPoints: covered.length },
+          async (requestId) => {
+            const b = await buildRoadRoute(key, pts, ROAD_MODE, rule, day, opts);
+            await saveOutcomes(s, pts, b.segments, fromCache, builtAt, requestId);
+            newlySaved = await saveSegments({ project: s.project, session: s._id, person: s.assignee ?? null, provider: roadProviderName(), requestId }, sid, pts, b.segments, builtAt);
+            return b;
+          });
+      } finally {
+        await releaseBuild(claimKey, owner);
+      }
+    }
+  }
   const r = t.build;
+  const byTime = new Map(pts.map((p) => [+p.capturedAt, p]));
   const segments = r.segments.map((x) => {
     const id = `${sid}:${+x.fromAt}:${+x.toAt}`;
+    const sv = fromSaved.has(id) ? usable.get(id) : undefined;
+    const a = byTime.get(+x.fromAt), b = byTime.get(+x.toAt);
+    if (sv && a && b) return savedAsSegment(sv, a, b);
+    if (x.reason === 'BUILT_ELSEWHERE') return { ...x, segmentId: id, routeClass: 'NOT_LOADED' as const, reason: 'NOT_REQUESTED' };
     return { ...x, segmentId: id, ...(fromCache.has(id) ? { cached: true } : {}) };
   });
+  const used = segments.filter((x) => (x as { saved?: boolean }).saved) as unknown as { generatedAt: Date; expiresAt: Date; requestId: string | null }[];
+  // Answered from saved records only: the route-state id is the build that produced them (newest), so concurrent callers see one build.
+  const savedRequestId = [...used].sort((x, y) => +y.generatedAt - +x.generatedAt)[0]?.requestId ?? null;
+  const newExpiry = newlySaved ? new Date(+builtAt + 30 * 24 * 3600_000) : null;
+  const expiries = [...used.map((x) => +x.expiresAt), ...(newExpiry ? [+newExpiry] : [])];
+  const persistence = {
+    routeType: 'ESTIMATED' as const,
+    status: processing ? 'PROCESSING' : newlySaved ? 'GENERATED' : used.length && r.requests === 0 ? 'SAVED' : r.issueCode ? 'FAILED' : 'NONE',
+    loadedFromCache: used.length > 0 && r.requests === 0,
+    savedPairs: used.length, newlySaved,
+    generatedAt: used.length ? new Date(Math.min(...used.map((x) => +x.generatedAt))) : newlySaved ? builtAt : null,
+    expiresAt: expiries.length ? new Date(Math.min(...expiries)) : null,
+    isStale: false, replacedPairs: changed,
+  };
   return {
     ...base,
     confirmation: { ...confirmation, remaining: segments.filter((x) => x.routeClass === 'NOT_LOADED').length },
-    segments, gaps: r.gaps,
-    routeState: { requestId: t.requestId, status: t.status, failureReason: r.issueCode, retryCount: r.retries, coveredTo, builtAt: t.builtAt },
+    segments, gaps: r.gaps, gapDetails: await gapDetails(s._id, r.gaps),
+    routeState: { requestId: t.requestId ?? savedRequestId, status: t.status, failureReason: r.issueCode, retryCount: r.retries, coveredTo, builtAt: t.builtAt },
     roadDistanceM: segments.reduce((n, x) => n + (x.kind === 'ROAD' ? x.roadM ?? 0 : 0), 0),
-    coverage: coverageOf(r.segments, r.gaps, r.requests, r.notRequested),
+    coverage: coverageOf(segments as RoadSegment[], r.gaps, r.requests, r.notRequested),
     bikeJourneys: journeys.length, bikeBasis, usage: await roadUsageShared(),
+    persistence,
     issue: r.issue,
+  };
+}
+
+/** Runs only the pair classification (preset callbacks) of a build: no provider call. */
+function buildPlanOnly(pts: RoadPoint[], rule: Parameters<typeof planRoad>[1], day: string | null, opts: PlanOpts) {
+  planRoad(pts, rule, ROAD_MODE, day, opts);
+}
+
+/**
+ * Saved Estimated Road Route of one session + IST day (or the whole session), read from the database only: never calls the road service,
+ * never claims, never writes. Same access rule and same answer shape as the progressive Load, plus `persistence`:
+ *  NONE (nothing saved), SAVED (saved answer, up to date), STALE (newer GPS pairs arrived or recorded endpoints changed since it was
+ *  generated: the saved part is still shown, a new Load is needed), EXPIRED (only expired records are left: TTL deletion pending).
+ */
+export async function sessionSavedRoadRoute(actor: Actor, projectId: string, sessionId: string, day: string | null) {
+  const s = await sessionOf(actor, projectId, sessionId);
+  const off = roadOff();
+  const sid = String(s._id);
+  const fromAt = day ? new Date(Date.parse(`${day}T00:00:00+05:30`) - 1) : new Date('2000-01-01T00:00:00.000Z');
+  const toAt = new Date(Date.now() + 60_000);
+  const base = { sessionId: sid, day, confirmed: true as const, savedOnly: true as const, range: { fromAt, toAt }, enabled: !off, provider: off ? null : roadProviderName(), mock: !off && roadProviderName() === 'MOCK', travelMode: 'PER_SEGMENT', modeAssumed: false };
+  if (off) return { ...base, segments: [], gaps: [], gapDetails: [], roadDistanceM: null, coverage: null, persistence: { routeType: 'ESTIMATED', status: 'NONE', loadedFromCache: false, savedPairs: 0, newlySaved: 0, generatedAt: null, expiresAt: null, isStale: false, replacedPairs: 0 }, issue: 'Road route estimation is not enabled (needs approval for Google Routes API usage).' };
+  const { pts } = await roadInputs(s);
+  const conf = confirmationOf(pts, env.TRACKING_ROAD_CONFIRM_BUFFER, !!s.endedAt);
+  const inDay = (b: RoadPoint) => !day || dayKeyIST(b.capturedAt) === day;
+  const { usable, changed } = matchSaved(await savedSegments(s._id, fromAt, toAt), pts, sid);
+  const byTime = new Map(pts.map((p) => [+p.capturedAt, p]));
+  const segments: ReturnType<typeof savedAsSegment>[] = [];
+  const gaps: { fromAt: Date; toAt: Date }[] = [];
+  let eligible = 0, newer = 0;
+  const lastSaved = Math.max(-Infinity, ...[...usable.values()].map((x) => +x.toAt));
+  for (let i = 1; i < pts.length; i++) {
+    const a = pts[i - 1]!, b = pts[i]!;
+    if (!inDay(b) || +b.capturedAt <= +fromAt) continue;
+    if (+b.capturedAt - +a.capturedAt > ROAD_GAP_MS) { gaps.push({ fromAt: a.capturedAt, toAt: b.capturedAt }); continue; }
+    const sv = usable.get(pairId(sid, a, b));
+    if (sv) { segments.push(savedAsSegment(sv, byTime.get(+sv.fromAt)!, byTime.get(+sv.toAt)!)); continue; }
+    if (conf.eligibleTo === null || +b.capturedAt > conf.eligibleTo) continue;
+    eligible++;
+    if (+b.capturedAt > lastSaved) newer++;
+  }
+  const expired = segments.length ? 0 : await expiredSavedCount(s._id);
+  const isStale = segments.length > 0 && (changed > 0 || newer > 0);
+  const status = segments.length ? (isStale ? 'STALE' : 'SAVED') : expired ? 'EXPIRED' : 'NONE';
+  return {
+    ...base,
+    confirmation: { buffer: conf.buffer, ended: conf.ended, confirmedTo: conf.confirmedTo, provisionalFrom: conf.provisionalFrom, points: pts.length, eligiblePairs: eligible + segments.length, eligibleAfterRange: 0, remaining: eligible },
+    segments, gaps, gapDetails: await gapDetails(s._id, gaps),
+    roadDistanceM: segments.reduce((n, x) => n + (x.roadM ?? 0), 0),
+    coverage: coverageOf(segments as RoadSegment[], gaps, 0, 0),
+    persistence: {
+      routeType: 'ESTIMATED', status, loadedFromCache: segments.length > 0, savedPairs: segments.length, newlySaved: 0,
+      generatedAt: segments.length ? new Date(Math.min(...segments.map((x) => +x.generatedAt))) : null,
+      expiresAt: segments.length ? new Date(Math.min(...segments.map((x) => +x.expiresAt))) : null,
+      isStale, replacedPairs: changed, newerPairs: newer,
+    },
+    diagnostics: { lateArrivals: await lateArrivalCount(s._id) },
+    issue: null,
   };
 }
 

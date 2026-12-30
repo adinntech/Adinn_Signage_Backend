@@ -28,6 +28,8 @@ export const EVENTS = {
   routeState: 'tracking:route-state',
   /** server -> office: a route JOB changed (ids + job status + seq only); the screen re-reads `/road-route/state` for the counts. */
   routeJob: 'tracking:route-job',
+  /** server -> office: the automatic Roads match state of one session changed (ids + state + time only); the screen re-reads `/verification`. */
+  routeMatch: 'tracking:route-match',
   /** server -> office: a work session was closed by the server (ids, end kind and times only; never a location). */
   sessionEnded: 'tracking:session-ended',
 } as const;
@@ -101,4 +103,9 @@ export type RouteJobPayload = { projectId: string; sessionId: string; requestId:
  */
 export function emitRouteJob(p: RouteJobPayload) {
   emitToProject(p.projectId, EVENTS.routeJob, { v: 1, ...p });
+}
+
+/** Automatic Roads match state (no coordinates, geometry, person, device, counts or error text). REST `/verification` stays the authority. */
+export function emitRouteMatch(p: { projectId: string; sessionId: string; state: string; at: Date }) {
+  emitToProject(p.projectId, EVENTS.routeMatch, { v: 1, projectId: p.projectId, sessionId: p.sessionId, state: p.state, at: p.at });
 }

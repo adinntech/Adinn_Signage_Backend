@@ -1,3 +1,4 @@
+import { queueAutoRoadMatch } from './road-match.auto';
 import { Types } from 'mongoose';
 import { env } from '../../config/env';
 import { LocationFix, ProjectWorkSession } from './lifecycle.model';
@@ -191,6 +192,7 @@ export async function noteTrustedPoints(sessionIds: string[], opts: { final?: bo
 export const onSessionEndedRoute = async (sessionId: string) => {
   const opened = await noteTrustedPoints([sessionId], { final: true }).catch(() => [] as string[]);
   await finalizeReadyJobs(sessionId).catch(() => undefined);
+  await queueAutoRoadMatch(sessionId).catch(() => undefined); // automatic Google Roads match (off unless GOOGLE_ROADS_AUTO_MATCH)
   return opened;
 };
 

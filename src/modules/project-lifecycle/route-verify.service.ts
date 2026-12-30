@@ -45,19 +45,25 @@ const expiry = (now: Date) => new Date(+now + CACHE_DAYS * 24 * 3600_000);
 const sha = (v: string) => crypto.createHash('sha256').update(v).digest('hex');
 
 type Mode = 'OFF' | 'GOOGLE' | 'MOCK';
-const roadsKey = () => env.GOOGLE_ROADS_API_KEY || env.GOOGLE_MAPS_API_KEY;
+// Actual Roads matching uses ONLY the dedicated Roads key (no GOOGLE_MAPS_API_KEY fallback). Empty = CONFIGURATION_REQUIRED, no request.
+const roadsKey = () => env.GOOGLE_ROADS_API_KEY;
 const routesKey = () => env.GOOGLE_ROUTES_API_KEY || env.GOOGLE_MAPS_API_KEY;
 
 /** Configuration status for the screen (names only, never a key value). */
 export function verifyConfig() {
-  const one = (mode: Mode, hasKey: boolean, keyName: string, api: string, budget: number) => ({
+  // dedicated = true: only keyName is accepted, so the setup text offers no GOOGLE_MAPS_API_KEY alternative.
+  const one = (mode: Mode, hasKey: boolean, keyName: string, api: string, budget: number, dedicated = false) => ({
     mode,
     status: mode === 'OFF' ? 'DISABLED' : mode === 'MOCK' ? 'MOCK' : hasKey ? 'READY' : 'CONFIGURATION_REQUIRED',
     dailyRequests: budget,
-    setup: mode === 'GOOGLE' && !hasKey ? `Set ${keyName} (or GOOGLE_MAPS_API_KEY) on the server with the ${api} enabled, billing on and the key restricted to that API and the server.` : null,
+    setup: mode === 'GOOGLE' && !hasKey
+      ? dedicated
+        ? `Set the dedicated ${keyName} on the server with the ${api} enabled, billing on and the key restricted to that API and the server. GOOGLE_MAPS_API_KEY is not used for the ${api}.`
+        : `Set ${keyName} (or GOOGLE_MAPS_API_KEY) on the server with the ${api} enabled, billing on and the key restricted to that API and the server.`
+      : null,
   });
   return {
-    roads: one(env.GOOGLE_ROADS_MATCH as Mode, !!roadsKey(), 'GOOGLE_ROADS_API_KEY', 'Roads API', env.GOOGLE_ROADS_DAILY_REQUESTS),
+    roads: one(env.GOOGLE_ROADS_MATCH as Mode, !!roadsKey(), 'GOOGLE_ROADS_API_KEY', 'Roads API', env.GOOGLE_ROADS_DAILY_REQUESTS, true),
     estimate: one(env.GOOGLE_ROUTES_ESTIMATE as Mode, !!routesKey(), 'GOOGLE_ROUTES_API_KEY', 'Routes API', env.GOOGLE_ROUTES_ESTIMATE_DAILY_REQUESTS),
     attribution: 'Google Maps',
     cacheDays: CACHE_DAYS,
@@ -227,7 +233,24 @@ const RETRY_WAIT_MS = 800;
 
 /* ------------------------------------------------ Roads: request ------------------------------------------------ */
 
-export async function requestRoadMatch(actor: Actor, s: Sess) {
+/**
+ * Segment errors worth another attempt later (the daily limit or a passing service problem). A refused request (SERVICE_REJECTED,
+ * QUOTA_EXCEEDED, INVALID_RESPONSE) and low-confidence pieces are final answers and are never re-sent automatically.
+ */
+export const RECOVERABLE_SEGMENT_ERRORS = new Set(['DAILY_BUDGET_REACHED', 'TIMEOUT', 'NETWORK', 'SERVICE_UNAVAILABLE']);
+const recoverableSeg = (x: { status?: string; error?: string | null }) => x.status === 'FAILED' && !!x.error && RECOVERABLE_SEGMENT_ERRORS.has(x.error);
+/** A PARTIAL record with at least one recoverable failed segment may be taken again (only those segments are re-sent). */
+export const partialRecoverable = (d: { status?: string; segments?: { status?: string; error?: string | null }[] } | null | undefined) =>
+  d?.status === 'PARTIAL' && (d.segments ?? []).some(recoverableSeg);
+/** What the worker should wait for: the next UTC day (budget), a back-off (service), or nothing. */
+export function retryKindOf(d: { status?: string; segments?: { status?: string; error?: string | null }[] } | null | undefined): 'BUDGET' | 'TRANSIENT' | null {
+  if (!partialRecoverable(d)) return null;
+  return (d!.segments ?? []).some((x) => recoverableSeg(x) && x.error === 'DAILY_BUDGET_REACHED') ? 'BUDGET' : 'TRANSIENT';
+}
+const segKey = (x: { fromEventId?: string; toEventId?: string; inputPoints?: number }) => `${x.fromEventId}|${x.toEventId}|${x.inputPoints}`;
+
+/** `actor` null = the automatic match after End (no human: requestedBy stays null and no AuditLog row; the session's autoRoadMatch is the trail). */
+export async function requestRoadMatch(actor: Actor | null, s: Sess) {
   const cfg = verifyConfig().roads;
   if (cfg.status === 'DISABLED' || cfg.status === 'CONFIGURATION_REQUIRED') return { status: cfg.status, setup: cfg.setup, match: null };
   const raw = await LocationFix.find({ sessions: s._id, source: { $ne: 'ON_DEMAND' } }).select('eventId lat lng accuracy speed bearing capturedAt captureReason deviceId verification source').sort({ capturedAt: 1 }).lean();
@@ -239,9 +262,14 @@ export async function requestRoadMatch(actor: Actor, s: Sess) {
   const now = new Date();
   const provider = env.GOOGLE_ROADS_MATCH === 'MOCK' ? 'MOCK' : 'GOOGLE_ROADS';
   const claim = await claimRecord(RoadMatch, { session: s._id, inputHash, processingVersion: ROADS_PROCESSING_VERSION }, {
-    project: s.project, session: s._id, processingVersion: ROADS_PROCESSING_VERSION, inputHash, provider, inputPoints: sel.inputPoints, skipped: sel.skipped, requestedBy: new Types.ObjectId(actor.id), expireAt: expiry(now),
-  }, now);
-  if (!claim.mine) return { status: claim.doc.status, cached: true, match: matchView(claim.doc, readings) };
+    project: s.project, session: s._id, processingVersion: ROADS_PROCESSING_VERSION, inputHash, provider, inputPoints: sel.inputPoints, skipped: sel.skipped, requestedBy: actor ? new Types.ObjectId(actor.id) : null, expireAt: expiry(now),
+  }, now, partialRecoverable);
+  if (!claim.mine) return { status: claim.doc.status, cached: true, retry: retryKindOf(claim.doc), requests: 0, match: matchView(claim.doc, readings) };
+  // Retaken PARTIAL record: segments already answered (matched, or failed for a reason that is not recoverable) are kept as they are and
+  // are NOT sent again; only recoverable failed segments (and segments never reached) are requested. Same input hash and version.
+  const kept = new Map<string, Record<string, unknown>>();
+  for (const x of (claim.doc.segments ?? []) as Record<string, any>[]) if (!recoverableSeg(x)) kept.set(segKey(x), x);
+  const priorRequests = kept.size ? Number(claim.doc.requests ?? 0) : 0;
 
   const call = roadsOverride ?? (provider === 'MOCK' ? mockRoads : googleRoads);
   const segments: Record<string, unknown>[] = [];
@@ -249,6 +277,15 @@ export async function requestRoadMatch(actor: Actor, s: Sess) {
   let budgetHit = false;
   let firstError: string | null = null;
   for (const seg of sel.segments) {
+    const prev = kept.get(segKey({ fromEventId: seg[0]!.eventId, toEventId: seg[seg.length - 1]!.eventId, inputPoints: seg.length }));
+    if (prev) { segments.push(prev); continue; }
+    if (budgetHit) {
+      // The daily limit was reached on an earlier segment: this one is recorded as waiting for the budget (no request), so a later
+      // attempt knows exactly which segments are still missing.
+      segments.push({ fromEventId: seg[0]!.eventId, toEventId: seg[seg.length - 1]!.eventId, inputPoints: seg.length, points: [], sourceEventIds: seg.map((p) => p.eventId), matchedInputs: 0, runs: [], offsetMedianM: null, offsetMaxM: null, distanceM: 0, lowConfidenceM: 0, status: 'FAILED', error: 'DAILY_BUDGET_REACHED' });
+      if (!firstError) firstError = 'DAILY_BUDGET_REACHED';
+      continue;
+    }
     const windows: { start: number; snapped: Snapped[] }[] = [];
     let failed: string | null = null;
     for (const b of roadsBatches(seg)) {
@@ -278,17 +315,16 @@ export async function requestRoadMatch(actor: Actor, s: Sess) {
       runs: failed ? [] : graded.runs, offsetMedianM: failed ? null : graded.offsetMedianM, offsetMaxM: failed ? null : graded.offsetMaxM,
       distanceM: failed ? 0 : metresOf(false), lowConfidenceM: failed ? 0 : metresOf(true), status: failed ? 'FAILED' : matchedInputs < seg.length ? 'PARTIAL' : 'MATCHED', error: failed,
     });
-    if (budgetHit) break;
   }
   const ok = segments.filter((x) => x.status !== 'FAILED');
   const status = !ok.length ? (budgetHit ? 'BUDGET_EXCEEDED' : 'FAILED') : ok.length < sel.segments.length || segments.some((x) => x.status === 'PARTIAL') ? 'PARTIAL' : 'COMPLETED';
   const doc = await RoadMatch.findOneAndUpdate(
     { _id: claim.doc._id, status: 'PROCESSING' },
-    { $set: { status, segments, requests, matchedPoints: ok.reduce((n, x) => n + (x.matchedInputs as number), 0), lowConfidenceM: ok.length ? ok.reduce((n, x) => n + (x.lowConfidenceM as number), 0) : null, distanceM: ok.length ? ok.reduce((n, x) => n + (x.distanceM as number), 0) : null, gapCount: Math.max(0, sel.segments.length - 1), error: firstError, finishedAt: new Date() } },
+    { $set: { status, segments, requests: priorRequests + requests, matchedPoints: ok.reduce((n, x) => n + (x.matchedInputs as number), 0), lowConfidenceM: ok.length ? ok.reduce((n, x) => n + (x.lowConfidenceM as number), 0) : null, distanceM: ok.length ? ok.reduce((n, x) => n + (x.distanceM as number), 0) : null, gapCount: Math.max(0, sel.segments.length - 1), error: firstError, finishedAt: new Date() } },
     { returnDocument: 'after' },
   ).lean();
-  await recordAudit({ actor, action: 'ROAD_MATCH_REQUESTED', entity: 'ProjectWorkSession', entityId: String(s._id), project: s.project, reason: `${status} (${requests} request(s))` }).catch(() => undefined);
-  return { status, cached: false, match: doc ? matchView(doc, readings) : null };
+  if (actor) await recordAudit({ actor, action: 'ROAD_MATCH_REQUESTED', entity: 'ProjectWorkSession', entityId: String(s._id), project: s.project, reason: `${status} (${requests} request(s))` }).catch(() => undefined);
+  return { status, cached: false, requests, retry: retryKindOf(doc as never), match: doc ? matchView(doc, readings) : null };
 }
 
 type Reading = { lat: number; lng: number; at: Date };
@@ -392,7 +428,7 @@ function estimateView(d: Record<string, any>, live: { distanceM: number | null; 
  * PARTIAL / NO_ROUTE record (not expired) or a recent PROCESSING one is returned as is (duplicate click: no second Google call). A failed,
  * budget-stopped or stale PROCESSING record is taken over by one caller (compare-and-set on its status).
  */
-async function claimRecord(M: typeof RoadMatch | typeof EstimatedRoute, key: Record<string, unknown>, insert: Record<string, unknown>, now: Date): Promise<{ mine: boolean; doc: Record<string, any> }> {
+async function claimRecord(M: typeof RoadMatch | typeof EstimatedRoute, key: Record<string, unknown>, insert: Record<string, unknown>, now: Date, alsoRetake?: (cur: Record<string, any>) => boolean): Promise<{ mine: boolean; doc: Record<string, any> }> {
   const Model = M as unknown as typeof RoadMatch;
   try {
     const doc = await Model.create({ ...insert, status: 'PROCESSING', startedAt: now });
@@ -402,7 +438,7 @@ async function claimRecord(M: typeof RoadMatch | typeof EstimatedRoute, key: Rec
   }
   const cur = (await Model.findOne(key).lean()) as Record<string, any> | null;
   if (!cur) throw new AppError(409, 'REQUEST_IN_PROGRESS', 'Another request for this route is running. Try again in a moment.');
-  const retake = ['FAILED', 'BUDGET_EXCEEDED', 'CONFIGURATION_REQUIRED', 'DISABLED'].includes(cur.status) || (cur.status === 'PROCESSING' && +now - +new Date(cur.startedAt) > PROCESSING_STALE_MS);
+  const retake = ['FAILED', 'BUDGET_EXCEEDED', 'CONFIGURATION_REQUIRED', 'DISABLED'].includes(cur.status) || (cur.status === 'PROCESSING' && +now - +new Date(cur.startedAt) > PROCESSING_STALE_MS) || !!alsoRetake?.(cur);
   if (!retake) return { mine: false, doc: cur };
   const won = await Model.findOneAndUpdate({ _id: cur._id, status: cur.status, startedAt: cur.startedAt }, { $set: { ...insert, status: 'PROCESSING', startedAt: now, finishedAt: null, error: null } }, { returnDocument: 'after' }).lean();
   return won ? { mine: true, doc: won as Record<string, any> } : { mine: false, doc: (await Model.findOne(key).lean()) as Record<string, any> };
@@ -437,6 +473,7 @@ export async function verificationView(s: Sess) {
     distances: evidence.distances, counts: evidence.counts, sync: evidence.sync, distanceVersion: evidence.distanceVersion,
     stationaryCheckpoints: checkpoints, stationaryRadiusM: radiusFor(s),
     roadMatch: match ? matchView(match, readingsById(trust.fixes), roadsInputHash(roadsSegments(s, trust.fixes))) : null,
+    autoMatch: (s as unknown as { autoRoadMatch?: Record<string, unknown> | null }).autoRoadMatch ? (({ state, trigger, queuedAt, lastRunAt, attempts, lastStatus, lastError, requests }) => ({ state, trigger, queuedAt, lastRunAt, attempts, lastStatus, lastError, requests, expired: (state === 'COMPLETED' || state === 'PARTIAL') && !match }))((s as unknown as { autoRoadMatch: Record<string, unknown> }).autoRoadMatch) : null,
     lastAttempt: newest ? { status: newest.status, error: newest.error ?? null, at: newest.startedAt } : null,
     estimate: est ? estimateView(est, null) : null,
     notes: {
