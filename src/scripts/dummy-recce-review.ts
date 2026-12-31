@@ -52,7 +52,10 @@ async function clean(projectId: Types.ObjectId) {
   const refs = await ShopRefusal.find({ site: { $in: sites.map((s) => s._id) }, active: true }).select('site').lean();
   const subBy = new Map(subs.map((s) => [String(s.site), s]));
   const refused = new Set(refs.map((r) => String(r.site)));
-  const pending = sites.filter((s) => !refused.has(String(s._id)) && subBy.get(String(s._id))?.status !== 'APPROVED' && s.vendor && s.assignedTo);
+  const pending = sites.filter(
+    (s): s is typeof s & { vendor: Types.ObjectId; assignedTo: Types.ObjectId } =>
+      !refused.has(String(s._id)) && subBy.get(String(s._id))?.status !== 'APPROVED' && !!s.vendor && !!s.assignedTo,
+  );
   const noData = (s: Row) => !(subBy.get(String(s._id))?.versions ?? []).length && !(subBy.get(String(s._id))?.mediaItems ?? []).length;
   const refusalShops = pending.filter(noData).slice(0, wantRefusals);
   const recceShops = pending.filter((s) => !refusalShops.includes(s));
@@ -103,7 +106,7 @@ async function clean(projectId: Types.ObjectId) {
     };
     if (old) await RecceSubmission.collection.deleteOne({ _id: old._id });
     try {
-      await RecceSubmission.create(doc);
+      await RecceSubmission.create(doc as never);
     } catch (e) {
       if (old) await RecceSubmission.collection.insertOne(old as never);
       throw e;

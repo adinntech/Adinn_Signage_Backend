@@ -1,4 +1,5 @@
 import { Types } from 'mongoose';
+import { env } from '../../config/env';
 import { assertContactConfirmed, contactBlocks } from '../shop-contact/shopContact.service';
 import { assertRecceWritable } from '../shop-refusal/shopRefusal.gate';
 import { GUARD_MS, activeMediaCount, latestRefusals, refusalBlock } from '../shop-refusal/shopRefusal.service';
@@ -17,12 +18,12 @@ import { Site } from '../sites/site.model';
 import { checkGstForField } from '../vendors/gstPortal.service';
 import { User } from '../users/user.model';
 import {
-  angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
+  angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shopOverviewMissing, shopOverviewGpsProblem, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { correctionCounts, correctionScope, scopeLocksShop, ensureReworkCards, pendingUnitRework, resubmitCorrection, saveCorrectionMeasurement, correctionMeasurementBody, storedItemsOf, unitVersionHistory, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
 import { byPhotoOrder, photoHistory, photoReviews, presentItem, versionHistory, compareVersions, compareQuery } from './recceReview.versions';
-import { CATEGORY_LABEL, ELECTRICAL_ACCESS, PHOTO_CATEGORIES, PHOTO_SOURCES, REVIEW_STAGES, TRI_STATES, RecceSubmission, STAGE_LABEL, isRenderCategory, type ReviewStage } from './recceReview.model';
+import { CATEGORY_LABEL, ELECTRICAL_ACCESS, PHOTO_CATEGORIES, PHOTO_SOURCES, REVIEW_STAGES, TRI_STATES, RecceSubmission, SHOP_OVERVIEW_CATEGORY, STAGE_LABEL, isRenderCategory, type ReviewStage } from './recceReview.model';
 import { nestBoards } from './recceReview.boards';
 
 /* ------------------------------------------------ validators ------------------------------------------------ */
@@ -83,6 +84,7 @@ export const mediaItemBody = z.object({
   answers: z
     .record(z.string().regex(/^[a-z0-9_]{1,50}$/), z.union([text(300), z.number(), z.boolean()]))
     .refine((o) => Object.keys(o).length <= 60, 'Too many answers')
+    .refine((o) => poleLengthOk(o.pole_length), 'Pole length must be a number greater than zero')
     .optional(),
   /**
    * The pieces of this board (quantity 2 = two units), each with its OWN size, installation, answers and notes (2026-12-05). Optional: a phone
@@ -98,7 +100,7 @@ export const mediaItemBody = z.object({
         height: z.coerce.number().min(0).max(100000).optional(),
         unit: z.enum(['FT', 'IN', 'M', 'CM', 'MM']).optional(),
         installationType: z.string().trim().regex(/^[a-z0-9_]{2,40}$/).optional(),
-        answers: z.array(z.object({ key: z.string().trim().min(1).max(40), question: text(200).optional(), answer: text(500).optional() })).max(60).optional(),
+        answers: z.array(z.object({ key: z.string().trim().min(1).max(40), question: text(200).optional(), answer: text(500).optional() })).max(60).refine((a) => a.every((x) => x.key !== 'pole_length' || poleLengthOk(x.answer)), 'Pole length must be a number greater than zero').optional(),
         notes: text(500).optional(),
       }),
     )
@@ -107,6 +109,16 @@ export const mediaItemBody = z.object({
   /** Phone-only data of this board, stored apart from the board (absent = keep what is stored, null = delete it). */
   details: detailsBody.nullable().optional(),
 });
+/**
+ * Site question `pole_length` (single / double pole, 2026-12-31): the total pole length in the board's unit (ft by default). Optional (older
+ * phones never send it); when sent it must be a positive number up to 200 (number or numeric text, never letters, zero or a negative).
+ */
+export const POLE_LENGTH_MESSAGE = 'Pole length must be a number greater than zero';
+export function poleLengthOk(v: unknown): boolean {
+  if (v === undefined || v === null || v === '') return true;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+(\.\d{1,3})?$/.test(v.trim()) ? Number(v.trim()) : NaN;
+  return Number.isFinite(n) && n > 0 && n <= 200;
+}
 /** The unit a photo or a 2D / 3D picture belongs to: the phone's unit key (mediaItems[].units[].key). Optional; absent = the board's first unit. */
 const unitKeyRule = z.string().trim().min(1).max(40).regex(/^[a-z0-9_-]+$/i);
 const tri = z.enum(TRI_STATES);
@@ -635,6 +647,21 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
   if (live.length + fresh.length > cfg.maxPhotos) throw AppError.badRequest(`A shop can hold ${cfg.maxPhotos} photos`);
   for (const x of fresh) {
     if (x.m.mediaKey && !keys.has(x.m.mediaKey)) throw AppError.badRequest('Unknown media type for a photo');
+    // The shop overview belongs to the shop, never to one board.
+    if (x.m.category === SHOP_OVERVIEW_CATEGORY && (x.m.mediaKey || x.m.unitKey)) throw AppError.badRequest('The shop overview photo belongs to the shop, not to a board');
+    // Shop overview = location evidence: a real fresh fix within the accuracy policy, else nothing is stored.
+    if (x.m.category === SHOP_OVERVIEW_CATEGORY) {
+      const gps = shopOverviewGpsProblem(x.m, env.shopOverviewMaxAccuracyM);
+      if (gps) throw new AppError(422, gps, gps === 'SHOP_OVERVIEW_LOCATION_MISSING' ? 'The shop overview photo needs its GPS location' : `The shop overview GPS accuracy must be within ${env.shopOverviewMaxAccuracyM} m`, [{ path: 'photos.SHOP_OVERVIEW', message: gps }]);
+    }
+  }
+  // One shop overview per shop: a second one (another media type, two phones, two in one batch) is refused. A retry of the SAME
+  // capture (same clientId) never reaches here (filtered above), so it is answered as before and stored once.
+  const freshOverviews = fresh.filter((x) => x.m.category === SHOP_OVERVIEW_CATEGORY && !x.m.replaces).length;
+  if (freshOverviews && (freshOverviews > 1 || live.some((p) => p.category === SHOP_OVERVIEW_CATEGORY && !p.mediaKey))) {
+    throw AppError.conflict('This shop already has a Shop overview photo');
+  }
+  for (const x of fresh) {
     if (x.m.unitKey && (!x.m.mediaKey || (unitsOf.has(x.m.mediaKey) && !unitsOf.get(x.m.mediaKey)!.has(x.m.unitKey)))) throw AppError.badRequest('Unknown board for a photo');
     // The same picture may be stored for several angles (and boards) of one shop: one good view often serves more than one angle.
     // Only a RETRY of the same upload (same clientId) is stored once; that is handled above, not by comparing content.
@@ -879,6 +906,12 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   // Every physical board needs a photo of its own and a signage marking on it (the line-level check above is not enough for quantity > 1).
   const boardLacks = boardEvidenceProblems(boardEvidence(items, photos as never));
   if (boardLacks.length) throw new AppError(422, 'BOARD_EVIDENCE_MISSING', 'Every board needs its own photo and signage marking', boardLacks.map((b) => ({ path: `${b.mediaKey}.${b.unitKey}`, message: b.message })));
+
+  // One shop overview photo per shop (behind REQUIRE_SHOP_OVERVIEW until every phone can capture it). Only a shop's FIRST submit needs it:
+  // a rework / resubmit of an already submitted shop is never blocked by this newer rule.
+  if (shopOverviewMissing(env.requireShopOverview, sub.currentVersion, photos, env.shopOverviewMaxAccuracyM)) {
+    throw new AppError(422, 'SHOP_OVERVIEW_REQUIRED', 'Capture one Shop overview photo before submitting', [{ path: 'photos.SHOP_OVERVIEW', message: 'Shop overview photo is required' }]);
+  }
 
   // Every live photo (every angle of every board) must carry a usable GPS location (latitude and longitude) before the recce can be submitted.
   const noGps = photos.filter((p) => !hasUsableGps(p));

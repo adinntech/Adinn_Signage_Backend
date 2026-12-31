@@ -33,6 +33,8 @@ export const PHOTO_CATEGORIES = [
   'BACK_VIEW', 'CLOSE_UP', 'SURROUNDINGS',
   // Pictures the phone draws from the board's size (2026-11-27): the 2D drawing and the 3D view. One of each per board, stored with that board.
   'DRAWING_2D', 'VIEW_3D',
+  // One picture of the whole shop (2026-12-31): stored shop-level (no mediaKey / unitKey), one is enough for the shop, never a board's own photo.
+  'SHOP_OVERVIEW',
   // // Quantity-based units (2026-11-27): the seven photos of one board unit (with SHOP_FRONT, LEFT_SIDE, RIGHT_SIDE, LONG_SHOT).
   // 'BACK_VIEW', 'CLOSE_UP', 'SURROUNDINGS',
 ] as const;
@@ -51,7 +53,10 @@ export const CATEGORY_LABEL: Record<PhotoCategory, string> = {
   SIDE_VIEW: 'Side View', LONG_SHOT: 'Long shot', ANNOTATED_VIEW: 'Annotated View', LOCATION_VIEW: 'Location View', ACCESS_PATH: 'Access Path',
   BACK_VIEW: 'Back view', CLOSE_UP: 'Close-up', SURROUNDINGS: 'Surroundings',
   DRAWING_2D: '2D Drawing', VIEW_3D: '3D Preview',
+  SHOP_OVERVIEW: 'Shop overview',
 };
+/** The shop-level overview photo: one per shop, stored without a board. */
+export const SHOP_OVERVIEW_CATEGORY = 'SHOP_OVERVIEW';
 /** The seven photos every board unit needs (default of RecceConfig.unitPhotoCategories). */
 export const UNIT_PHOTO_CATEGORIES: PhotoCategory[] = ['SHOP_FRONT', 'BACK_VIEW', 'LEFT_SIDE', 'RIGHT_SIDE', 'LONG_SHOT', 'CLOSE_UP', 'SURROUNDINGS'];
 export const PHOTO_SOURCES = ['LIVE_CAMERA', 'GALLERY'] as const;

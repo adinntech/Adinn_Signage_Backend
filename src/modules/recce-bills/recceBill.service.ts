@@ -479,7 +479,7 @@ export async function releaseOverflowOf(actor: Actor, body: z.infer<typeof overf
   const before = (await overflowPayouts(body.projectId, body.userId).catch(() => []))[0] ?? null;
   const done = await releaseOverflow(body.projectId, body.userId, actor);
   // 2026-12-24: one mail to Accounts for this person (never fails the release; a failed mail is resent from Mail history).
-  const { mailOverflowSafe } = await import('../inhouse-allowance/inhouseAllowance.service');
+  const { mailOverflowSafe } = await import('../inhouse-allowance/inhouseAllowance.service.js');
   const mail = await mailOverflowSafe(body.projectId, body.userId, before, done, actor);
   return { released: done.released, bills: done.bills, mail };
 }
