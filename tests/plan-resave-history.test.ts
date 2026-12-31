@@ -95,5 +95,51 @@ describe('saving the plan again from Pre-setup', () => {
     const rows = await applyRows();
     expect(rows).toHaveLength(n + 1);
     expect(rows[0]!.changes.filter((c) => c.field === 'Plan cost' || c.field === 'Recce dates' || c.field.endsWith(': Who does it') || c.field.endsWith(': Shops'))).toEqual([]);
+    // the "engine suggestion" lines belong to the first save only: a re-save lists what differs from the saved plan, nothing else
+    expect(rows[0]!.changes).toEqual([]);
+    expect(rows[0]!.reason).toMatch(/shops in-house, 0 to vendors.*plan cost ₹/);
+  });
+});
+
+describe('changing a vendor price from the route card', () => {
+  const rate = async (body: Record<string, unknown>, who = 'ADMIN') => {
+    const { Vendor } = await import('../src/modules/vendors/vendor.model');
+    const v = await Vendor.findOne({ code: 'VND-R1' }).lean();
+    return api().put(`/api/v1/projects/${projectId}/cost/vendor-rate`).set(as(who)).send({ vendorId: String(v!._id), areaName: 'Coimbatore', farRatePerShop: 250, ...body });
+  };
+  const history = async () => ((await api().get(`/api/v1/projects/${projectId}/cost/history`).set(as('ADMIN'))).body.data as (Row & { at: string; user?: { name: string } })[]).filter((r) => r.action === 'PLAN_VENDOR_RATE');
+  const vendorNow = async () => (await (await import('../src/modules/vendors/vendor.model')).Vendor.findOne({ code: 'VND-R1' }).lean())!;
+
+  it('saves the new price in Vendor master and writes who, when, old and new to the planning history', async () => {
+    const r = await rate({ ratePerShop: 200 });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect((await vendorNow()).ratePerShop).toBe(200);
+    const [row] = await history();
+    expect(row!.changes).toEqual([{ field: 'Coimbatore: Kovai Budget Crew price per shop', oldValue: '₹220', newValue: '₹200' }]);
+    expect(row!.user?.name).toBe('ADMIN');
+    expect(Number.isNaN(Date.parse(row!.at))).toBe(false);
+    // the engine works with the new price straight away
+    const s = await suggest({ apply: false });
+    const offered = (s.body.data.proposals as { name: string; vendors: { name: string; perShopRate: number }[] }[]).flatMap((p) => p.vendors).filter((v) => v.name === 'Kovai Budget Crew');
+    expect(offered.length).toBeGreaterThan(0);
+    expect(offered.every((v) => v.perShopRate === 200)).toBe(true);
+  });
+
+  it('a price above the company rate waits for approval: the old price stays and the history says so', async () => {
+    const route = await api().put('/api/v1/mail-settings/routing/VENDOR_RATE_APPROVAL').set(as('ADMIN')).send({ to: ['boss@t.com'], cc: [] });
+    expect(route.status, JSON.stringify(route.body)).toBe(200);
+    const r = await rate({ ratePerShop: 5000, farRatePerShop: 6000 });
+    expect(r.status, JSON.stringify(r.body)).toBe(200);
+    expect(r.body.data.pending).toBeTruthy();
+    expect((await vendorNow()).ratePerShop).toBe(200);
+    const [row] = await history();
+    expect(row!.reason).toMatch(/sent for approval/);
+    expect(row!.changes[0]).toMatchObject({ oldValue: '₹200', newValue: '₹5000 (waiting for approval)' });
+  });
+
+  it('is refused without Vendor master permission or with a bad amount', async () => {
+    expect((await rate({ ratePerShop: 100 }, 'BD')).status).toBe(403);
+    expect((await rate({ ratePerShop: -1 })).status).toBe(422);
+    expect((await vendorNow()).ratePerShop).toBe(200);
   });
 });

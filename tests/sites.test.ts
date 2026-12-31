@@ -94,11 +94,12 @@ describe('Scenario 2: 260-row client sheet', () => {
   it('validates with sheet row numbers and reasons', async () => {
     const p = await api().post(`${base('s2')}/imports/${batch}/preview`).set(as('BD')).send({ mapping, defaultUnit: 'ft', duplicatePolicy: 'skip' });
     expect(p.status).toBe(200);
-    expect(p.body.data.summary).toMatchObject({ error: 5, duplicates: 1 });
+    expect(p.body.data.summary).toMatchObject({ error: 4, duplicates: 1 });
     expect(p.body.data.summary.valid + p.body.data.summary.warning + p.body.data.summary.error).toBe(257);
     const e = await api().get(`${base('s2')}/imports/${batch}/rows?state=ERROR`).set(as('BD'));
     const byRow = Object.fromEntries(e.body.data.map((r: any) => [r.rowNumber, r.errors.map((x: any) => x.code)]));
-    expect(byRow).toEqual({ 252: ['BAD_MOBILE'], 253: ['BAD_GST'], 254: ['NAME_REQUIRED'], 255: ['MISSING_SIZE'], 256: ['BAD_SIZE'] });
+    // A wrong GST number never stops the import: row 253 is a warning, not an error.
+    expect(byRow).toEqual({ 252: ['BAD_MOBILE'], 254: ['NAME_REQUIRED'], 255: ['MISSING_SIZE'], 256: ['BAD_SIZE'] });
     const d = await api().get(`${base('s2')}/imports/${batch}/rows?state=DUPLICATE`).set(as('BD'));
     expect(d.body.data.map((r: any) => r.rowNumber)).toEqual([257]);
     expect(d.body.data[0].warnings.map((w: any) => w.message).join(' ')).toContain('row 6');
@@ -117,11 +118,14 @@ describe('Scenario 2: 260-row client sheet', () => {
     const bad = e.body.data.find((r: any) => r.rowNumber === 252);
     const fixed = await api().patch(`${base('s2')}/imports/${batch}/rows/${bad._id}`).set(as('BD')).send({ mapped: { mobile: '9876500009' } });
     expect(fixed.body.data.row.state).not.toBe('ERROR');
-    expect(fixed.body.data.summary.error).toBe(4);
+    expect(fixed.body.data.summary.error).toBe(3);
     const still = await api().patch(`${base('s2')}/imports/${batch}/rows/${bad._id}`).set(as('BD')).send({ mapped: { mobile: '1' } });
     expect(still.body.data.row.state).toBe('ERROR');
     await api().patch(`${base('s2')}/imports/${batch}/rows/${bad._id}`).set(as('BD')).send({ mapped: { mobile: '9876500009' } });
-    const skip = e.body.data.find((r: any) => r.rowNumber === 253);
+    const warned = await api().get(`${base('s2')}/imports/${batch}/rows?state=WARNING&limit=200`).set(as('BD'));
+    const skip = warned.body.data.find((r: any) => r.rowNumber === 253);
+    expect(skip.warnings.map((x: any) => x.code)).toContain('BAD_GST');
+    expect(skip.mapped.gstin).toBeUndefined();
     expect((await api().patch(`${base('s2')}/imports/${batch}/rows/${skip._id}`).set(as('BD')).send({ skipped: true })).body.data.summary.skipped).toBe(1);
   });
 

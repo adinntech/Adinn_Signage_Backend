@@ -23,6 +23,7 @@ import { clusterShops, type Cluster } from './costing.cluster';
 import { chainRoute, mergeRuns } from './costing.chain';
 import { NO_ADDRESS, verifiedFilter } from '../sites/site.ready';
 import { VendorPrice } from '../vendors/vendorPrice.model';
+import { pricesOfZohoVendors, setZohoVendorPrice } from '../vendors/vendorPrice.service';
 import { Vendor } from '../vendors/vendor.model';
 import { adoptZohoVendor } from '../vendors/vendor.service';
 import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
@@ -1382,9 +1383,11 @@ export async function suggestPlan(projectId: string, body: z.infer<typeof sugges
     ];
   });
   const fresh = await getPlan(projectId);
-  // A save over an earlier plan lists what it changed (dates, cost, who does an area, shops of an area), then the person's own picks against the suggestion.
-  const changes = [...(before ? planChanges(before, fresh) : []), ...edits];
-  await recordAudit({ actor, action: 'COST_SUGGEST_APPLY', entity: 'CostPlan', entityId: plan._id, project: projectId, ...(changes.length ? { changes } : {}), reason: `${before ? 'Plan saved again. ' : ''}${body.schedule ? `Recce ${body.schedule.start.replace('T', ' ')} to ${body.schedule.end.replace('T', ' ')}; ` : ''}${body.mode} mode, ${legs.length} area(s): ${totals.inHouseShops} shops in-house, ${totals.vendorShops} to vendors${totals.trips ? `, ${totals.trips} shared trip(s) saving ₹${totals.tripSaving}` : ''}, ₹${totals.suggested}` });
+  // A first save lists what Operations changed against the engine's suggestion. A save over an earlier plan lists only what differs from that plan
+  // (the suggestion lines would otherwise repeat, unchanged, on every save).
+  const changes = before ? planChanges(before, fresh) : edits;
+  const shopsBy = (c: 'IN_HOUSE' | 'VENDOR') => legs.filter((l) => l.channel === c).reduce((a, l) => a + l.shops, 0);
+  await recordAudit({ actor, action: 'COST_SUGGEST_APPLY', entity: 'CostPlan', entityId: plan._id, project: projectId, ...(changes.length ? { changes } : {}), reason: `${before ? 'Plan saved again. ' : ''}${body.schedule ? `Recce ${body.schedule.start.replace('T', ' ')} to ${body.schedule.end.replace('T', ' ')}; ` : ''}${body.mode} mode, ${legs.length} area(s): ${shopsBy('IN_HOUSE')} shops in-house, ${shopsBy('VENDOR')} to vendors${totals.trips ? `, ${totals.trips} shared trip(s) saving ₹${totals.tripSaving}` : ''}, plan cost ₹${fresh.totals.chosenTotal.toLocaleString('en-IN', { maximumFractionDigits: 2 })}` });
   return { applied: true, groupBy: body.groupBy, proposals: slim, totals, verification: readiness, base, unlocated, plan: fresh };
 }
 
@@ -1404,6 +1407,9 @@ export function planChanges(before: PlanView, after: PlanView): { field: string;
     if (!o) { out.push({ field: `${l.name}: Area`, oldValue: 'Not in the plan', newValue: `${l.shops} shop${l.shops === 1 ? '' : 's'}, ${who(l)}` }); continue; }
     if (who(o) !== who(l)) out.push({ field: `${l.name}: Who does it`, oldValue: who(o), newValue: who(l) });
     if (o.shops !== l.shops) out.push({ field: `${l.name}: Shops`, oldValue: String(o.shops), newValue: String(l.shops) });
+    if (!!o.farPrice !== !!l.farPrice) out.push({ field: `${l.name}: Travelling cost (far price)`, oldValue: o.farPrice ? 'On' : 'Off', newValue: l.farPrice ? 'On' : 'Off' });
+    const stay = (on: boolean) => (on ? 'Switched on by Operations' : 'Follows the rule');
+    if ((o.stayOverride === true) !== (l.stayOverride === true)) out.push({ field: `${l.name}: Accommodation`, oldValue: stay(o.stayOverride === true), newValue: stay(l.stayOverride === true) });
   }
   for (const o of before.plan.legs) if (!now.has(o.key)) out.push({ field: `${o.name}: Area`, oldValue: `${o.shops} shop${o.shops === 1 ? '' : 's'}, ${who(o)}`, newValue: 'Not in the plan' });
   return out;
@@ -1678,6 +1684,39 @@ export async function setFarPrice(projectId: string, key: string, body: z.infer<
     ],
   });
   return getPlan(projectId);
+}
+
+export const vendorRateBody = z.object({
+  vendorId: z.string().regex(/^([a-f\d]{24}|zoho:\d{10,25})$/i, 'Invalid vendor'),
+  areaName: z.string().trim().min(1).max(120),
+  ratePerShop: z.coerce.number().min(0).max(100000),
+  farRatePerShop: z.coerce.number().min(0).max(100000).nullable().default(null),
+  skills: z.array(z.string().trim().min(1).max(60)).max(20).optional(),
+});
+/**
+ * Operations corrects a vendor's price per shop from the route card. It is the vendor's cost in Vendor master (every project uses it) and is saved by
+ * the same rules (above the company rate it waits for the approver); the project's planning history says who changed it, when, and from what.
+ */
+export async function editVendorRate(projectId: string, body: z.infer<typeof vendorRateBody>, actor: Actor) {
+  await requireProject(projectId);
+  await assertNotCancelled(projectId);
+  const zoho = body.vendorId.startsWith('zoho:') ? body.vendorId.slice(5) : null;
+  const record = zoho ? null : await Vendor.findOne({ _id: body.vendorId, deletedAt: null }).select('name zohoContactId').lean();
+  const contactId = zoho ?? record?.zohoContactId;
+  if (!contactId) throw AppError.notFound('This vendor has no cost in Vendor master');
+  const before = (await pricesOfZohoVendors([contactId])).get(contactId);
+  const saved = await setZohoVendorPrice(contactId, { ratePerShop: body.ratePerShop, farRatePerShop: body.farRatePerShop, ...(body.skills ? { skills: body.skills } : {}) }, actor);
+  const name = record?.name ?? (await VendorPrice.findOne({ zohoContactId: contactId }).select('name').lean())?.name ?? 'Vendor';
+  const money = (n: number | null) => (n == null ? 'Not set' : `₹${n}`);
+  const waiting = saved.pending ? ' (waiting for approval)' : '';
+  const changes = ([['price per shop', before?.ratePerShop ?? null, body.ratePerShop], ['travelling price per shop', before?.farRatePerShop ?? null, body.farRatePerShop]] as const)
+    .filter(([, was, now]) => was !== now)
+    .map(([what, was, now]) => ({ field: `${body.areaName}: ${name} ${what}`, oldValue: money(was), newValue: `${money(now)}${waiting}` }));
+  if (changes.length) {
+    const plan = await CostPlan.findOne({ project: projectId }).select('_id').lean();
+    await recordAudit({ actor, action: 'PLAN_VENDOR_RATE', entity: 'CostPlan', entityId: plan?._id ?? new Types.ObjectId(projectId), project: projectId, changes, reason: saved.pending ? `${name}: sent for approval (${saved.pending.requestId}). The current price stays until the reply.` : `${name}: price changed in Vendor master` });
+  }
+  return saved;
 }
 
 export const chooseBody = z.object({ areaKey: z.string().trim().min(1).max(120), channel: z.enum(CHANNELS), vendorId: z.string().regex(/^([a-f\d]{24}|zoho:\d{10,25})$/i, 'Invalid vendor').optional() });

@@ -67,7 +67,7 @@ export const fromFileBody = z.object({ fileId: objectId });
 export const commitBody = z.object({ duplicatePolicy: z.enum(['skip', 'import', 'update']).optional() });
 export const rowListQuery = listQuery.extend({
   limit: z.coerce.number().int().min(1).max(200).default(50),
-  state: z.enum(['VALID', 'WARNING', 'ERROR', 'DUPLICATE', 'IMPORT']).optional(),
+  state: z.enum(['VALID', 'WARNING', 'ERROR', 'DUPLICATE', 'IMPORT', 'SAME_MOBILE', 'SAME_GST']).optional(),
 });
 export const rowPatch = z.object({ mapped: siteFields.partial().optional(), skipped: z.boolean().optional() });
 export const bulkSkipBody = z.object({ scope: z.enum(['ALL', 'DUPLICATE', 'ERROR', 'WARNING']), skipped: z.boolean() });

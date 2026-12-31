@@ -14,8 +14,8 @@ import { Project, Requirement } from '../projects/project.model';
 import { addressChanged, PIN_TEXT_FIELDS, pinMissingInBackground } from '../allocation/allocation.pins';
 import { parseWorkbook } from './excel.service';
 import {
-  autoMap, dupKeysOf, normalise, refineByContent, sqftOf, validateMapping,
-  type MapTarget, type MappableField, type RowIssue, type Scenario, type Unit,
+  autoMap, dupKeysOf, normKey, normalise, refineByContent, sqftOf, validateMapping,
+  type MapTarget, type MappableField, type RowIssue, type Scenario, type SiteInput, type Unit,
 } from './site.fields';
 import { ImportBatch, ImportRow, Site } from './site.model';
 import { requireProject, syncSiteCount, tellRecceAboutNewShops } from './site.service';
@@ -126,43 +126,138 @@ interface Evaluated { state: 'VALID' | 'WARNING' | 'ERROR'; mapped: Record<strin
 function evaluate(raw: Record<string, string>, mapping: Mapping, scenario: Scenario, unit: Unit, overrides?: Record<string, unknown> | null): Evaluated {
   const { out, extra } = rawFor(raw, mapping);
   // What the person corrected in the review step wins over the sheet value, every time the rows are evaluated again.
-  const n = normalise({ ...out, ...(overrides ?? {}) } as never, { scenario, defaultUnit: unit });
+  const n = normalise({ ...out, ...(overrides ?? {}) } as never, { scenario, defaultUnit: unit, softGst: true });
   const state = n.errors.length ? 'ERROR' : n.warnings.length ? 'WARNING' : 'VALID';
   return { state, mapped: n.value as Record<string, unknown>, extra, errors: n.errors, warnings: n.warnings };
 }
 
-/** Rows the commit will really bring in: not an error, not skipped, and (policy "skip") not a duplicate. */
+/** Rows the commit will really bring in: not an error, not skipped, and not a repeat that the policy leaves out. */
 const importableFilter = (batchId: string, policy: string): Record<string, unknown> => ({
-  batch: new Types.ObjectId(batchId), state: { $ne: 'ERROR' }, skipped: { $ne: true }, ...(policy === 'skip' ? { 'dup.type': { $nin: ['FILE', 'EXISTING'] } } : {}),
+  batch: new Types.ObjectId(batchId), state: { $ne: 'ERROR' }, skipped: { $ne: true },
+  ...(policy === 'skip' ? { 'dup.type': { $nin: ['FILE', 'EXISTING'] } } : policy === 'update' ? { 'dup.type': { $ne: 'FILE' } } : {}),
 });
 
-async function existingKeys(projectId: string) {
+interface ExistingShop { label: string; name: string; dealer: string; address: string; location: string; mobile: string; gstin: string; sourceFileId: string }
+interface Existing { byKey: Map<string, string>; shops: Map<string, ExistingShop> }
+
+async function existingShops(projectId: string): Promise<Existing> {
   // Worked out from the stored fields (not the stored dupKey) so shops imported under the older rule are still recognised.
-  const rows = await Site.find({ project: projectId, deletedAt: null }).sort({ seq: 1 }).select('shopName dealerName location mobile siteCode importBatch sourceRow').lean();
-  const files = new Map((await ImportBatch.find({ project: projectId }).select('fileName').lean()).map((b) => [String(b._id), b.fileName ?? '']));
+  const rows = await Site.find({ project: projectId, deletedAt: null }).sort({ seq: 1 }).select('shopName dealerName location address1 mobile gstin siteCode importBatch sourceRow').lean();
+  const batches = new Map((await ImportBatch.find({ project: projectId }).select('fileName sourceFileId').lean()).map((b) => [String(b._id), b]));
   const byKey = new Map<string, string>();
-  const label = new Map<string, string>();
+  const shops = new Map<string, ExistingShop>();
   for (const r of rows) {
-    label.set(String(r._id), `${r.siteCode ?? ''} ${r.shopName || r.dealerName || ''}`.trim());
+    const id = String(r._id);
+    const batch = r.importBatch ? batches.get(String(r.importBatch)) : undefined;
+    shops.set(id, {
+      label: `${r.siteCode ?? ''} ${r.shopName || r.dealerName || ''}`.trim() || 'a shop',
+      name: normKey(r.shopName ?? undefined), dealer: normKey(r.dealerName ?? undefined), address: normKey(r.address1 ?? undefined), location: normKey(r.location ?? undefined),
+      mobile: r.mobile ?? '', gstin: r.gstin ?? '', sourceFileId: batch?.sourceFileId ?? '',
+    });
     // The row this shop came from in its sheet: the same row of the same file is the same shop, even after its name or mobile was corrected.
-    const file = r.importBatch ? files.get(String(r.importBatch)) : '';
-    const src = file && r.sourceRow ? [sourceKey(file, r.sourceRow)] : [];
-    for (const k of [...src, ...dupKeysOf(r as never, IMPORT_DUP)]) if (!byKey.has(k)) byKey.set(k, String(r._id));
+    const src = batch?.fileName && r.sourceRow ? [sourceKey(batch.fileName, r.sourceRow)] : [];
+    for (const k of [...src, ...dupKeysOf(r as never, IMPORT_DUP)]) if (!byKey.has(k)) byKey.set(k, id);
   }
-  return { byKey, label };
+  return { byKey, shops };
 }
 
-/** Identity of a sheet row: file name + row number. Put first in a row's keys so it wins over a mobile / name match. */
+/** Identity of a sheet row: file name + row number, and its shop name + dealer + area. A shared mobile is never an identity here. */
 const IMPORT_DUP = { mobile: false };
 const sourceKey = (fileName: string, rowNumber: number) => `src:${fileName}#${rowNumber}`;
 const rowKeys = (fileName: string | undefined, rowNumber: number, v: unknown) => [...(fileName ? [sourceKey(fileName, rowNumber)] : []), ...dupKeysOf(v as never, IMPORT_DUP)];
 
-/** Says exactly which shop already holds the number / name, and which of the two matched. */
-function existingMessage(keys: string[], id: string, byKey: Map<string, string>, label: Map<string, string>) {
-  const k = keys.find((x) => byKey.get(x) === id) ?? '';
-  if (k.startsWith('src:')) return `This row of the file was already imported as ${label.get(id) || 'a shop'}`;
-  const why = k.startsWith('mob:') ? `Mobile ${k.slice(4)} is already used by` : 'Same shop + dealer + location as';
-  return `${why} ${label.get(id) || 'a shop'} in this project`;
+/**
+ * The project shop this row already is. Its name + dealer + area is the surest sign. Else it is the shop that came from the same row of the same
+ * file: trusted as it is when the row is read from the same stored project file; for a file uploaded again (rows may have moved) only when the
+ * shop name, the address, or the dealer with the mobile still agree, so a shop is never overwritten with another shop's row.
+ */
+function existingMatch(keys: string[], value: SiteInput, ex: Existing, sourceFileId?: string | null) {
+  const src = keys.find((k) => k.startsWith('src:'));
+  for (const k of keys) {
+    const id = k === src ? undefined : ex.byKey.get(k);
+    if (id) return id;
+  }
+  const id = src ? ex.byKey.get(src) : undefined;
+  const shop = id ? ex.shops.get(id) : undefined;
+  if (!shop) return undefined;
+  if (sourceFileId && shop.sourceFileId === sourceFileId) return id;
+  const same = (a: string, b: string) => !!a && a === b;
+  // Shops imported before addresses were read kept the whole address as their area: that still counts as the same address.
+  const address = normKey(value.address1);
+  return same(normKey(value.shopName), shop.name) || same(address, shop.address) || same(address, shop.location) || (same(normKey(value.dealerName), shop.dealer) && same(value.mobile ?? '', shop.mobile)) ? id : undefined;
+}
+
+/** Says exactly which shop this row already is, and how it was recognised. */
+function existingMessage(keys: string[], id: string, ex: Existing) {
+  const label = ex.shops.get(id)?.label ?? 'a shop';
+  if (keys.some((k) => k.startsWith('src:') && ex.byKey.get(k) === id)) return `This row of the file was already imported as ${label}`;
+  return `Same shop + dealer + location as ${label} in this project`;
+}
+
+/** Numbers that are only pointed out when two shops share them. They never stop or change an import. */
+const SHARED = [['mobile', 'SAME_MOBILE', 'Same mobile number'], ['gstin', 'SAME_GST', 'Same GST number']] as const;
+const addTo = <T>(m: Map<string, T[]>, k: string, v: T) => { const list = m.get(k); if (list) list.push(v); else m.set(k, [v]); };
+
+/**
+ * Works out, for the whole staged file in sheet order and from the values as they are NOW (after edits): which rows are the same shop as an earlier
+ * row or a project shop (these follow the duplicate policy), and which rows share a mobile or GST number (information only). Keeps the review
+ * numbers equal to what the commit will really do.
+ */
+async function flagRows(projectId: string, batch: { _id: unknown; fileName?: string | null; sourceFileId?: string | null }) {
+  const ex = await existingShops(projectId);
+  const rows = await ImportRow.find({ batch: batch._id as Types.ObjectId }).sort({ rowNumber: 1 }).select('rowNumber mapped errors warnings state dup dupKey').lean();
+  const inFile = { mobile: new Map<string, number[]>(), gstin: new Map<string, number[]>() };
+  const inProject = { mobile: new Map<string, string[]>(), gstin: new Map<string, string[]>() };
+  for (const [field] of SHARED) {
+    for (const r of rows) { const v = (r.mapped as SiteInput | undefined)?.[field]; if (v) addTo(inFile[field], v, r.rowNumber); }
+    for (const [id, s] of ex.shops) if (s[field]) addTo(inProject[field], s[field], id);
+  }
+  const seenKey = new Map<string, number>();
+  const ops: any[] = [];
+  for (const row of rows) {
+    const value = (row.mapped ?? {}) as SiteInput;
+    const keys = rowKeys(batch.fileName ?? undefined, row.rowNumber, value);
+    let dup: { type: 'FILE' | 'EXISTING'; ref: string } | null = null;
+    const inFileRow = keys.map((k) => seenKey.get(k)).find((n) => n !== undefined);
+    if (inFileRow !== undefined) dup = { type: 'FILE', ref: String(inFileRow) };
+    else {
+      for (const k of keys) seenKey.set(k, row.rowNumber);
+      const existing = existingMatch(keys, value, ex, batch.sourceFileId);
+      if (existing) dup = { type: 'EXISTING', ref: existing };
+    }
+    const old = ((row.warnings ?? []) as RowIssue[]).map((w) => ({ field: w.field, code: w.code, message: w.message }));
+    const warnings = old.filter((w) => !/^(DUPLICATE_|SAME_)/.test(String(w.code)));
+    if (dup?.type === 'FILE') warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same shop + dealer + location as row ${dup.ref} in this file` });
+    if (dup?.type === 'EXISTING') warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: existingMessage(keys, dup.ref, ex) });
+    for (const [field, code, what] of SHARED) {
+      const v = value[field];
+      if (!v) continue;
+      const others = inFile[field].get(v)!.filter((n) => n !== row.rowNumber);
+      // The shop this very row already is does not count as "another shop with the same number".
+      const shops = (inProject[field].get(v) ?? []).filter((id) => !(dup?.type === 'EXISTING' && dup.ref === id));
+      const more = (n: number) => (n > 0 ? ` and ${n} more` : '');
+      if (others.length) warnings.push({ field, code, message: `${what} as row ${others.slice(0, 5).join(', ')}${more(others.length - 5)} of this file` });
+      else if (shops.length) warnings.push({ field, code, message: `${what} as ${ex.shops.get(shops[0]!)!.label}${more(shops.length - 1)} in this project` });
+    }
+    const state = (row.errors ?? []).length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID';
+    const dupKey = dupKeysOf(value as never, IMPORT_DUP).join(' ');
+    const unchanged = state === row.state && dupKey === row.dupKey && (dup?.type ?? null) === (row.dup?.type ?? null) && (dup?.ref ?? null) === (row.dup?.ref ?? null) && JSON.stringify(warnings) === JSON.stringify(old);
+    if (!unchanged) ops.push({ updateOne: { filter: { _id: row._id }, update: { $set: { warnings, state, dupKey, dup } } } });
+    if (ops.length >= CHUNK) await ImportRow.bulkWrite(ops.splice(0));
+  }
+  if (ops.length) await ImportRow.bulkWrite(ops);
+}
+
+/** The counts shown above the review table. */
+async function countSummary(batchId: string, policy: string) {
+  const count = (filter: Record<string, unknown>) => ImportRow.countDocuments({ batch: batchId, ...filter });
+  const [valid, warning, error, skipped, duplicates, sameMobile, sameGst, importable, existing] = await Promise.all([
+    count({ state: 'VALID' }), count({ state: 'WARNING' }), count({ state: 'ERROR' }), count({ skipped: true }), count({ 'dup.type': { $in: ['FILE', 'EXISTING'] } }),
+    count({ 'warnings.code': 'SAME_MOBILE' }), count({ 'warnings.code': 'SAME_GST' }), ImportRow.countDocuments(importableFilter(batchId, policy)),
+    ImportRow.countDocuments({ $and: [importableFilter(batchId, policy), { 'dup.type': 'EXISTING' }] }),
+  ]);
+  // "updates": rows that change a shop already in the project (only the update policy does that); the other importable rows are new shops.
+  return { valid, warning, error, skipped, duplicates, sameMobile, sameGst, importable, updates: policy === 'update' ? existing : 0 };
 }
 
 export async function previewImport(projectId: string, batchId: string, body: z.infer<typeof previewBody>) {
@@ -174,42 +269,18 @@ export async function previewImport(projectId: string, batchId: string, body: z.
   const problems = validateMapping(mapping, scenario);
   if (problems.length) throw AppError.badRequest('Column mapping is incomplete', problems.map((message) => ({ path: 'mapping', message })));
 
-  const { byKey, label } = await existingKeys(projectId);
-  const seenKey = new Map<string, number>();
-  const summary = { valid: 0, warning: 0, error: 0, duplicates: 0, skipped: 0 };
   const ops: any[] = [];
-
   const cursor = ImportRow.find({ batch: batchId }).sort({ rowNumber: 1 }).lean().cursor();
   for await (const row of cursor) {
     const e = evaluate(row.raw as Record<string, string>, mapping, scenario, body.defaultUnit, row.overrides as Record<string, unknown> | undefined);
-    let dup: { type: 'FILE' | 'EXISTING'; ref: string } | null = null;
-    const warnings = [...e.warnings];
-    const keys = rowKeys(batch.fileName ?? undefined, row.rowNumber, e.mapped);
-    const dupKey = dupKeysOf(e.mapped as never, IMPORT_DUP).join(' ');
-    const inFileRow = keys.map((k) => seenKey.get(k)).find((n) => n !== undefined);
-    if (inFileRow !== undefined) {
-      dup = { type: 'FILE', ref: String(inFileRow) };
-      warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same shop + dealer + location as row ${inFileRow} in this file` });
-    } else {
-      for (const k of keys) seenKey.set(k, row.rowNumber);
-      const existing = keys.map((k) => byKey.get(k)).find(Boolean);
-      if (existing) {
-        dup = { type: 'EXISTING', ref: existing };
-        warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: existingMessage(keys, existing, byKey, label) });
-      }
-    }
-    const state = e.errors.length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID';
-    summary[state === 'ERROR' ? 'error' : state === 'WARNING' ? 'warning' : 'valid']++;
-    if (dup) summary.duplicates++;
-    if (row.skipped) summary.skipped++;
     ops.push({
-      updateOne: { filter: { _id: row._id }, update: { $set: { mapped: e.mapped, extra: e.extra, errors: e.errors, warnings, state, dupKey, dup } } },
+      updateOne: { filter: { _id: row._id }, update: { $set: { mapped: e.mapped, extra: e.extra, errors: e.errors, warnings: e.warnings, state: e.state, dupKey: '', dup: null } } },
     });
     if (ops.length >= CHUNK) await ImportRow.bulkWrite(ops.splice(0));
   }
   if (ops.length) await ImportRow.bulkWrite(ops);
-  const importable = await ImportRow.countDocuments(importableFilter(batchId, body.duplicatePolicy));
-  batch.set({ mapping, scenario, defaultUnit: body.defaultUnit, duplicatePolicy: body.duplicatePolicy, status: 'PREVIEWED', summary: { ...summary, importable } });
+  await flagRows(projectId, batch);
+  batch.set({ mapping, scenario, defaultUnit: body.defaultUnit, duplicatePolicy: body.duplicatePolicy, status: 'PREVIEWED', summary: await countSummary(batchId, body.duplicatePolicy) });
   await batch.save();
   return batch.toObject();
 }
@@ -219,6 +290,7 @@ export async function listRows(projectId: string, batchId: string, q: z.infer<ty
   const filter: Record<string, unknown> = { batch: new Types.ObjectId(batchId) };
   if (q.state === 'DUPLICATE') filter['dup.type'] = { $in: ['FILE', 'EXISTING'] };
   else if (q.state === 'IMPORT') Object.assign(filter, importableFilter(batchId, batch.duplicatePolicy ?? 'skip'));
+  else if (q.state === 'SAME_MOBILE' || q.state === 'SAME_GST') filter['warnings.code'] = q.state;
   else if (q.state) filter.state = q.state;
   const [items, total] = await Promise.all([
     ImportRow.find(filter).sort({ rowNumber: 1 }).skip((q.page - 1) * q.limit).limit(q.limit).lean(),
@@ -227,38 +299,7 @@ export async function listRows(projectId: string, batchId: string, q: z.infer<ty
   return { items, meta: pageMeta(q.page, q.limit, total) };
 }
 
-/** Inline fix of a staged row: edits the normalised values, re-validates, keeps duplicate flags. */
-/**
- * Works the duplicate flags out again for the whole staged file, in sheet order, from the values as they are NOW (after edits).
- * Keeps the review numbers equal to what the commit will really do (a typed mobile number can make a row a duplicate).
- */
-async function reflagDuplicates(projectId: string, batchId: string, fileName?: string) {
-  const { byKey, label } = await existingKeys(projectId);
-  const seenKey = new Map<string, number>();
-  const ops: any[] = [];
-  const cursor = ImportRow.find({ batch: batchId }).sort({ rowNumber: 1 }).lean().cursor();
-  for await (const row of cursor) {
-    const keys = rowKeys(fileName, row.rowNumber, row.mapped ?? {});
-    let dup: { type: 'FILE' | 'EXISTING'; ref: string } | null = null;
-    const inFileRow = keys.map((k) => seenKey.get(k)).find((n) => n !== undefined);
-    if (inFileRow !== undefined) dup = { type: 'FILE', ref: String(inFileRow) };
-    else {
-      for (const k of keys) seenKey.set(k, row.rowNumber);
-      const existing = keys.map((k) => byKey.get(k)).find(Boolean);
-      if (existing) dup = { type: 'EXISTING', ref: existing };
-    }
-    const warnings = ((row.warnings ?? []) as RowIssue[]).filter((w) => !String(w.code).startsWith('DUPLICATE_'));
-    if (dup?.type === 'FILE') warnings.push({ field: 'shopName', code: 'DUPLICATE_IN_FILE', message: `Same shop + dealer + location as row ${dup.ref} in this file` });
-    if (dup?.type === 'EXISTING') warnings.push({ field: 'shopName', code: 'DUPLICATE_EXISTING', message: existingMessage(keys, dup.ref, byKey, label) });
-    const state = (row.errors ?? []).length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID';
-    const dupKey = dupKeysOf((row.mapped ?? {}) as never, IMPORT_DUP).join(' ');
-    if (state === row.state && dupKey === row.dupKey && (dup?.type ?? null) === (row.dup?.type ?? null) && (dup?.ref ?? null) === (row.dup?.ref ?? null)) continue;
-    ops.push({ updateOne: { filter: { _id: row._id }, update: { $set: { warnings, state, dupKey, dup } } } });
-    if (ops.length >= CHUNK) await ImportRow.bulkWrite(ops.splice(0));
-  }
-  if (ops.length) await ImportRow.bulkWrite(ops);
-}
-
+/** Inline fix of a staged row: edits the normalised values, re-validates, then works the flags of the whole file out again. */
 export async function patchRow(projectId: string, batchId: string, rowId: string, body: z.infer<typeof rowPatch>, actor?: Actor) {
   const batch = await getBatch(projectId, batchId);
   if (['COMMITTING', 'COMMITTED'].includes(batch.status)) throw AppError.conflict('This import is already committed');
@@ -268,12 +309,11 @@ export async function patchRow(projectId: string, batchId: string, rowId: string
   if (body.mapped) {
     const before = (row.mapped ?? {}) as Record<string, unknown>;
     const merged = { ...before, ...body.mapped } as Record<string, unknown>;
-    const n = normalise(merged as never, { scenario: batch.scenario as Scenario, defaultUnit: batch.defaultUnit as Unit });
-    const warnings = [...n.warnings];
-    const dupKey = dupKeysOf(n.value as never, IMPORT_DUP).join(' ');
-    let dup = row.dup?.type && row.dup.type !== 'DEALER' ? { type: row.dup.type, ref: row.dup.ref ?? '' } : null;
-    if (dup && dupKey !== row.dupKey) dup = null; // identity changed: the flags are worked out again for the whole file below
-    row.set({ mapped: n.value, errors: n.errors, warnings, state: n.errors.length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID', dupKey, dup });
+    const n = normalise(merged as never, { scenario: batch.scenario as Scenario, defaultUnit: batch.defaultUnit as Unit, softGst: true });
+    // A wrong GST number from the sheet is not among the values any more: keep pointing it out until the GST cell itself is edited.
+    const keptGst = 'gstin' in body.mapped ? [] : ((row.warnings ?? []) as unknown as RowIssue[]).filter((w) => w.code === 'BAD_GST').map((w) => ({ field: w.field, code: w.code, message: w.message }));
+    const warnings = [...n.warnings, ...keptGst];
+    row.set({ mapped: n.value, errors: n.errors, warnings, state: n.errors.length ? 'ERROR' : warnings.length ? 'WARNING' : 'VALID', dupKey: '', dup: null });
     row.markModified('mapped');
     // Remember the typed value (kept when the columns are mapped again or the same file is extracted again) and who changed what.
     const overrides = { ...((row.overrides ?? {}) as Record<string, unknown>), ...body.mapped };
@@ -287,15 +327,9 @@ export async function patchRow(projectId: string, batchId: string, rowId: string
     }
   }
   await row.save();
-  if (body.mapped) await reflagDuplicates(projectId, batchId, batch.fileName ?? undefined);
+  if (body.mapped) await flagRows(projectId, batch);
   const fresh = await ImportRow.findById(rowId);
-  const [valid, warning, error, skipped, duplicates] = await Promise.all([
-    ImportRow.countDocuments({ batch: batchId, state: 'VALID' }), ImportRow.countDocuments({ batch: batchId, state: 'WARNING' }),
-    ImportRow.countDocuments({ batch: batchId, state: 'ERROR' }), ImportRow.countDocuments({ batch: batchId, skipped: true }),
-    ImportRow.countDocuments({ batch: batchId, 'dup.type': { $in: ['FILE', 'EXISTING'] } }),
-  ]);
-  const importable = await ImportRow.countDocuments(importableFilter(batchId, batch.duplicatePolicy ?? 'skip'));
-  batch.summary = { valid, warning, error, skipped, duplicates, importable } as never;
+  batch.summary = (await countSummary(batchId, batch.duplicatePolicy ?? 'skip')) as never;
   await batch.save();
   return { row: (fresh ?? row).toObject(), summary: batch.summary };
 }
@@ -312,7 +346,7 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
   const policy = (body.duplicatePolicy ?? locked.duplicatePolicy) as DupPolicy;
   try {
     const scenario = locked.scenario as Scenario;
-    const { byKey } = await existingKeys(projectId);
+    const ex = await existingShops(projectId);
     const seen = new Set<string>();
     const toCreate: any[] = [];
     const toUpdate: { id: string; row: any }[] = [];
@@ -325,12 +359,12 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
       // because the staged values already had the bad field removed. Fixing the row in the review step clears the flag.
       if (row.state === 'ERROR') { errorRows++; continue; }
       // Re-validate: rows may have been edited after preview.
-      const n = normalise(row.mapped as never, { scenario, defaultUnit: locked.defaultUnit as Unit });
+      const n = normalise(row.mapped as never, { scenario, defaultUnit: locked.defaultUnit as Unit, softGst: true });
       if (n.errors.length) { errorRows++; continue; }
       const keys = rowKeys(locked.fileName ?? undefined, row.rowNumber, n.value);
       const dupKey = dupKeysOf(n.value as never, IMPORT_DUP)[0] ?? '';
       const inFile = keys.some((k) => seen.has(k));
-      const existingId = keys.map((k) => byKey.get(k)).find(Boolean);
+      const existingId = existingMatch(keys, n.value, ex, locked.sourceFileId);
       keys.forEach((k) => seen.add(k));
       if (existingId && !inFile && policy === 'update') { toUpdate.push({ id: existingId, row: { ...row, n } }); continue; }
       if ((inFile || existingId) && policy !== 'import') { skippedRows++; continue; }
@@ -441,13 +475,7 @@ export async function bulkSkip(projectId: string, batchId: string, body: z.infer
   else if (body.scope === 'ERROR') filter.state = 'ERROR';
   else if (body.scope === 'WARNING') filter.state = 'WARNING';
   const r = await ImportRow.updateMany(filter, { $set: { skipped: body.skipped } });
-  const [valid, warning, error, skipped, duplicates] = await Promise.all([
-    ImportRow.countDocuments({ batch: batchId, state: 'VALID' }), ImportRow.countDocuments({ batch: batchId, state: 'WARNING' }),
-    ImportRow.countDocuments({ batch: batchId, state: 'ERROR' }), ImportRow.countDocuments({ batch: batchId, skipped: true }),
-    ImportRow.countDocuments({ batch: batchId, 'dup.type': { $in: ['FILE', 'EXISTING'] } }),
-  ]);
-  const importable = await ImportRow.countDocuments(importableFilter(batchId, batch.duplicatePolicy ?? 'skip'));
-  batch.summary = { valid, warning, error, skipped, duplicates, importable } as never;
+  batch.summary = (await countSummary(batchId, batch.duplicatePolicy ?? 'skip')) as never;
   await batch.save();
   return { changed: r.modifiedCount, summary: batch.summary };
 }

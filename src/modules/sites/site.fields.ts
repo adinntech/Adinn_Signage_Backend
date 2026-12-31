@@ -177,7 +177,7 @@ type Raw = Partial<Record<MappableField | 'mobileAlt', string | number | null | 
 const s = (v: unknown) => (v == null ? '' : String(v).trim().replace(/\s+/g, ' '));
 
 /** Raw text values (any source) -> normalised site fields + errors/warnings. */
-export function normalise(raw: Raw, opts: { scenario: Scenario; defaultUnit?: Unit }): Normalised {
+export function normalise(raw: Raw, opts: { scenario: Scenario; defaultUnit?: Unit; /** Sheet import: a wrong GST number never stops the shop; it is left out and pointed out, to be added later. */ softGst?: boolean }): Normalised {
   const errors: RowIssue[] = [];
   const warnings: RowIssue[] = [];
   const v: SiteInput = {};
@@ -240,9 +240,10 @@ export function normalise(raw: Raw, opts: { scenario: Scenario; defaultUnit?: Un
 
   const gst = s(raw.gstin).toUpperCase().replace(/\s/g, '');
   if (gst) {
-    if (!GST_RE.test(gst)) err('gstin', 'BAD_GST', `Invalid GST number "${gst}"`);
-    else if (!isValidGstin(gst)) err('gstin', 'BAD_GST', `Invalid GST number "${gst}" (wrong check character, please verify)`);
-    else v.gstin = gst;
+    const bad = !GST_RE.test(gst) ? `Invalid GST number "${gst}"` : !isValidGstin(gst) ? `Invalid GST number "${gst}" (wrong check character, please verify)` : '';
+    if (!bad) v.gstin = gst;
+    else if (opts.softGst) warn('gstin', 'BAD_GST', `${bad}: not saved, add it later`);
+    else err('gstin', 'BAD_GST', bad);
   }
 
   // Measurements: a combined size cell wins over separate width/height.

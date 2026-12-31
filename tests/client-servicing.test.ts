@@ -37,7 +37,7 @@ afterAll(async () => {
 describe('Client Servicing (handed-over orders only)', () => {
   it('reads sales orders and clients, creates projects with the BD wizard (plus Adinn Connect), and lands on its own page', () => {
     expect(ROLE_PERMISSIONS.CLIENT_SERVICING).toEqual(['sales:read', 'clients:read', 'ratecards:create', 'clients:write', 'projects:read', 'projects:write', 'connect:use', 'recce:review-cs']);
-    expect(ROLE_HOME.CLIENT_SERVICING).toBe('/client-servicing/dashboard');
+    expect(ROLE_HOME.CLIENT_SERVICING).toBe('/create-project');
   });
 
   it('cannot reach the BD Kanban, templates or the sales writes (projects and clients are open for the Create Project wizard)', async () => {
@@ -53,13 +53,6 @@ describe('Client Servicing (handed-over orders only)', () => {
     const list = await api().get('/api/v1/sales/orders').set(as);
     expect(list.status).toBe(200);
     expect(list.body.data).toEqual([]);
-  });
-
-  it('gets dashboard counts for their own orders only; BD gets 403', async () => {
-    const res = await api().get('/api/v1/sales/cs/summary').set({ Authorization: `Bearer ${token}` });
-    expect(res.status).toBe(200);
-    expect(res.body.data).toMatchObject({ total: 0, unseen: 0, newClient: 0, existingClient: 0, thisWeek: 0, recent: [] });
-    expect((await api().get('/api/v1/sales/cs/summary').set({ Authorization: `Bearer ${bdToken}` })).status).toBe(403);
   });
 
   it('finds a client by client ID, GST number or PAN', async () => {

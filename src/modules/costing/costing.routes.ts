@@ -33,6 +33,8 @@ costRouter.post(`${P}/suggest`, ...write, asyncHandler(async (req, res) => ok(re
 costRouter.get(`${P}/shops`, ...read, asyncHandler(async (req, res) => ok(res, await svc.planShops(pid(req)))));
 costRouter.get(`${P}/history`, ...read, asyncHandler(async (req, res) => ok(res, await svc.planHistory(pid(req)))));
 costRouter.post(`${P}/edit-shops`, ...write, asyncHandler(async (req, res) => ok(res, await svc.editPlanShops(pid(req), svc.editShopsBody.parse(req.body), actorOf(req)))));
+// The vendor's price per shop, corrected from the route card (Vendor master permission as well as planning).
+costRouter.put(`${P}/vendor-rate`, ...write, requirePermission('vendors:manage'), asyncHandler(async (req, res) => ok(res, await svc.editVendorRate(pid(req), svc.vendorRateBody.parse(req.body), actorOf(req)))));
 costRouter.post(`${P}/choose`, ...write, asyncHandler(async (req, res) => ok(res, await svc.chooseArea(pid(req), svc.chooseBody.parse(req.body), actorOf(req)))));
 costRouter.put(P, ...write, asyncHandler(async (req, res) => ok(res, await svc.saveLegs(pid(req), svc.legsBody.parse(req.body), actorOf(req)))));
 costRouter.put(`${P}/legs/:key/far-price`, ...write, asyncHandler(async (req, res) => ok(res, await svc.setFarPrice(pid(req), String(req.params.key), svc.farPriceBody.parse(req.body), actorOf(req)))));

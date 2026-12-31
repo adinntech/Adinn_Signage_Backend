@@ -99,7 +99,7 @@ const batchSchema = new Schema(
     duplicatePolicy: { type: String, enum: ['skip', 'import', 'update'], default: 'skip' },
     status: { type: String, enum: ['UPLOADED', 'PREVIEWED', 'COMMITTING', 'COMMITTED', 'FAILED', 'DISCARDED'], default: 'UPLOADED', index: true },
     totalRows: { type: Number, default: 0 },
-    summary: { valid: Number, warning: Number, error: Number, duplicates: Number, skipped: Number, importable: Number },
+    summary: { valid: Number, warning: Number, error: Number, duplicates: Number, skipped: Number, importable: Number, sameMobile: Number, sameGst: Number, updates: Number },
     result: { created: Number, updated: Number, skippedRows: Number, errorRows: Number },
     committedAt: Date,
     createdBy: { type: Schema.Types.ObjectId, ref: 'User' },

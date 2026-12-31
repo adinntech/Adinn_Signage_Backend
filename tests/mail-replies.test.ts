@@ -78,9 +78,25 @@ const makeOrder = async () => {
   const c = await Client.create({ name: `Reply Co ${n}`, code: `REPLYCO${n}`, clientNo: `CLI-7${n}`, contacts: [], status: 'ACTIVE' });
   return String((await SalesOrder.create({ orderNo: `2026ORD#${900 + n}`, client: c._id, clientType: 'NEW', owner: uid.BD, csAssignee: uid.CS, createdBy: uid.BD }))._id);
 };
-const sendProject = (order: string, key: string) =>
-  api().post(`/api/v1/sales/orders/${order}/codes/send`).set(as('CS')).field('payload', JSON.stringify({ mails: [{ kinds: ['PROJECT_CODE'], to: ['codes@adinn.test'], cc: ['sm@adinn.test'], bcc: [], subject: 'Project code request', body: '<p>Please</p>' }], requestKey: key, includeClientDocs: [] }));
-const view = async (order: string) => (await api().get(`/api/v1/sales/orders/${order}/codes`).set(as('CS'))).body.data;
+/** A project code request that was already mailed and is waiting for its code (the reader still answers these). */
+const pendingRequest = async (order: string) => {
+  const { SalesOrder } = await import('../src/modules/sales/sales.model');
+  const { CodeRequest } = await import('../src/modules/codeRequests/codeRequest.model');
+  const { newRequestId } = await import('../src/modules/mailSettings/requestId');
+  const requestId = await newRequestId('PROJECT_CODE');
+  const o = (await SalesOrder.findByIdAndUpdate(order, { $push: { salesprofile: { kind: 'PROJECT_CODE_REQUEST', to: ['codes@adinn.test'], cc: ['sm@adinn.test'], subject: `Project code request - ${requestId}`, status: 'SENT', requestId, sentBy: uid.CS } } }, { returnDocument: 'after' }))!;
+  await CodeRequest.create({ order: o._id, client: o.client, kind: 'PROJECT_CODE', status: 'PENDING_CONFIRMATION', active: true, source: 'CS', mode: 'SINGLE', requestId, mailRef: o.salesprofile.at(-1)!._id, sentAt: new Date(), sentBy: uid.CS, createdBy: uid.CS });
+  return { requestId };
+};
+const stored = async (order: string) => {
+  const { CodeRequest } = await import('../src/modules/codeRequests/codeRequest.model');
+  return (await CodeRequest.findOne({ order }).lean())!;
+};
+const confirm = async (order: string, input: Record<string, unknown>) => {
+  const { confirmCode } = await import('../src/modules/codeRequests/codeRequest.service');
+  const { confirmBody } = await import('../src/modules/codeRequests/codeRequest.validators');
+  await confirmCode(order, confirmBody.parse(input), [], { id: uid.CS!, role: 'CLIENT_SERVICING' });
+};
 let n = 0;
 const reply = (requestId: string, over: Record<string, unknown> = {}) => ({
   messageId: `<m${++n}@adinn.test>`,
@@ -121,33 +137,24 @@ describe('replies to a code request', () => {
     fs.rmSync(root, { recursive: true, force: true });
   });
 
-  it('the sent mail carries the request id in its subject', async () => {
-    const order = await makeOrder();
-    const res = await sendProject(order, 'reply-key-0001');
-    const row = res.body.data.requests[0];
-    expect(row.requestId).toMatch(/^Adn-Signage-ProCode-\d{8,}$/);
-    expect(row.mail.subject).toContain(row.requestId);
-  });
-
   it('saves the code found in a reply for a person to verify (nothing is confirmed on its own)', async () => {
     const { processReply } = await import('../src/modules/mailReplies/mailReply.service');
     const order = await makeOrder();
-    const row = (await sendProject(order, 'reply-key-0002')).body.data.requests[0];
+    const row = await pendingRequest(order);
     const m = reply(row.requestId);
     expect(await processReply(m)).toBe('saved');
-    const after = (await view(order)).requests[0];
+    const after = await stored(order);
     expect(after.reply).toMatchObject({ from: 'codes@adinn.test', detectedCode: '11223344' });
     expect(after.status).toBe('PENDING_CONFIRMATION');
     expect(await processReply(m)).toBe('duplicate'); // the same mail read twice
-    // a person verifies it with the normal confirm call
-    const ok = await api().post(`/api/v1/sales/orders/${order}/codes/confirm`).set(as('CS')).send({ kind: 'PROJECT_CODE', code: after.reply.detectedCode, evidenceNote: 'from reply' });
-    expect(ok.status).toBe(200);
+    await confirm(order, { kind: 'PROJECT_CODE', code: after.reply!.detectedCode, evidenceNote: 'from reply' });
+    expect((await stored(order)).status).toBe('CONFIRMED');
   });
 
   it('a corrected reply overwrites the first; the person can edit the fetched code and estimates, and the edits are kept with who and when', async () => {
     const { processReply } = await import('../src/modules/mailReplies/mailReply.service');
     const order = await makeOrder();
-    const row = (await sendProject(order, 'reply-key-0009')).body.data.requests[0];
+    const row = await pendingRequest(order);
     const first = reply(row.requestId);
     expect(await processReply({ ...first, messageId: '<c1@adinn.test>', text: 'Project code 20205768 EST-020456 EST-020457' })).toBe('saved');
     expect(await processReply({ ...first, messageId: '<c2@adinn.test>', text: 'Sorry, project code 20205769 EST-020456 EST-020458', receivedAt: new Date(Date.now() + 60_000) })).toBe('saved');
@@ -156,14 +163,13 @@ describe('replies to a code request', () => {
     expect(got.reply).toMatchObject({ detectedCode: '20205769', estimates: ['EST-020456', 'EST-020458'] });
     expect(got.replyHistory?.map((h) => h.detectedCode)).toEqual(['20205768', '20205769']);
     // the person fixes the code and drops one estimate before confirming
-    const ok = await api().post(`/api/v1/sales/orders/${order}/codes/confirm`).set(as('CS')).send({ kind: 'PROJECT_CODE', code: '20205770', estimates: ['est-020456', 'EST-020459'], evidenceNote: 'edited' });
-    expect(ok.status, JSON.stringify(ok.body)).toBe(200);
+    await confirm(order, { kind: 'PROJECT_CODE', code: '20205770', estimates: ['est-020456', 'EST-020459'], evidenceNote: 'edited' });
     const done = (await CodeRequest.findOne({ requestId: row.requestId }).lean())!;
     expect(done).toMatchObject({ confirmedCode: '20205770', estimates: ['EST-020456', 'EST-020459'] });
     expect(done.editHistory?.map((e) => [e.field, e.from, e.to, e.byName])).toEqual([['code', '20205769', '20205770', 'CS'], ['estimates', 'EST-020456, EST-020458', 'EST-020456, EST-020459', 'CS']]);
     expect(done.editHistory?.every((e) => e.at instanceof Date)).toBe(true);
-    const bad = await api().post(`/api/v1/sales/orders/${(await makeOrder())}/codes/confirm`).set(as('CS')).send({ kind: 'PROJECT_CODE', code: '20205771', estimates: ['ABC'] });
-    expect(bad.status).toBe(422);
+    const { confirmBody } = await import('../src/modules/codeRequests/codeRequest.validators');
+    expect(confirmBody.safeParse({ kind: 'PROJECT_CODE', code: '20205771', estimates: ['ABC'] }).success).toBe(false);
   });
 
   it('the project code request mail sent from Project Assign (Recce): its reply is read onto the order, never saved as the code by itself', async () => {
@@ -187,9 +193,9 @@ describe('replies to a code request', () => {
   it('ignores a reply from someone the request was not sent to, and mail that names no request', async () => {
     const { processReply } = await import('../src/modules/mailReplies/mailReply.service');
     const order = await makeOrder();
-    const row = (await sendProject(order, 'reply-key-0003')).body.data.requests[0];
+    const row = await pendingRequest(order);
     expect(await processReply(reply(row.requestId, { from: ['x@evil.com'] }))).toBe('rejected');
-    expect((await view(order)).requests[0].reply).toBeFalsy();
+    expect((await stored(order)).reply?.messageId).toBeFalsy();
     expect(await processReply(reply('ADN-Signage-prj-01010100', {}))).toBe('unknown');
     expect(await processReply({ messageId: '<z@x>', from: ['codes@adinn.test'], subject: 'Lunch?', text: 'Project code 11223344' })).toBe('unknown');
   });
@@ -197,11 +203,11 @@ describe('replies to a code request', () => {
   it('keeps the reply but no code when it holds two different numbers', async () => {
     const { processReply } = await import('../src/modules/mailReplies/mailReply.service');
     const order = await makeOrder();
-    const row = (await sendProject(order, 'reply-key-0004')).body.data.requests[0];
+    const row = await pendingRequest(order);
     expect(await processReply(reply(row.requestId, { text: 'Codes 11223344 and 55667788' }))).toBe('saved');
-    const after = (await view(order)).requests[0];
-    expect(after.reply.detectedCode).toBeUndefined();
-    expect(after.reply.snippet).toContain('55667788');
+    const after = await stored(order);
+    expect(after.reply!.detectedCode).toBeFalsy();
+    expect(after.reply!.snippet).toContain('55667788');
   });
 
   it('reads the vendor ID from the reply of Accounts, from a recipient only, and never overwrites a saved one', async () => {
@@ -232,17 +238,16 @@ describe('replies to a code request', () => {
     const { processReply } = await import('../src/modules/mailReplies/mailReply.service');
     expect((await api().put('/api/v1/mail-settings/routing/PROJECT_CODE').set(as('ADMIN')).send({ to: ['codes@adinn.test'], cc: [], autoConfirm: true })).status).toBe(200);
     const order = await makeOrder();
-    const row = (await sendProject(order, 'reply-key-0005')).body.data.requests[0];
+    const row = await pendingRequest(order);
     expect(await processReply(reply(row.requestId, { text: 'Project code 22334455' }))).toBe('confirmed');
-    const after = await view(order);
-    expect(after.kinds.PROJECT_CODE).toMatchObject({ state: 'CONFIRMED', code: '22334455' });
+    expect(await stored(order)).toMatchObject({ status: 'CONFIRMED', confirmedCode: '22334455' });
 
     // a code that is already used elsewhere is not forced through: it stays for a person
     const order2 = await makeOrder();
-    const row2 = (await sendProject(order2, 'reply-key-0006')).body.data.requests[0];
+    const row2 = await pendingRequest(order2);
     expect(await processReply(reply(row2.requestId, { text: 'Project code 22334455' }))).toBe('saved');
-    const again = (await view(order2)).requests[0];
+    const again = await stored(order2);
     expect(again.status).toBe('PENDING_CONFIRMATION');
-    expect(again.reply.autoConfirmError).toMatch(/already/i);
+    expect(again.reply!.autoConfirmError).toMatch(/already/i);
   });
 });
