@@ -84,6 +84,7 @@ export const mediaItemBody = z.object({
   answers: z
     .record(z.string().regex(/^[a-z0-9_]{1,50}$/), z.union([text(300), z.number(), z.boolean()]))
     .refine((o) => Object.keys(o).length <= 60, 'Too many answers')
+    .refine((o) => poleLengthOk(o.pole_length), 'Pole length must be a number greater than zero')
     .optional(),
   /**
    * The pieces of this board (quantity 2 = two units), each with its OWN size, installation, answers and notes (2026-12-05). Optional: a phone
@@ -99,7 +100,7 @@ export const mediaItemBody = z.object({
         height: z.coerce.number().min(0).max(100000).optional(),
         unit: z.enum(['FT', 'IN', 'M', 'CM', 'MM']).optional(),
         installationType: z.string().trim().regex(/^[a-z0-9_]{2,40}$/).optional(),
-        answers: z.array(z.object({ key: z.string().trim().min(1).max(40), question: text(200).optional(), answer: text(500).optional() })).max(60).optional(),
+        answers: z.array(z.object({ key: z.string().trim().min(1).max(40), question: text(200).optional(), answer: text(500).optional() })).max(60).refine((a) => a.every((x) => x.key !== 'pole_length' || poleLengthOk(x.answer)), 'Pole length must be a number greater than zero').optional(),
         notes: text(500).optional(),
       }),
     )
@@ -108,6 +109,16 @@ export const mediaItemBody = z.object({
   /** Phone-only data of this board, stored apart from the board (absent = keep what is stored, null = delete it). */
   details: detailsBody.nullable().optional(),
 });
+/**
+ * Site question `pole_length` (single / double pole, 2026-12-31): the total pole length in the board's unit (ft by default). Optional (older
+ * phones never send it); when sent it must be a positive number up to 200 (number or numeric text, never letters, zero or a negative).
+ */
+export const POLE_LENGTH_MESSAGE = 'Pole length must be a number greater than zero';
+export function poleLengthOk(v: unknown): boolean {
+  if (v === undefined || v === null || v === '') return true;
+  const n = typeof v === 'number' ? v : typeof v === 'string' && /^\d+(\.\d{1,3})?$/.test(v.trim()) ? Number(v.trim()) : NaN;
+  return Number.isFinite(n) && n > 0 && n <= 200;
+}
 /** The unit a photo or a 2D / 3D picture belongs to: the phone's unit key (mediaItems[].units[].key). Optional; absent = the board's first unit. */
 const unitKeyRule = z.string().trim().min(1).max(40).regex(/^[a-z0-9_-]+$/i);
 const tri = z.enum(TRI_STATES);
