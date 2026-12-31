@@ -30,6 +30,20 @@ rateItemSchema.index({ deletedAt: 1, particulars: 1 });
 rateItemSchema.index({ mediaCode: 1, side: 1 });
 export const RateItem = model('RateItem', rateItemSchema);
 
+/**
+ * 2026-12-31: a media type Client Servicing suggests for one shop (master media rate row: media code + side). Kept on the
+ * handover shop row, the staged import row and the project Site, apart from the boards the recce really makes.
+ */
+export const suggestedMediaSchema = new Schema(
+  {
+    rateItem: { type: Schema.Types.ObjectId, ref: 'RateItem' },
+    mediaCode: { type: String, maxlength: 30 },
+    side: { type: String, enum: ['SINGLE', 'DOUBLE'] },
+    label: { type: String, maxlength: 120 },
+  },
+  { _id: false },
+);
+
 /** First-run master rates, taken from the ADINN signage rate card reference. Seeded once; editable afterwards. */
 export const RATE_ITEM_SEED = [
   { particulars: 'ACP Facia Signage', specifications: '3mm ACP with vinyl, backlit', unit: 'SQFT', rate: 300 },

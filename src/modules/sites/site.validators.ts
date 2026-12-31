@@ -14,7 +14,8 @@ export const siteFields = z.object({
 
 // lat / lng: the recce person's position when they add the shop on the spot.
 export const siteCreate = siteFields.extend({ allowDuplicate: z.boolean().default(false), lat: z.coerce.number().min(-90).max(90).optional(), lng: z.coerce.number().min(-180).max(180).optional() });
-export const sitePatch = siteFields;
+/** 2026-12-31: Operations can change the shop's Suggested Media Types (master media rate row ids; omitted = unchanged). */
+export const sitePatch = siteFields.extend({ suggestedMedia: z.array(z.string().regex(/^[a-f\d]{24}$/i, 'Invalid media type')).max(20).optional() });
 
 const bool = z.enum(['true', 'false']);
 export const siteFilter = z.object({

@@ -119,6 +119,44 @@ export async function syncMediaRates(actor: Actor) {
   return { created, renamed };
 }
 
+/**
+ * 2026-12-31: Suggested Media Types picker: every live media rate row of the master rate card (media + side), labelled
+ * with the media short name ("GSB - Single Side"). Rates are not needed (and not returned).
+ */
+export async function mediaOptions() {
+  const [rows, media] = await Promise.all([
+    RateItem.find({ deletedAt: null, mediaCode: { $type: 'string' } }).select('mediaCode side particulars').lean(),
+    CatalogMedia.find({}).select('code shortName name order').lean(),
+  ]);
+  const byCode = new Map(media.map((m) => [m.code, m]));
+  return rows
+    .map((r) => {
+      const m = byCode.get(r.mediaCode!);
+      const side = (r.side ?? 'SINGLE') as keyof typeof SIDE_NAME;
+      return { id: String(r._id), mediaCode: r.mediaCode!, side, name: m?.name ?? r.particulars, label: `${m?.shortName || r.mediaCode} - ${SIDE_NAME[side]}`, order: m?.order ?? 999 };
+    })
+    .sort((a, b) => a.order - b.order || a.label.localeCompare(b.label))
+    .map(({ order: _o, ...x }) => x);
+}
+
+/** Rate item ids picked for a shop -> stored suggestions (live media rows only, one per media + side, picker order kept). */
+export async function resolveSuggestedMedia(ids: string[] | undefined) {
+  if (!ids?.length) return [];
+  const all = await mediaOptions();
+  const byId = new Map(all.map((o) => [o.id, o]));
+  const seen = new Set<string>();
+  const out: { rateItem: string; mediaCode: string; side: 'SINGLE' | 'DOUBLE'; label: string }[] = [];
+  for (const id of ids) {
+    const o = byId.get(id);
+    if (!o) throw AppError.badRequest('A suggested media type is no longer in the master rate card. Reload and pick again.');
+    const key = `${o.mediaCode}|${o.side}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    out.push({ rateItem: o.id, mediaCode: o.mediaCode, side: o.side, label: o.label });
+  }
+  return out;
+}
+
 /** Rate per Sq.ft by media code and side (live media rate rows that have a rate), for the Recce Tracking Excel. */
 export async function mediaRateMap() {
   const rows = await RateItem.find({ deletedAt: null, mediaCode: { $type: 'string' }, rate: { $gt: 0 } }).select('mediaCode side rate').lean();

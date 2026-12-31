@@ -1,5 +1,5 @@
 import { Router } from 'express';
-import { authenticate, requirePermission } from '../../common/auth.middleware';
+import { authenticate, requireAnyPermission, requirePermission } from '../../common/auth.middleware';
 import { asyncHandler, ok } from '../../common/http';
 import { actorOf, objectId } from '../../common/query';
 import * as s from './rateItem.service';
@@ -11,6 +11,7 @@ const list = asyncHandler(async (req, res) => {
 });
 const create = asyncHandler(async (req, res) => ok(res, await s.createRateItem(rateItemBody.parse(req.body), actorOf(req)), undefined, 201));
 const update = asyncHandler(async (req, res) => ok(res, await s.updateRateItem(objectId.parse(req.params.id), rateItemPatch.parse(req.body), actorOf(req))));
+const mediaOptions = asyncHandler(async (_req, res) => ok(res, await s.mediaOptions()));
 const sync = asyncHandler(async (req, res) => ok(res, await s.syncMediaRates(actorOf(req))));
 const remove = asyncHandler(async (req, res) => ok(res, await s.deleteRateItem(objectId.parse(req.params.id), actorOf(req))));
 
@@ -18,6 +19,8 @@ const remove = asyncHandler(async (req, res) => ok(res, await s.deleteRateItem(o
 export const rateItemRouter = Router();
 rateItemRouter.use(authenticate);
 rateItemRouter.get('/', requirePermission('sales:read'), list);
+/** 2026-12-31: Suggested Media Types picker (media + side rows of the master rate card, no rates): Client Servicing and Operations. */
+rateItemRouter.get('/media-options', requireAnyPermission('sales:read', 'sites:write'), mediaOptions);
 rateItemRouter.post('/', requirePermission('ratecards:manage'), create);
 rateItemRouter.post('/sync-media', requirePermission('ratecards:manage'), sync);
 rateItemRouter.patch('/:id', requirePermission('ratecards:manage'), update);

@@ -261,6 +261,7 @@ export async function readGrids(buffer: Buffer, fileName: string): Promise<Sheet
 // ---------- export ----------
 export const EXPORT_COLUMNS: Record<string, { header: string; get: (s: Record<string, any>) => unknown; width: number }> = {
   siteCode: { header: 'Site ID', get: (s) => s.siteCode, width: 26 },
+  suggestedMedia: { header: 'Suggested Media Types', get: (s) => ((s.suggestedMedia ?? []) as { label?: string }[]).map((m) => m.label).filter(Boolean).join(', '), width: 30 },
   clientSiteCode: { header: 'Client Site Code', get: (s) => s.clientSiteCode, width: 16 },
   shopName: { header: 'Shop Name', get: (s) => s.shopName, width: 28 },
   dealerName: { header: 'Dealer Name', get: (s) => s.dealerName, width: 24 },

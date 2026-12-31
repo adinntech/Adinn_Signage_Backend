@@ -378,6 +378,12 @@ export async function shopDetail(actor: Actor, siteId: string) {
     correction: correctionBlock(sub),
     // Shop contact verification (additive; `editable` keeps its meaning): a shop not started stays locked until the contact is confirmed.
     contact,
+    // 2026-12-31 (additive): media types Client Servicing suggested for this shop (master media code + side). Hints only: the phone opens
+    // Add Media Type with this media + side; no board exists until the recce person adds it. `added` = a board of this media + side is there.
+    suggestedMedia: (((site as { suggestedMedia?: { mediaCode?: string | null; side?: string | null; label?: string | null }[] }).suggestedMedia) ?? []).map((s) => ({
+      mediaCode: s.mediaCode ?? null, side: s.side ?? null, label: s.label ?? '',
+      added: items.some((i) => !!s.mediaCode && i.mediaCode === s.mediaCode && (!s.side || !i.sided || i.sided === s.side)),
+    })),
     // Shop refusal with visit proof (additive): whether "Shop Refused" may be sent, the latest refusal and a revert reopening.
     refusal,
     // Project work session (additive): while it is not active the shop is read only for this login (the backend refuses every change).
