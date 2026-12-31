@@ -660,8 +660,11 @@ export async function mailHistory(q: z.infer<typeof mailHistoryQuery>) {
   return [...by.entries()].slice(0, 300).map(([id, list]) => {
     const r = list[0]!;
     const failed = list.filter((x) => x.status === 'FAILED');
+    // 2026-12-31: client / order no as printed in the mail (for the CMD Mail history search).
+    const mailProject = ((r.payload as { allowance?: { project?: { client?: string; orderNo?: string } } } | null)?.allowance?.project) ?? {};
     return {
       id, projectId: String(r.project), projectCode: r.projectCode ?? null, projectName: r.projectName ?? null,
+      client: mailProject.client || null, orderNo: mailProject.orderNo || null,
       people: [...new Set(list.map((x) => x.userName).filter(Boolean))] as string[],
       userIds: [...new Set(list.map((x) => String(x.user)))],
       subject: r.subject ?? null,

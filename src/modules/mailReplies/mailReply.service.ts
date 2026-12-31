@@ -11,6 +11,7 @@ import { VendorRateApproval } from '../vendors/vendorRateApproval.model';
 import { decideRateApproval } from '../vendors/vendorPrice.service';
 import { requestKindOf } from '../mailSettings/requestIdTags';
 import { allowanceReply, allowanceReplyTo, ownAllowanceMail } from '../inhouse-allowance/inhouseAllowance.reply';
+import { ownVendorPaymentMail, vendorPaymentReply, vendorPaymentReplyTo } from '../vendor-payments/vendorPayment.reply';
 import { extractAmounts, extractProjectCode, extractVendorId, findClientCode, findDecision, readDecision, findEstimates, freshText, requestIdsIn, rulesFromEnv, senderAllowed, snippetOf } from './replyParser';
 
 /** The saved project code of a read: only a clear one (EXTRACTED) is offered, everything else is left for a person with the reason shown. */
@@ -49,13 +50,18 @@ export async function processReply(msg: IncomingReply): Promise<ReplyOutcome> {
   // 2026-12-28: an answer to an allowance mail (our own Message-ID in In-Reply-To) is matched to that exact mail first.
   // Our own release mail (sent in the CMD mail thread, so it looks like a reply) is never read as Accounts' answer.
   if (await ownAllowanceMail(msg.messageId)) return 'duplicate';
+  if (await ownVendorPaymentMail(msg.messageId)) return 'duplicate';
   if (msg.inReplyTo) {
     const o = await allowanceReplyTo(msg.inReplyTo, msg, fresh, from, receivedAt);
     if (o !== 'unknown') return o;
+    // 2026-12-30: an answer to a vendor payment mail.
+    const v = await vendorPaymentReplyTo(msg.inReplyTo, msg, fresh, from, receivedAt);
+    if (v !== 'unknown') return v;
   }
   for (const id of ids) {
     const kind = requestKindOf(id);
     if (kind === 'allowance') { keep(await allowanceReply(id, msg, fresh, from, receivedAt)); if (best !== 'unknown') break; continue; }
+    if (kind === 'vendorpay') { keep(await vendorPaymentReply(id, msg, fresh, from, receivedAt)); if (best !== 'unknown') break; continue; }
     keep(kind === 'vendor' ? await vendorReply(id, msg, fresh, from, receivedAt) : kind === 'rate' ? await rateApprovalReply(id, msg, fresh, from, receivedAt) : await codeReply(id, msg, fresh, from, receivedAt));
     if (best !== 'unknown') break; // the first request ID that belongs to us is the one answered
   }

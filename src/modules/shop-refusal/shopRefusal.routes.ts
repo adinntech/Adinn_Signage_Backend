@@ -7,6 +7,7 @@ import { actorOf, objectId } from '../../common/query';
 import { env } from '../../config/env';
 import type { UploadedFile } from '../files/file.service';
 import * as svc from './shopRefusal.service';
+import * as pay from '../vendor-payments/vendorPayment.service';
 
 /** Shop refusal with visit proof: the field person's own shops (mobile) and the review / revert / vendor money of Recce Tracking (web). */
 export const shopRefusalRouter = Router();
@@ -66,3 +67,7 @@ shopRefusalRouter.get('/cost/vendor-summary/shops/:siteId', authenticate, opsOrA
   const q = z.object({ projectId: objectId }).strict().parse(req.query);
   ok(res, await svc.vendorShopDetail(actorOf(req), q.projectId, siteParam.parse(req.params).siteId, isApprover(req)));
 }));
+// 2026-12-30: vendor payment release mail to Accounts. Recce Operations / Coordinator only (Head / CMD only read the summary).
+const opsOnly = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
+shopRefusalRouter.post('/cost/vendor-payments', ...opsOnly, asyncHandler(async (req, res) => ok(res, await pay.sendVendorPayment(actorOf(req), pay.sendBody.parse(req.body ?? {})), undefined, 201)));
+shopRefusalRouter.post('/cost/vendor-payments/:id/resend', ...opsOnly, asyncHandler(async (req, res) => ok(res, await pay.resendVendorPayment(actorOf(req), idParam.parse(req.params).id))));

@@ -77,6 +77,8 @@ async function clean(projectId: Types.ObjectId) {
     const now = new Date();
     const dueAt = new Date(now.getTime() + (cfg?.slaHours ?? 24) * 3600_000);
     const old = subBy.get(String(s._id));
+    // re-running on a shop that already has a dummy record: keep the ORIGINAL backup, never back up a dummy
+    const backup = old?.dummy ? old.dummyBackup : old;
     const photos = clone(tplSub.photos.filter((p: Row) => keepIds.has(String(p._id)))).map((p: Row) => {
       delete p.replaces; delete p.supersededBy; delete p.removedAt; delete p.removedBy; delete p.removeReason;
       return { ...p, _id: new Types.ObjectId(p._id), state: 'SUBMITTED', version: 1, uploadedBy: s.assignedTo, createdAt: now };
@@ -106,7 +108,7 @@ async function clean(projectId: Types.ObjectId) {
       if (old) await RecceSubmission.collection.insertOne(old as never);
       throw e;
     }
-    await RecceSubmission.collection.updateOne({ _id: doc._id }, { $set: { dummy: true, ...(old ? { dummyBackup: old } : {}) } });
+    await RecceSubmission.collection.updateOne({ _id: doc._id }, { $set: { dummy: true, ...(backup ? { dummyBackup: backup } : {}) } });
     await syncAfterSubmit(doc._id);
     const after = await RecceSubmission.findById(doc._id).select('status summary').lean<Row>();
     console.log(`  RECCE    ${s.siteCode}: ${after?.status} · units ${JSON.stringify(after?.summary ?? {})}`);
