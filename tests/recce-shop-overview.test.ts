@@ -19,7 +19,7 @@ let PHOTO_CATEGORIES: readonly string[];
  * never an angle photo, and only a shop's FIRST submit needs it (behind REQUIRE_SHOP_OVERVIEW). Over HTTP, in-memory MongoDB.
  */
 const oid = () => new Types.ObjectId();
-const live = (category: string, mediaKey: string | null = null, state = 'DRAFT') => ({ _id: oid(), category, mediaKey, state });
+const live = (category: string, mediaKey: string | null = null, state = 'DRAFT', gps: Record<string, number | undefined> = { lat: 9.9, lng: 78.1, gpsAccuracy: 12 }) => ({ _id: oid(), category, mediaKey, state, ...gps });
 
 describe('shop overview rule (pure)', () => {
   it('is a known category with its own label, never an angle photo', () => {
@@ -30,6 +30,13 @@ describe('shop overview rule (pure)', () => {
 
   it('switch off: never required', () => {
     expect(shopOverviewMissing(false, 0, [])).toBe(false);
+  });
+
+  it('an overview without valid GPS (missing, 0,0, no accuracy, above the policy) does not satisfy the rule', () => {
+    expect(shopOverviewMissing(true, 0, [live('SHOP_OVERVIEW', null, 'DRAFT', {})], 50)).toBe(true);
+    expect(shopOverviewMissing(true, 0, [live('SHOP_OVERVIEW', null, 'DRAFT', { lat: 0, lng: 0, gpsAccuracy: 5 })], 50)).toBe(true);
+    expect(shopOverviewMissing(true, 0, [live('SHOP_OVERVIEW', null, 'DRAFT', { lat: 9.9, lng: 78.1, gpsAccuracy: 80 })], 50)).toBe(true);
+    expect(shopOverviewMissing(true, 0, [live('SHOP_OVERVIEW', null, 'DRAFT', { lat: 9.9, lng: 78.1, gpsAccuracy: 50 })], 50)).toBe(false);
   });
 
   it('switch on, first submit: required until one live shop-level overview exists', () => {
@@ -71,7 +78,7 @@ const tokens: Record<string, string> = {};
 const sites: Record<string, string> = {};
 const api = () => request(app);
 const jpeg = () => Buffer.concat([Buffer.from([0xff, 0xd8, 0xff, 0xe0]), Buffer.from(`ov-${Math.random()}`)]);
-const metaOf = (extra: Record<string, unknown> = {}) => ({ category: 'SHOP_OVERVIEW', mediaKey: '', capturedAt: new Date().toISOString(), lat: 9.9, lng: 78.1, width: 1600, height: 1200, clientId: `cid-${Math.random().toString(36).slice(2)}`, ...extra });
+const metaOf = (extra: Record<string, unknown> = {}) => ({ category: 'SHOP_OVERVIEW', mediaKey: '', capturedAt: new Date().toISOString(), lat: 9.9, lng: 78.1, gpsAccuracy: 12, width: 1600, height: 1200, clientId: `cid-${Math.random().toString(36).slice(2)}`, ...extra });
 const upload = (site: string, meta: Record<string, unknown>, who = 'VA') =>
   api().post(`/api/v1/recce/shops/${site}/photos`).set({ Authorization: `Bearer ${tokens[who]}` }).attach('photos', jpeg(), 'ov.jpg').field('meta', JSON.stringify([meta]));
 const detail = async (site: string, who = 'VA') => (await api().get(`/api/v1/recce/shops/${site}`).set({ Authorization: `Bearer ${tokens[who]}` })).body.data;
@@ -149,6 +156,20 @@ describe('shop overview upload (HTTP)', () => {
     expect(r.status).toBe(409);
     const d = await detail(sites.S3!);
     expect(d.photos.filter((p: { category: string }) => p.category === 'SHOP_OVERVIEW')).toHaveLength(1);
+  });
+
+  it('refuses an overview without GPS, at 0,0, without accuracy or above 50 m (422), and stores nothing', async () => {
+    const before = (await detail(sites.S2!)).photos.length;
+    const noGps = await upload(sites.S2!, metaOf({ lat: undefined, lng: undefined }));
+    expect(noGps.status).toBe(422);
+    expect(noGps.body.error.code).toBe('SHOP_OVERVIEW_LOCATION_MISSING');
+    expect((await upload(sites.S2!, metaOf({ lat: 0, lng: 0 }))).body.error.code).toBe('SHOP_OVERVIEW_LOCATION_MISSING');
+    expect((await upload(sites.S2!, metaOf({ gpsAccuracy: undefined }))).body.error.code).toBe('SHOP_OVERVIEW_LOCATION_INACCURATE');
+    const far = await upload(sites.S2!, metaOf({ gpsAccuracy: 80 }));
+    expect(far.status).toBe(422);
+    expect(far.body.error.code).toBe('SHOP_OVERVIEW_LOCATION_INACCURATE');
+    expect((await detail(sites.S2!)).photos.length).toBe(before);
+    expect((await upload(sites.S2!, metaOf({ gpsAccuracy: 50 }))).status).toBe(201); // the limit itself is accepted
   });
 
   it("another vendor's login cannot add an overview to this shop", async () => {

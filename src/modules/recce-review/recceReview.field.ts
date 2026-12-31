@@ -18,7 +18,7 @@ import { Site } from '../sites/site.model';
 import { checkGstForField } from '../vendors/gstPortal.service';
 import { User } from '../users/user.model';
 import {
-  angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shopOverviewMissing, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
+  angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shopOverviewMissing, shopOverviewGpsProblem, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { correctionCounts, correctionScope, scopeLocksShop, ensureReworkCards, pendingUnitRework, resubmitCorrection, saveCorrectionMeasurement, correctionMeasurementBody, storedItemsOf, unitVersionHistory, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
@@ -632,6 +632,11 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
     if (x.m.mediaKey && !keys.has(x.m.mediaKey)) throw AppError.badRequest('Unknown media type for a photo');
     // The shop overview belongs to the shop, never to one board.
     if (x.m.category === SHOP_OVERVIEW_CATEGORY && (x.m.mediaKey || x.m.unitKey)) throw AppError.badRequest('The shop overview photo belongs to the shop, not to a board');
+    // Shop overview = location evidence: a real fresh fix within the accuracy policy, else nothing is stored.
+    if (x.m.category === SHOP_OVERVIEW_CATEGORY) {
+      const gps = shopOverviewGpsProblem(x.m, env.shopOverviewMaxAccuracyM);
+      if (gps) throw new AppError(422, gps, gps === 'SHOP_OVERVIEW_LOCATION_MISSING' ? 'The shop overview photo needs its GPS location' : `The shop overview GPS accuracy must be within ${env.shopOverviewMaxAccuracyM} m`, [{ path: 'photos.SHOP_OVERVIEW', message: gps }]);
+    }
   }
   // One shop overview per shop: a second one (another media type, two phones, two in one batch) is refused. A retry of the SAME
   // capture (same clientId) never reaches here (filtered above), so it is answered as before and stored once.
@@ -887,7 +892,7 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
 
   // One shop overview photo per shop (behind REQUIRE_SHOP_OVERVIEW until every phone can capture it). Only a shop's FIRST submit needs it:
   // a rework / resubmit of an already submitted shop is never blocked by this newer rule.
-  if (shopOverviewMissing(env.requireShopOverview, sub.currentVersion, photos)) {
+  if (shopOverviewMissing(env.requireShopOverview, sub.currentVersion, photos, env.shopOverviewMaxAccuracyM)) {
     throw new AppError(422, 'SHOP_OVERVIEW_REQUIRED', 'Capture one Shop overview photo before submitting', [{ path: 'photos.SHOP_OVERVIEW', message: 'Shop overview photo is required' }]);
   }
 

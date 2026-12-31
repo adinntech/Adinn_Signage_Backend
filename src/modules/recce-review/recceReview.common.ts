@@ -189,9 +189,17 @@ export const boardEvidenceProblems = (rows: ReturnType<typeof boardEvidence>) =>
  * Shop overview rule (2026-12-31): with the switch on, a shop's FIRST submit (version 0) needs one live shop-level overview photo
  * (category SHOP_OVERVIEW, no board). One is enough for the whole shop; a rework / resubmit is never blocked by it.
  */
-export function shopOverviewMissing(enforced: boolean, currentVersion: number | null | undefined, photos: { category: string; mediaKey?: string | null; state: string }[]) {
+export function shopOverviewMissing(enforced: boolean, currentVersion: number | null | undefined, photos: { category: string; mediaKey?: string | null; state: string; lat?: number | null; lng?: number | null; gpsAccuracy?: number | null }[], maxAccuracyM = Infinity) {
   if (!enforced || (currentVersion ?? 0) > 0) return false;
-  return !photos.some((p) => p.category === 'SHOP_OVERVIEW' && !p.mediaKey && (p.state === 'DRAFT' || p.state === 'SUBMITTED'));
+  return !photos.some((p) => p.category === 'SHOP_OVERVIEW' && !p.mediaKey && (p.state === 'DRAFT' || p.state === 'SUBMITTED') && shopOverviewGpsProblem(p, maxAccuracyM) === null);
+}
+
+/** Why a shop overview's location is not valid evidence (null = valid): a real fix (not 0,0), with an accuracy within the policy. */
+export function shopOverviewGpsProblem(p: { lat?: number | null; lng?: number | null; gpsAccuracy?: number | null }, maxAccuracyM: number): 'SHOP_OVERVIEW_LOCATION_MISSING' | 'SHOP_OVERVIEW_LOCATION_INACCURATE' | null {
+  const ok = (n: unknown): n is number => typeof n === 'number' && Number.isFinite(n);
+  if (!ok(p.lat) || !ok(p.lng) || (p.lat === 0 && p.lng === 0)) return 'SHOP_OVERVIEW_LOCATION_MISSING';
+  if (!ok(p.gpsAccuracy) || p.gpsAccuracy > maxAccuracyM) return 'SHOP_OVERVIEW_LOCATION_INACCURATE';
+  return null;
 }
 
 /** The percentage a person sees: never 100 until the shop is APPROVED (a complete but unapproved shop shows 99). */

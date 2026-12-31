@@ -223,6 +223,7 @@ const schema = z
     PROJECT_LIFECYCLE: z.enum(['true', 'false']).default('true'),
     /** First submit of a shop needs one Shop overview photo (off by default until every phone can capture it). */
     REQUIRE_SHOP_OVERVIEW: z.enum(['true', 'false']).default('false'),
+    SHOP_OVERVIEW_MAX_ACCURACY_M: z.coerce.number().min(5).max(500).default(50),
     /** GPS tracking: minutes without a valid fix before a session is "interrupted" (alert), hours before a session is called long-running, days periodic fixes are kept. */
     TRACKING_ALERT_MINUTES: z.coerce.number().int().min(5).max(240).default(15),
     /**
@@ -373,6 +374,7 @@ export const env = {
   shopContactVerification: parsed.data.SHOP_CONTACT_VERIFICATION !== 'false',
   projectLifecycle: parsed.data.PROJECT_LIFECYCLE !== 'false',
   requireShopOverview: parsed.data.REQUIRE_SHOP_OVERVIEW === 'true',
+  shopOverviewMaxAccuracyM: parsed.data.SHOP_OVERVIEW_MAX_ACCURACY_M,
   trackingDeviceBound: parsed.data.TRACKING_DEVICE_BOUND === 'true',
   trackingMotionUsers: new Set(parsed.data.TRACKING_MOTION_USER_IDS.split(',').map((x) => x.trim()).filter(Boolean)),
   /** Zoho keys are in the environment (whatever the switch says). */
