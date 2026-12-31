@@ -1,4 +1,5 @@
 import { Types } from 'mongoose';
+import { env } from '../../config/env';
 import { assertContactConfirmed, contactBlocks } from '../shop-contact/shopContact.service';
 import { assertRecceWritable } from '../shop-refusal/shopRefusal.gate';
 import { GUARD_MS, activeMediaCount, latestRefusals, refusalBlock } from '../shop-refusal/shopRefusal.service';
@@ -17,12 +18,12 @@ import { Site } from '../sites/site.model';
 import { checkGstForField } from '../vendors/gstPortal.service';
 import { User } from '../users/user.model';
 import {
-  angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
+  angleNumbers, angleScope, assertProjectOpen, boardEvidence, boardEvidenceProblems, clientNameFor, CLOSED_PROJECT, displayStatus, EDITABLE, FIELD_ROLES, flatItems, getConfig, mergeFieldItems, hasUsableGps, installationPending, isLivePhoto, isValidGstin, logEvent, missingFor, nameMap, oid, presentInstallation, presentPhoto, requiredCategories, reviewPath, roleMap, seedItems, shopDisplayName, shopOverviewMissing, shownPercent, siteLabel, stageRecipients, timeOf, type Config, type MediaItem,
 } from './recceReview.common';
 import { correctionCounts, correctionScope, scopeLocksShop, ensureReworkCards, pendingUnitRework, resubmitCorrection, saveCorrectionMeasurement, correctionMeasurementBody, storedItemsOf, unitVersionHistory, syncAfterSubmit } from './recceReview.units';
 import { listThread, markThreadRead, parsePost, postThread, unreadCount, type ThreadCtx, type threadQuery } from './recceReview.thread';
 import { byPhotoOrder, photoHistory, photoReviews, presentItem, versionHistory, compareVersions, compareQuery } from './recceReview.versions';
-import { CATEGORY_LABEL, ELECTRICAL_ACCESS, PHOTO_CATEGORIES, PHOTO_SOURCES, REVIEW_STAGES, TRI_STATES, RecceSubmission, STAGE_LABEL, isRenderCategory, type ReviewStage } from './recceReview.model';
+import { CATEGORY_LABEL, ELECTRICAL_ACCESS, PHOTO_CATEGORIES, PHOTO_SOURCES, REVIEW_STAGES, TRI_STATES, RecceSubmission, SHOP_OVERVIEW_CATEGORY, STAGE_LABEL, isRenderCategory, type ReviewStage } from './recceReview.model';
 import { nestBoards } from './recceReview.boards';
 
 /* ------------------------------------------------ validators ------------------------------------------------ */
@@ -629,6 +630,16 @@ export async function uploadPhotos(actor: Actor, siteId: string, files: Uploaded
   if (live.length + fresh.length > cfg.maxPhotos) throw AppError.badRequest(`A shop can hold ${cfg.maxPhotos} photos`);
   for (const x of fresh) {
     if (x.m.mediaKey && !keys.has(x.m.mediaKey)) throw AppError.badRequest('Unknown media type for a photo');
+    // The shop overview belongs to the shop, never to one board.
+    if (x.m.category === SHOP_OVERVIEW_CATEGORY && (x.m.mediaKey || x.m.unitKey)) throw AppError.badRequest('The shop overview photo belongs to the shop, not to a board');
+  }
+  // One shop overview per shop: a second one (another media type, two phones, two in one batch) is refused. A retry of the SAME
+  // capture (same clientId) never reaches here (filtered above), so it is answered as before and stored once.
+  const freshOverviews = fresh.filter((x) => x.m.category === SHOP_OVERVIEW_CATEGORY && !x.m.replaces).length;
+  if (freshOverviews && (freshOverviews > 1 || live.some((p) => p.category === SHOP_OVERVIEW_CATEGORY && !p.mediaKey))) {
+    throw AppError.conflict('This shop already has a Shop overview photo');
+  }
+  for (const x of fresh) {
     if (x.m.unitKey && (!x.m.mediaKey || (unitsOf.has(x.m.mediaKey) && !unitsOf.get(x.m.mediaKey)!.has(x.m.unitKey)))) throw AppError.badRequest('Unknown board for a photo');
     // The same picture may be stored for several angles (and boards) of one shop: one good view often serves more than one angle.
     // Only a RETRY of the same upload (same clientId) is stored once; that is handled above, not by comparing content.
@@ -873,6 +884,12 @@ export async function submit(actor: Actor, siteId: string, input: z.infer<typeof
   // Every physical board needs a photo of its own and a signage marking on it (the line-level check above is not enough for quantity > 1).
   const boardLacks = boardEvidenceProblems(boardEvidence(items, photos as never));
   if (boardLacks.length) throw new AppError(422, 'BOARD_EVIDENCE_MISSING', 'Every board needs its own photo and signage marking', boardLacks.map((b) => ({ path: `${b.mediaKey}.${b.unitKey}`, message: b.message })));
+
+  // One shop overview photo per shop (behind REQUIRE_SHOP_OVERVIEW until every phone can capture it). Only a shop's FIRST submit needs it:
+  // a rework / resubmit of an already submitted shop is never blocked by this newer rule.
+  if (shopOverviewMissing(env.requireShopOverview, sub.currentVersion, photos)) {
+    throw new AppError(422, 'SHOP_OVERVIEW_REQUIRED', 'Capture one Shop overview photo before submitting', [{ path: 'photos.SHOP_OVERVIEW', message: 'Shop overview photo is required' }]);
+  }
 
   // Every live photo (every angle of every board) must carry a usable GPS location (latitude and longitude) before the recce can be submitted.
   const noGps = photos.filter((p) => !hasUsableGps(p));

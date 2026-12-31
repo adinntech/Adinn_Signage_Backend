@@ -185,6 +185,15 @@ export function boardEvidence(items: MediaItem[], photos: EvidencePhoto[]) {
 export const boardEvidenceProblems = (rows: ReturnType<typeof boardEvidence>) =>
   rows.filter((r) => !r.complete).map((r) => ({ mediaKey: r.mediaKey, unitKey: r.unitKey, label: r.label, needsPhoto: r.photos === 0, needsMarking: !r.marked, message: r.photos === 0 ? `Capture at least one site photo for ${r.label}` : `Complete the signage marking for ${r.label}` }));
 
+/**
+ * Shop overview rule (2026-12-31): with the switch on, a shop's FIRST submit (version 0) needs one live shop-level overview photo
+ * (category SHOP_OVERVIEW, no board). One is enough for the whole shop; a rework / resubmit is never blocked by it.
+ */
+export function shopOverviewMissing(enforced: boolean, currentVersion: number | null | undefined, photos: { category: string; mediaKey?: string | null; state: string }[]) {
+  if (!enforced || (currentVersion ?? 0) > 0) return false;
+  return !photos.some((p) => p.category === 'SHOP_OVERVIEW' && !p.mediaKey && (p.state === 'DRAFT' || p.state === 'SUBMITTED'));
+}
+
 /** The percentage a person sees: never 100 until the shop is APPROVED (a complete but unapproved shop shows 99). */
 export const shownPercent = (status: string, percent: number) => (status === 'APPROVED' ? 100 : Math.min(99, Math.max(0, percent)));
 
