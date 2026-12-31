@@ -3,7 +3,7 @@ import type { z } from 'zod';
 import { fileContent, readStoredFile } from '../files/file.service';
 import type { StoredFile } from '../files/storedFile.schema';
 import { SalesOrder } from '../sales/sales.model';
-import { exportShops } from '../sales/handover.service';
+import { exportShops, suggestionMatcher } from '../sales/handover.service';
 import { AppError } from '../../common/errors';
 import { nextSeqBlock } from '../../common/counter.model';
 import { pageMeta, type Actor } from '../../common/query';
@@ -37,7 +37,7 @@ export async function defaultScenario(projectId: string): Promise<Scenario> {
 }
 
 // ---- 1. upload & parse ----
-export async function uploadSheet(projectId: string, file: { buffer: Buffer; originalname: string; size: number }, actor: Actor, sourceFileId?: string, slot?: number) {
+export async function uploadSheet(projectId: string, file: { buffer: Buffer; originalname: string; size: number }, actor: Actor, sourceFileId?: string, slot?: number, suggest?: ((raw: Record<string, unknown>) => unknown[] | undefined) | null) {
   await requireProject(projectId);
   await assertNotCancelled(projectId);
   const parsed = await parseWorkbook(file.buffer, file.originalname);
@@ -50,7 +50,7 @@ export async function uploadSheet(projectId: string, file: { buffer: Buffer; ori
   // Extracting the same project file again starts from what was already corrected, not from the untouched sheet.
   const carried = sourceFileId ? await previousEdits(projectId, sourceFileId, String(batch._id)) : new Map<number, { overrides: unknown; edits: unknown[] }>();
   for (let i = 0; i < parsed.rows.length; i += CHUNK) {
-    await ImportRow.insertMany(parsed.rows.slice(i, i + CHUNK).map((r) => ({ batch: batch._id, rowNumber: r.rowNumber, raw: r.raw, ...(carried.get(r.rowNumber) ?? {}) })), { ordered: false });
+    await ImportRow.insertMany(parsed.rows.slice(i, i + CHUNK).map((r) => ({ batch: batch._id, rowNumber: r.rowNumber, raw: r.raw, ...(carried.get(r.rowNumber) ?? {}), ...(suggest ? { suggestedMedia: suggest(r.raw) } : {}) })), { ordered: false });
   }
   const sample = parsed.rows.slice(0, 8);
   return { batch: batch.toObject(), suggestedMapping: mapping, sample, problems: validateMapping(mapping, scenario), sheets: parsed.sheets };
@@ -89,12 +89,14 @@ async function uploadFromHandoverFile(projectId: string, fileId: string, actor: 
   if (!/.(xlsx|csv)$/i.test(name)) throw AppError.badRequest('Only Excel (.xlsx) or CSV files can be extracted');
   // 2026-12-20: a Slot 2, 3... shop list: its shops are tagged with the slot when committed.
   const slot = (order?.handoverDocumentsArray ?? []).find((d) => String((d.file as StoredFile | undefined)?.fileId) === fileId)?.slot ?? undefined;
+  // 2026-12-31: Suggested Media Types of the matching shop table rows ride along to the staged rows (then the Sites).
+  const suggest = project?.salesOrder ? await suggestionMatcher(String(project.salesOrder), slot) : null;
   // 2026-12-21: a Slot 2+ list is read from the shop table (Client Servicing may edit it until it is extracted), not the raw upload.
   if (slot && slot > 1 && project?.salesOrder) {
     const t = await exportShops(String(project.salesOrder), slot);
-    return uploadSheet(projectId, { buffer: t.buffer, originalname: name.replace(/\.(xlsx|csv)$/i, '') + '.xlsx', size: t.buffer.length }, actor, fileId, slot);
+    return uploadSheet(projectId, { buffer: t.buffer, originalname: name.replace(/\.(xlsx|csv)$/i, '') + '.xlsx', size: t.buffer.length }, actor, fileId, slot, suggest);
   }
-  return uploadSheet(projectId, { buffer: content, originalname: name, size: content.length }, actor, fileId, slot ?? undefined);
+  return uploadSheet(projectId, { buffer: content, originalname: name, size: content.length }, actor, fileId, slot ?? undefined, suggest);
 }
 
 export async function uploadFromProjectFile(projectId: string, fileId: string, actor: Actor) {
@@ -350,6 +352,7 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
             ...v, extra, project: projectId, scenario, seq, siteCode: `${project.code}-S${String(seq).padStart(3, '0')}`,
             sqft: sqftOf(v.width, v.height, v.unit ?? 'ft', v.quantity ?? 1), dupKey: r.dupKey,
             importBatch: batchId, sourceRow: r.rowNumber, createdBy: actor.id, updatedBy: actor.id, ...(locked.slot ? { slot: locked.slot } : {}),
+            ...(r.suggestedMedia?.length ? { suggestedMedia: r.suggestedMedia } : {}),
           };
         });
         const res = await Site.insertMany(docs, { ordered: false });
@@ -367,6 +370,7 @@ export async function commitImport(projectId: string, batchId: string, body: z.i
           const v = row.n.value; // only non-blank values overwrite existing data
           const extra = row.extra ?? {};
           const set: Record<string, unknown> = { ...v, ...Object.fromEntries(Object.entries(extra).map(([k, val]) => [`extra.${k}`, val])), sqft: sqftOf(v.width, v.height, v.unit ?? 'ft', v.quantity ?? 1), updatedBy: actor.id };
+          if (row.suggestedMedia?.length) set.suggestedMedia = row.suggestedMedia;
           const old = olds.get(String(id));
           const unset: Record<string, 1> = {};
           // A shop whose name or address changed gets its map pin found again from the new text (never keeps the old place).

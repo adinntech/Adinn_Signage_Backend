@@ -4,6 +4,7 @@ import { Types } from 'mongoose';
 import { AppError } from '../../common/errors';
 import { type Actor } from '../../common/query';
 import { recordAudit } from '../audit/audit.service';
+import { resolveSuggestedMedia } from '../ratecards/rateItem.service';
 import { Client } from '../clients/client.model';
 import { saveContactBook } from '../clients/clientContactBook';
 import { clientContactsComplete, clientNameOf, clientOf, CONTACT_PERSON_GAP, contactPersonGaps, contactPersonsOf, pointOfContact } from '../clients/clientDetails';
@@ -455,7 +456,10 @@ async function findRow(orderId: Types.ObjectId, rowId: string) {
   return row as typeof row & Record<string, unknown>;
 }
 
-type ShopRowBody = ShopRowInput & { extra?: Extra | undefined; cells?: Record<string, string> | undefined };
+type ShopRowBody = ShopRowInput & { extra?: Extra | undefined; cells?: Record<string, string> | undefined; suggestedMedia?: string[] | undefined };
+/** 2026-12-31: Suggested Media Types as one text (history, Excel / PDF): "GSB - Single Side, NLB - Double Side". */
+export const mediaText = (m: unknown) => ((m ?? []) as { label?: string | null }[]).map((x) => x.label).filter(Boolean).join(', ');
+const mediaLog = (m: unknown) => (mediaText(m) ? { suggestedMedia: mediaText(m) } : {});
 
 /* ------------------------- version history (snapshots of the whole table) ------------------------- */
 
@@ -613,12 +617,13 @@ export async function addShopRow(id: string, values: ShopRowBody, actor: Actor) 
   await ensureRowIds(o._id);
   await baselineVersion(o, actor);
   const c = columns ? deriveRow(cells!, columns, o.handoverType, values) : cleanRow(values, o.handoverType);
+  const media = await resolveSuggestedMedia(values.suggestedMedia);
   const last = await SalesOrder.findById(o._id).select('handoverShopsArray.rowNumber').lean();
   const rowNumber = Math.max(0, ...(last?.handoverShopsArray ?? []).map((r) => r.rowNumber ?? 0)) + 1;
-  const row = { rowNumber, ...(slotEdit ? { slot: slotEdit } : {}), ...c.fields, ...(columns ? { cells } : { extra: cleanExtra(values.extra) }), state: c.state, issues: c.issues, rowId: newRowId(), updatedAt: new Date(), updatedBy: new Types.ObjectId(actor.id) };
+  const row = { rowNumber, ...(slotEdit ? { slot: slotEdit } : {}), ...c.fields, ...(columns ? { cells } : { extra: cleanExtra(values.extra) }), ...(media.length ? { suggestedMedia: media } : {}), state: c.state, issues: c.issues, rowId: newRowId(), updatedAt: new Date(), updatedBy: new Types.ObjectId(actor.id) };
   const log = columns
-    ? shopLog(actor, 'ADD', row.rowId, { after: measureOf(row), cells: cellChanges(columns, null, cells!), label: labelOf(row, columns) })
-    : shopLog(actor, 'ADD', row.rowId, { after: snapshot(row), label: rowLabel(row) });
+    ? shopLog(actor, 'ADD', row.rowId, { after: { ...measureOf(row), ...mediaLog(media) }, cells: cellChanges(columns, null, cells!), label: labelOf(row, columns) })
+    : shopLog(actor, 'ADD', row.rowId, { after: { ...snapshot(row), ...mediaLog(media) }, label: rowLabel(row) });
   const r = await SalesOrder.updateOne(slotEdit ? { _id: o._id } : openFilter(o, actor), {
     $push: { handoverShopsArray: row, handoverShopLogs: log },
     $set: { updatedBy: actor.id },
@@ -637,6 +642,12 @@ export async function updateShopRow(id: string, rowId: string, values: ShopRowBo
   const before = await findRow(o._id, rowId);
   assertRowInSlot(before, slotEdit);
   const columns = columnsOf(o);
+  // 2026-12-31: Suggested Media Types (omitted = unchanged); a change is logged like any other field.
+  const oldMedia = (before.suggestedMedia ?? []) as unknown[];
+  const newMedia = values.suggestedMedia === undefined ? oldMedia : await resolveSuggestedMedia(values.suggestedMedia);
+  const mediaChanged = mediaText(oldMedia) !== mediaText(newMedia);
+  const mediaBefore = mediaChanged ? { suggestedMedia: mediaText(oldMedia) || null } : {};
+  const mediaAfter = mediaChanged ? { suggestedMedia: mediaText(newMedia) || null } : {};
   let c: ReturnType<typeof cleanRow>;
   let set: Record<string, unknown>;
   let log: ReturnType<typeof shopLog>;
@@ -647,11 +658,11 @@ export async function updateShopRow(id: string, rowId: string, values: ShopRowBo
     c = deriveRow(newCells, columns, o.handoverType, measure);
     const cellsChanged = cellChanges(columns, oldCells, newCells);
     const appChanged = hasSizeColumn(columns) ? [] : MEASURE_FIELDS.filter((f) => String(before[f] ?? '') !== String(c.fields[f] ?? ''));
-    if (!cellsChanged.length && !appChanged.length) return before;
+    if (!cellsChanged.length && !appChanged.length && !mediaChanged) return before;
     set = { 'handoverShopsArray.$.cells': newCells };
     log = shopLog(actor, 'EDIT', rowId, {
       cells: cellsChanged,
-      ...(appChanged.length ? { before: Object.fromEntries(appChanged.map((f) => [f, before[f] ?? null])), after: Object.fromEntries(appChanged.map((f) => [f, c.fields[f]])) } : {}),
+      ...(appChanged.length || mediaChanged ? { before: { ...Object.fromEntries(appChanged.map((f) => [f, before[f] ?? null])), ...mediaBefore }, after: { ...Object.fromEntries(appChanged.map((f) => [f, c.fields[f]])), ...mediaAfter } } : {}),
       label: labelOf({ ...before, ...c.fields, cells: newCells }, columns),
     });
   } else {
@@ -660,16 +671,17 @@ export async function updateShopRow(id: string, rowId: string, values: ShopRowBo
     const oldExtra = cleanExtra(before.extra as Extra | undefined);
     const newExtra = values.extra === undefined ? oldExtra : cleanExtra(values.extra);
     const extraChange = extraDiff(oldExtra, newExtra);
-    if (!changed.length && !extraChange) return before;
+    if (!changed.length && !extraChange && !mediaChanged) return before;
     set = { 'handoverShopsArray.$.extra': newExtra ?? null };
     log = shopLog(actor, 'EDIT', rowId, {
-      before: { ...Object.fromEntries(changed.map((f) => [f, before[f] ?? null])), ...(extraChange ? { extra: extraChange.before } : {}) },
-      after: { ...Object.fromEntries(changed.map((f) => [f, c.fields[f]])), ...(extraChange ? { extra: extraChange.after } : {}) },
+      before: { ...Object.fromEntries(changed.map((f) => [f, before[f] ?? null])), ...(extraChange ? { extra: extraChange.before } : {}), ...mediaBefore },
+      after: { ...Object.fromEntries(changed.map((f) => [f, c.fields[f]])), ...(extraChange ? { extra: extraChange.after } : {}), ...mediaAfter },
       label: rowLabel({ ...before, ...c.fields }),
     });
   }
   await handoverRoute(o);
   await baselineVersion(o, actor);
+  if (mediaChanged) set['handoverShopsArray.$.suggestedMedia'] = newMedia;
   Object.assign(set, { 'handoverShopsArray.$.state': c.state, 'handoverShopsArray.$.issues': c.issues, 'handoverShopsArray.$.updatedAt': new Date(), 'handoverShopsArray.$.updatedBy': actor.id, updatedBy: actor.id });
   for (const f of SHOP_FIELDS) set[`handoverShopsArray.$.${f}`] = c.fields[f];
   const r = await SalesOrder.updateOne({ ...(slotEdit ? { _id: o._id } : openFilter(o, actor)), 'handoverShopsArray.rowId': rowId }, { $set: set, $push: { handoverShopLogs: log } });
@@ -806,7 +818,9 @@ const NAME_FIELDS: readonly string[] = ['shopName', 'dealerName'];
 const HEADER_SCAN = 15;
 const SIZED_TARGETS: readonly string[] = ['width', 'height', 'size', 'unit'];
 /** Columns the app adds to Download Excel (ignored when that file is uploaded again, unless the sheet has them). */
-const EXPORT_APP = ['size (w x h)', 'unit'];
+const EXPORT_APP = ['size (w x h)', 'unit', 'suggested media types'];
+/** 2026-12-31: exports carry a Suggested Media Types column only when some shop has suggestions (older lists unchanged). */
+const hasMedia = (rows: unknown[] | null | undefined) => (rows ?? []).some((r) => ((r as { suggestedMedia?: unknown[] }).suggestedMedia ?? []).length > 0);
 
 /** Header cells made non-blank and unique ("Column 3", "Mobile (2)"): internal keys for the field mapping only. */
 function headerNames(cells: string[], width: number) {
@@ -1202,6 +1216,33 @@ const istStamp = (d?: Date | null) => (d ? new Intl.DateTimeFormat('en-IN', { da
  * The shop table as it is now, as Excel. The "Row ID" column ties each line to its row, so the file can be edited and
  * uploaded again without losing the row's images. Shop + Measurement adds Size and Unit.
  */
+/**
+ * 2026-12-31: Operations extract: finds the handover shop row of a staged sheet row, to carry its Suggested Media Types.
+ * Slot 2+ is extracted from Download Excel (hidden Row ID column); Slot 1 from the raw upload, matched by the row's cells
+ * (same sheet columns, same values). Rows Client Servicing edited after the upload simply get no suggestions.
+ */
+export async function suggestionMatcher(orderId: string, slot?: number | null) {
+  const o = await SalesOrder.findById(orderId).select('handoverShopsArray shopColumns').lean();
+  const want = slot && slot > 1 ? slot : 1;
+  const rows = ((o?.handoverShopsArray ?? []) as Record<string, any>[]).filter((r) => slotOfRow(r) === want && r.suggestedMedia?.length);
+  if (!rows.length) return null;
+  const columns = columnsOf(o) ?? [];
+  const norm = (v: unknown) => String(v ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+  const keyOf = (get: (c: ShopColumn) => unknown) => columns.map((c) => norm(get(c))).join('\u0001');
+  const byId = new Map(rows.map((r) => [String(r.rowId), r.suggestedMedia as unknown[]]));
+  const byCells = new Map<string, unknown[]>();
+  if (columns.length) for (const r of rows) {
+    const k = keyOf((c) => r.cells?.[c.id]);
+    if (k.replace(/\u0001/g, '') && !byCells.has(k)) byCells.set(k, r.suggestedMedia);
+  }
+  return (raw: Record<string, unknown>) => {
+    const lower = new Map(Object.entries(raw ?? {}).map(([h, v]) => [norm(h), v]));
+    const rid = String(lower.get('row id') ?? '').trim();
+    if (rid && byId.has(rid)) return byId.get(rid);
+    return columns.length ? byCells.get(keyOf((c) => lower.get(norm(c.header)))) : undefined;
+  };
+}
+
 export async function exportShops(id: string, slot?: number) {
   await ensureRowIds(id);
   const o = await SalesOrder.findOne({ _id: id, deletedAt: null }).select('orderNo handoverType handoverShopsArray shopColumns').lean();
@@ -1235,6 +1276,7 @@ export async function exportShops(id: string, slot?: number) {
       (k) => [k, (r: Record<string, any>) => r.extra?.[k], 18] as [string, (r: Record<string, any>) => unknown, number],
     ),
     ...(sized ? ([['Images', (r) => r.attachments?.length ?? 0, 8]] as [string, (r: Record<string, any>) => unknown, number][]) : []),
+    ...(hasMedia(o.handoverShopsArray) ? ([['Suggested Media Types', (r) => mediaText(r.suggestedMedia), 30]] as [string, (r: Record<string, any>) => unknown, number][]) : []),
     ['Modified At', (r) => istStamp(r.updatedAt), 22],
     ['Row ID', (r) => r.rowId, 26],
   ];
@@ -1254,6 +1296,7 @@ async function exportColumns(o: { orderNo: string; handoverShopsArray?: unknown[
   const app: [string, (r: Record<string, any>) => unknown][] = [
     ...(appSize ? ([['Size (W x H)', (r) => (r.width && r.height ? `${r.width}x${r.height}` : '')], ['Unit', (r) => r.unit]] as [string, (r: Record<string, any>) => unknown][]) : []),
     ...(sized ? ([['Images', (r) => r.attachments?.length ?? 0]] as [string, (r: Record<string, any>) => unknown][]) : []),
+    ...(hasMedia(o.handoverShopsArray) ? ([['Suggested Media Types', (r) => mediaText(r.suggestedMedia)]] as [string, (r: Record<string, any>) => unknown][]) : []),
     ['Modified At', (r) => istStamp(r.updatedAt)],
   ];
   const wb = new ExcelJS.Workbook();
@@ -1311,7 +1354,7 @@ export async function exportShopsPdf(id: string) {
   const rows = (o.handoverShopsArray ?? []) as Record<string, any>[];
   const size = (r: Record<string, any>) => (r.width && r.height ? `${r.width} x ${r.height}${r.unit ? ` ${r.unit}` : ''}` : '');
   type Col = [string, (r: Record<string, any>) => unknown];
-  const app: Col[] = [];
+  const app: Col[] = hasMedia(rows) ? [['Suggested Media Types', (r) => mediaText(r.suggestedMedia)]] : [];
   const cols: Col[] = columns
     ? [...columns.map((c, i): Col => [c.header.trim() || `Column ${i + 1}`, (r) => r.cells?.[c.id]]), ...(sized && !hasSizeColumn(columns) ? [['Size (W x H)', size] as Col] : []), ...app]
     : [

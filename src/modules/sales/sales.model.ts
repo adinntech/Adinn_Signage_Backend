@@ -2,7 +2,7 @@
 import { CLIENT_TYPES } from '../clients/client.model';
 import { clientDetailsSchema, fillClientFromDetails } from '../clients/clientDetails';
 import { storedFileSchema } from '../files/storedFile.schema';
-import { rateCardRevisionSchema } from '../ratecards/ratecard.model';
+import { rateCardRevisionSchema, suggestedMediaSchema } from '../ratecards/ratecard.model';
 
 /** BD sales pipeline (Kanban columns, in order). An order only ever moves forward one stage at a time. */
 export const ORDER_STAGES = ['NEW_ORDER', 'COMPANY_PROFILE', 'RATE_CARD', 'CLIENT_APPROVAL'] as const;
@@ -235,6 +235,8 @@ const handoverShopSchema = new Schema(
     issues: [String],
     /** Shop + Measurement: up to 10 images of this shop (where the board goes, measurements). */
     attachments: { type: [fileRef], default: undefined },
+    /** 2026-12-31: Suggested Media Types (master media / side) Client Servicing picked for this shop; optional. */
+    suggestedMedia: { type: [suggestedMediaSchema], default: undefined },
     /** Stable id of the row (kept through edits, Excel export / import); rows from before it get one on first read. */
     rowId: { type: String, index: true },
     updatedAt: Date,

@@ -14,6 +14,7 @@ import { buildSitesFile, buildTemplate, DEFAULT_EXPORT, EXPORT_COLUMNS } from '.
 import { dupKeysOf, normalise, sqftOf, type Scenario, type SiteInput, type Unit } from './site.fields';
 import { CostPlan } from '../costing/costing.model';
 import { Site } from './site.model';
+import { resolveSuggestedMedia } from '../ratecards/rateItem.service';
 import type { bulkBody, exportQuery, siteCreate, siteFilter, siteListQuery, sitePatch } from './site.validators';
 
 export const SORTABLE = ['seq', 'siteCode', 'shopName', 'dealerName', 'district', 'location', 'sqft', 'status', 'createdAt'];
@@ -160,7 +161,12 @@ export async function updateSite(id: string, patch: Raw, actor: Actor) {
     assertCanCapture(actor, (await requireProject(String(before.project))));
     if (String(before.createdBy) !== actor.id) throw AppError.forbidden('You can edit only the shops you added');
   }
-  const merged = { ...before, ...Object.fromEntries(Object.entries(patch).filter(([, v]) => v !== undefined)) } as Record<string, unknown>;
+  // 2026-12-31: Suggested Media Types are kept apart from the shop fields (not normalised, never boards); logged in the audit.
+  const { suggestedMedia: mediaIds, ...fields } = patch;
+  const mediaLabels = (m: unknown) => ((m ?? []) as { label?: string | null }[]).map((x) => x.label).filter(Boolean).join(', ');
+  const newMedia = mediaIds === undefined ? null : await resolveSuggestedMedia(mediaIds);
+  const mediaChange = newMedia && mediaLabels(before.suggestedMedia) !== mediaLabels(newMedia) ? { field: 'suggestedMedia', oldValue: mediaLabels(before.suggestedMedia) || null, newValue: mediaLabels(newMedia) || null } : null;
+  const merged = { ...before, ...Object.fromEntries(Object.entries(fields).filter(([, v]) => v !== undefined)) } as Record<string, unknown>;
   // Cleared text fields arrive as ''. Merge, then re-validate everything with the same rules as import.
   const scenario = (patch.scenario as Scenario | undefined) ?? (before.scenario as Scenario) ?? 'MEASUREMENT_REQUIRED';
   const n = prepare(merged as Raw, scenario);
@@ -170,6 +176,7 @@ export async function updateSite(id: string, patch: Raw, actor: Actor) {
     throw AppError.conflict('Another shop with the same mobile number, or the same shop name, dealer and location, already exists');
   }
   const set = { ...n.doc, scenario, updatedBy: actor.id } as Record<string, unknown>;
+  if (mediaChange) set.suggestedMedia = newMedia;
   // A changed size or board type must be re-verified, so both approvals start again.
   const num = (v: unknown) => (v == null ? null : Number(v));
   if (num(n.doc.width) !== num(before.width) || num(n.doc.height) !== num(before.height) || (n.doc.boardType ?? null) !== (before.boardType ?? null) || (n.doc.unit ?? null) !== (before.unit ?? null)) {
@@ -189,7 +196,7 @@ export async function updateSite(id: string, patch: Raw, actor: Actor) {
   const after = await Site.findByIdAndUpdate(id, { $set: set, ...(Object.keys(unset).length ? { $unset: unset } : {}) }, { returnDocument: 'after' }).lean();
   await recordAudit({
     actor, action: 'UPDATE', entity: 'Site', entityId: id, project: before.project,
-    changes: diff(before as never, { ...n.doc, scenario, ...Object.fromEntries(Object.keys(unset).map((k) => [k, null])) } as never, AUDIT_FIELDS),
+    changes: [...diff(before as never, { ...n.doc, scenario, ...Object.fromEntries(Object.keys(unset).map((k) => [k, null])) } as never, AUDIT_FIELDS), ...(mediaChange ? [mediaChange] : [])],
   });
   return { site: after, warnings: n.warnings };
 }

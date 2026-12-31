@@ -1,5 +1,6 @@
 import { Schema, model } from 'mongoose';
 import { storedFileSchema } from '../files/storedFile.schema';
+import { suggestedMediaSchema } from '../ratecards/ratecard.model';
 import { SCENARIOS, UNITS } from './site.fields';
 
 /** PENDING until the shop is given to a recce mobile login; IN_PROGRESS from then on. Later recce statuses are added in later phases. */
@@ -68,6 +69,8 @@ const siteSchema = new Schema(
     sourceRow: Number,
     /** 2026-12-20: the Slot the shop came in (unset = Slot 1): extra shops Client Servicing sent after the first list. */
     slot: { type: Number, index: true },
+    /** 2026-12-31: media types Client Servicing suggested for this shop (from the handover shop table). Never boards by themselves. */
+    suggestedMedia: { type: [suggestedMediaSchema], default: undefined },
     createdBy: { type: Schema.Types.ObjectId, ref: 'User' },
     updatedBy: { type: Schema.Types.ObjectId, ref: 'User' },
     deletedAt: Date,
@@ -120,6 +123,8 @@ const rowSchema = new Schema({
   dupKey: String,
   dup: { type: { type: String, enum: ['FILE', 'EXISTING', 'DEALER'] }, ref: String },
   skipped: { type: Boolean, default: false },
+  /** 2026-12-31: suggested media types of the matching handover shop row (copied to the Site on commit). */
+  suggestedMedia: { type: [suggestedMediaSchema], default: undefined },
   /** Values typed in the review step (mapped key -> value). Applied over the sheet values every time the rows are evaluated again. */
   overrides: { type: Schema.Types.Mixed },
   /** Who changed what, oldest first, shown as the edit history in the review step. */

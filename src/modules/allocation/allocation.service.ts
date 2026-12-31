@@ -54,7 +54,7 @@ async function requireProject(projectId: string) {
 const originOf = (p: { originLat?: number | null; originLng?: number | null }): LatLng | null => (hasCoords({ lat: p.originLat, lng: p.originLng }) ? { lat: p.originLat as number, lng: p.originLng as number } : null);
 
 interface Row { _id: Types.ObjectId; seq: number; siteCode: string; shopName?: string; dealerName?: string; location?: string; district?: string; mobile?: string; address1?: string; address2?: string; address3?: string; pincode?: string; geoQuality?: string; lat?: number | null; lng?: number | null; channel?: string; vendor?: Types.ObjectId | null; assignedTo?: Types.ObjectId | null }
-const LIGHT = 'seq siteCode shopName dealerName location district mobile address1 address2 address3 pincode geoQuality lat lng channel vendor assignedTo';
+const LIGHT = 'seq siteCode shopName dealerName location district mobile address1 address2 address3 pincode geoQuality lat lng channel vendor assignedTo suggestedMedia.label suggestedMedia.mediaCode suggestedMedia.side';
 
 async function loadSites(projectId: string, extra: Record<string, unknown> = {}) {
   return Site.find({ project: projectId, deletedAt: null, ...extra }).select(LIGHT).sort({ seq: 1 }).limit(20000).lean<Row[]>();

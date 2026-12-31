@@ -1535,8 +1535,8 @@ export const editShopsBody = z.object({
 /** Every shop of the project with the planned area it sits in (none = not in any area), for the add / remove picker. */
 export async function planShops(projectId: string) {
   await requireProject(projectId);
-  const rows = await Site.find({ project: projectId, deletedAt: null }).sort({ seq: 1 }).limit(2000).select('shopName dealerName location district planArea lat lng pincode address1 address2 address3 slot').lean();
-  return rows.map((s) => ({ id: String(s._id), name: s.shopName || s.dealerName || '-', location: s.location ?? '', district: s.district ?? '', planArea: s.planArea ?? null, lat: s.lat ?? null, lng: s.lng ?? null, pincode: (s.pincode ?? '').replace(/\D/g, ''), address: [s.address3, s.address2, s.address1].filter(Boolean).join(' '), slot: (s as { slot?: number | null }).slot ?? 1 }));
+  const rows = await Site.find({ project: projectId, deletedAt: null }).sort({ seq: 1 }).limit(2000).select('shopName dealerName location district planArea lat lng pincode address1 address2 address3 slot suggestedMedia.label suggestedMedia.mediaCode suggestedMedia.side').lean();
+  return rows.map((s) => ({ id: String(s._id), name: s.shopName || s.dealerName || '-', location: s.location ?? '', district: s.district ?? '', planArea: s.planArea ?? null, lat: s.lat ?? null, lng: s.lng ?? null, pincode: (s.pincode ?? '').replace(/\D/g, ''), address: [s.address3, s.address2, s.address1].filter(Boolean).join(' '), slot: (s as { slot?: number | null }).slot ?? 1, suggestedMedia: (s as { suggestedMedia?: unknown[] }).suggestedMedia ?? [] }));
 }
 
 /**
