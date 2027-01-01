@@ -217,6 +217,8 @@ export const shopRowsQuery = z.object({
   state: z.enum(['VALID', 'WARNING', 'ERROR']).optional().or(z.literal('').transform(() => undefined)),
   /** 2026-12-20: one Slot only (1 = the first shop list). */
   slot: z.coerce.number().int().min(1).max(999).optional().or(z.literal('').transform(() => undefined)),
+  /** 2027-01-01: search across every cell of the row (uploaded columns, shop fields, extra columns, suggested media). */
+  q: z.string().trim().max(200).optional(),
 });
 export const boardQuery = z.object({
   q: z.string().trim().max(100).optional(),

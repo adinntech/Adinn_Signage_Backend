@@ -13,11 +13,11 @@ const EMAIL = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
 const MAX_IMPORT_ROWS = 2000;
 const view = (c: { _id: unknown; email: string; name?: string | null; group?: string | null; active?: boolean | null }) => ({ id: String(c._id), email: c.email, name: c.name ?? null, group: c.group ?? null, active: c.active !== false });
 
-/** Suggestions while typing: addresses or names that start with (or have a word starting with) what was typed. */
+/** Suggestions while typing: active addresses or names containing what was typed (any case, any part). */
 export async function suggest(q: z.infer<typeof suggestQuery>) {
   const filter: Record<string, unknown> = { active: true };
   if (q.q) {
-    const re = new RegExp(`(^|[\\s._-])${escapeRegex(q.q)}`, 'i');
+    const re = new RegExp(escapeRegex(q.q), 'i');
     filter.$or = [{ email: re }, { name: re }];
   }
   const rows = await MailContact.find(filter).select('email name group').sort({ email: 1 }).limit(q.limit).lean();

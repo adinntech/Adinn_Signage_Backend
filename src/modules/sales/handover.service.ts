@@ -783,12 +783,19 @@ export async function removeShopFile(id: string, rowId: string, fileId: string, 
 }
 
 /** Shop rows, filtered by state and paged (the list can be thousands of rows), with who changed each row last. */
-export async function listShops(id: string, q: { page: number; limit: number; state?: 'VALID' | 'WARNING' | 'ERROR' | undefined; slot?: number | undefined }) {
+export async function listShops(id: string, q: { page: number; limit: number; state?: 'VALID' | 'WARNING' | 'ERROR' | undefined; slot?: number | undefined; q?: string | undefined }) {
   await ensureRowIds(id);
   const o = await SalesOrder.findOne({ _id: id, deletedAt: null }).select('handoverType handoverShopsArray shopColumns').lean();
   if (!o) throw AppError.notFound('Order not found');
   if (!isShopType(o.handoverType)) return { items: [], meta: { page: q.page, limit: q.limit, total: 0, totalPages: 1, columns: null } };
-  const rows = (o.handoverShopsArray ?? []).filter((r) => (!q.state || r.state === q.state) && (!q.slot || slotOfRow(r) === q.slot));
+  // 2027-01-01: case-insensitive partial search over every value of the row (all uploaded columns, the shop fields, extra columns, media).
+  const term = q.q?.trim().toLowerCase();
+  const hit = (r: Record<string, any>) => {
+    if (!term) return true;
+    const values = [...Object.values(r.cells ?? {}), ...SHOP_FIELDS.map((f) => r[f]), ...Object.values(r.extra ?? {}), mediaText(r.suggestedMedia)];
+    return values.some((v) => v != null && String(v).toLowerCase().includes(term));
+  };
+  const rows = (o.handoverShopsArray ?? []).filter((r) => (!q.state || r.state === q.state) && (!q.slot || slotOfRow(r) === q.slot) && hit(r as Record<string, any>));
   const page = rows.slice((q.page - 1) * q.limit, q.page * q.limit);
   const ids = [...new Set(page.map((r) => r.updatedBy && String(r.updatedBy)).filter(Boolean))] as string[];
   const names = new Map((await User.find({ _id: { $in: ids } }).select('name').lean()).map((u) => [String(u._id), u.name]));
