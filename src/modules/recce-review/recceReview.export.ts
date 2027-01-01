@@ -28,8 +28,11 @@ import { boardLabel } from './recceReview.versions';
 type Row = any;
 
 export const pptQuery = z.object({ template: z.enum(['adinn', 'lisha']) });
-/** team = boards approved by OPS / CS (as before); client = boards the client approved, at the client's size. */
-export const scopeQuery = z.object({ scope: z.enum(['team', 'client']).default('team') });
+/**
+ * team = boards approved by OPS / CS (as before); client = boards the client approved, at the client's size.
+ * decided (2026-12-31, PPT): boards the client approved OR cancelled, each slide tagged CLIENT APPROVED / CLIENT CANCELLED.
+ */
+export const scopeQuery = z.object({ scope: z.enum(['team', 'client', 'decided']).default('team') });
 export type ExportScope = z.infer<typeof scopeQuery>['scope'];
 
 const UNIT_LABEL: Record<string, string> = { DRAFT: 'Not submitted', SUBMITTED: 'Yet to Review', UNDER_REVIEW: 'Under review', APPROVED: 'Approved', REWORK: 'Rework', REJECTED: 'Rejected' };
@@ -61,8 +64,10 @@ export interface ExUnit {
   mediaCode: string; sideCode: string | null; boardName: string; unitStatus: string | null;
   /** Lisha PPT: the unit's own Front view only (no other angle). */
   frontStrict: Row | null;
+  /** 2026-12-31 (scope "decided"): the client's decision on this unit. */
+  clientStatus?: 'APPROVED' | 'REJECTED';
 }
-export interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean; dealer: string; shopName: string; mobile: string; gst: string; smName: string; smCard: Row | null }
+export interface ExShop { siteId: string; code: string; name: string; address: string; district: string; team: string; channel: string; status: string; units: ExUnit[]; approved: boolean; dealer: string; shopName: string; mobile: string; gst: string; smName: string; smCard: Row | null; /** 2026-12-31: the shop-level Shop Overview photo from the phone (PPT shop slide). */ overview: Row | null }
 
 /**
  * The selected project's shops with their boards, the shop's review decision and each board's front photo record (no file bytes yet).
@@ -90,9 +95,13 @@ export async function collect(actor: Actor, projectId: string) {
     const sub = subBy.get(String(s._id));
     const cur = sub?.currentVersion ?? 0;
     const ver = cur ? (sub.versions ?? []).find((v: Row) => v.version === cur) : null;
-    const boards: MediaItem[] = ver?.mediaItems?.length ? ver.mediaItems : flatItems(sub?.mediaItems);
+    // 2026-12-31: a unit re-done on its own (unit V2 while the shop stays V1) lives in the unit records, not in the shop's version
+    // snapshot: then the boards come from the units and the unit's live photos count (a superseded photo only when nothing newer exists).
+    const unitAhead = ((sub?.mediaItems ?? []) as Row[]).some((m) => ((m.units ?? []) as Row[]).some((x) => (x.currentVersion ?? 0) > cur));
+    const boards: MediaItem[] = !unitAhead && ver?.mediaItems?.length ? ver.mediaItems : flatItems(sub?.mediaItems);
     const inVersion = new Set((ver?.photos ?? []).map(String));
-    const photos: Row[] = (sub?.photos ?? []).filter((p: Row) => !isRenderCategory(p.category) && (inVersion.size ? inVersion.has(String(p._id)) : p.state !== 'REMOVED'));
+    const livePhoto = (p: Row) => !['REMOVED', 'SUPERSEDED', 'DRAFT'].includes(String(p.state));
+    const photos: Row[] = (sub?.photos ?? []).filter((p: Row) => !isRenderCategory(p.category) && (inVersion.size ? inVersion.has(String(p._id)) || (unitAhead && livePhoto(p)) : p.state !== 'REMOVED'));
     // The stage decision that sets the shop's state now: the latest real decision on the current version.
     const decided = (sub?.reviews ?? []).filter((r: Row) => r.versionNo === cur && VERB[r.decision] && r.decidedAt).sort((a: Row, b: Row) => +new Date(a.decidedAt) - +new Date(b.decidedAt));
     const last = decided.at(-1);
@@ -113,7 +122,9 @@ export async function collect(actor: Actor, projectId: string) {
     });
     const units: ExUnit[] = pieces.map(({ b, u, n, many, shownNo }) => {
       const firstKey = (b.units?.[0] as Row | undefined)?.key ?? '';
-      const mine = photos.filter((p) => p.mediaKey === b.key && (!many || (p.unitKey || firstKey) === u.key));
+      const unitPhotos = photos.filter((p) => p.mediaKey === b.key && (!many || (p.unitKey || firstKey) === u.key));
+      // Superseded photos first, so "the latest" (at(-1)) is the live one whenever the unit has one.
+      const mine = [...unitPhotos.filter((p) => p.state === 'SUPERSEDED'), ...unitPhotos.filter((p) => p.state !== 'SUPERSEDED')];
       const mineIds = new Set(mine.map((p) => String(p._id)));
       const ofThisUnit = (x: Row) => !many || !x.unitKey || x.unitKey === u.key; // a mark about another unit does not flag this one
       const flagged = [...marks.filter((m: Row) => (m.mediaKey === b.key && ofThisUnit(m)) || (m.photo && mineIds.has(String(m.photo)))), ...openItems.filter((i: Row) => (i.mediaKey === b.key && ofThisUnit(i)) || (i.photo && mineIds.has(String(i.photo))))];
@@ -149,6 +160,7 @@ export async function collect(actor: Actor, projectId: string) {
       approved: shopStatus === 'APPROVED' && units.length > 0,
       dealer: s.dealerName?.trim() || '', shopName: s.shopName?.trim() || '', mobile: s.mobile ?? '', gst: sub?.gstNumber ?? '',
       smName: String(sub?.salesManager?.name ?? '').trim(), smCard: sub?.salesManager?.card?.key ? sub.salesManager.card : null,
+      overview: photos.filter((p) => p.category === 'SHOP_OVERVIEW').at(-1) ?? ((sub?.photos ?? []) as Row[]).filter((p) => p.category === 'SHOP_OVERVIEW' && p.state !== 'REMOVED').at(-1) ?? null,
     };
   });
   return { project: { code: String(project.code ?? ''), name: String(project.name ?? ''), client: client ?? '' }, shops };
@@ -161,18 +173,21 @@ export const teamApproved = (s: Pick<ExShop, 'approved'>, u: Pick<ExUnit, 'unitS
 
 /** Client scope: only the team-approved units the client approved, with the client's size (resized boards). Team scope: unchanged. */
 async function scoped(projectId: string, shops: ExShop[], scope: ExportScope): Promise<ExShop[]> {
-  if (scope !== 'client') return shops;
-  const rows = await ClientBoardDecision.find({ project: projectId, status: 'APPROVED' }).select('site key measurement').lean<Row[]>();
+  if (scope === 'team') return shops;
+  const rows = await ClientBoardDecision.find({ project: projectId, status: { $in: scope === 'decided' ? ['APPROVED', 'REJECTED'] : ['APPROVED'] } }).select('site key measurement status').lean<Row[]>();
   const by = new Map(rows.map((d) => [`${String(d.site)}#${d.key}`, d]));
   return shops.map((s) => ({
     ...s,
     units: s.units.flatMap((u) => {
       const d = teamApproved(s, u) ? by.get(`${s.siteId}#${clientKey(u)}`) : null;
-      return d ? [{ ...u, measurement: d.measurement?.width ? d.measurement : u.measurement }] : [];
+      if (!d) return [];
+      // A cancelled board keeps the recce size; an approved one takes the client's size.
+      const ok = d.status === 'APPROVED';
+      return [{ ...u, measurement: ok && d.measurement?.width ? d.measurement : u.measurement, ...(scope === 'decided' ? { clientStatus: d.status as 'APPROVED' | 'REJECTED' } : {}) }];
     }),
   }));
 }
-const noneMsg = (scope: ExportScope) => (scope === 'client' ? 'No client-approved boards in this project yet.' : 'No approved boards in this project yet.');
+const noneMsg = (scope: ExportScope) => (scope === 'client' ? 'No client-approved boards in this project yet.' : scope === 'decided' ? 'No boards the client approved or cancelled in this project yet.' : 'No approved boards in this project yet.');
 
 /** Photo bytes (marked-up copy first); null when the file cannot be read. */
 async function bytes(p: Row | null): Promise<Buffer | null> {
@@ -183,6 +198,20 @@ async function bytes(p: Row | null): Promise<Buffer | null> {
   } catch {
     return null;
   }
+}
+/** 2026-12-31 Adinn PPT: the photo as taken (`original`) or only its marked-up drawing (`edited`, null when there is none). */
+async function photoBytes(p: Row | null, which: 'original' | 'edited'): Promise<Buffer | null> {
+  const f = which === 'edited' ? p?.edited : p?.original;
+  return f?.key ? fileBytes(f) : null;
+}
+/** Bytes of many photos, six at a time. */
+async function loadMany<T>(items: T[], get: (x: T) => Promise<Buffer | null>) {
+  const out = new Map<T, Buffer | null>();
+  for (let i = 0; i < items.length; i += 6) {
+    const part = items.slice(i, i + 6);
+    (await Promise.all(part.map(get))).forEach((b, k) => out.set(part[k]!, b));
+  }
+  return out;
 }
 /** Bytes of a stored file (the sales manager's visiting card); null when it cannot be read. */
 async function fileBytes(f: Row | null): Promise<Buffer | null> {
@@ -483,7 +512,51 @@ export async function exportExcel(actor: Actor, projectId: string, scope: Export
 
 type Box = [number, number, number, number];
 /** `empty`: no photo → a grey dashed box with this title and note in the frame (else the frame is removed). */
-interface SlideSpec { from: number; texts?: Record<string, string>; values?: Record<string, string>; photos?: Record<string, { img: Buffer | null; box: Box; empty?: [string, string] }> }
+interface SlideSpec {
+  from: number; texts?: Record<string, string>; values?: Record<string, string>; photos?: Record<string, { img: Buffer | null; box: Box; empty?: [string, string] }>;
+  /** 2026-12-31 Adinn: shapes to drop, new photos placed in a box, the shop's board type rows, and a client decision tag. */
+  remove?: string[]; addPics?: { img: Buffer; box: Box }[]; table?: { rows: [string, number][]; total: string; side: string }; tag?: { text: string; color: string; box: Box };
+}
+
+/** A photo fitted inside a box, keeping its aspect ratio, centred. */
+function fit(info: { w: number; h: number }, [bx, by, bw, bh]: Box): Box {
+  const sc = Math.min(bw / info.w, bh / info.h);
+  const w = Math.round(info.w * sc);
+  const h = Math.round(info.h * sc);
+  return [Math.round(bx + (bw - w) / 2), Math.round(by + (bh - h) / 2), w, h];
+}
+const picXml = (id: number, rid: string, [x, y, w, h]: Box) =>
+  `<p:pic><p:nvPicPr><p:cNvPr id="${id}" name="Photo ${id}"/><p:cNvPicPr><a:picLocks noChangeAspect="1"/></p:cNvPicPr><p:nvPr/></p:nvPicPr><p:blipFill><a:blip r:embed="${rid}"/><a:stretch><a:fillRect/></a:stretch></p:blipFill><p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></p:spPr></p:pic>`;
+/** A pill tag (CLIENT APPROVED / CLIENT CANCELLED). */
+const tagXml = (id: number, [x, y, w, h]: Box, text: string, color: string) =>
+  `<p:sp><p:nvSpPr><p:cNvPr id="${id}" name="Client tag"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr><p:spPr><a:xfrm><a:off x="${x}" y="${y}"/><a:ext cx="${w}" cy="${h}"/></a:xfrm><a:prstGeom prst="roundRect"><a:avLst><a:gd name="adj" fmla="val 50000"/></a:avLst></a:prstGeom><a:solidFill><a:srgbClr val="${color}"/></a:solidFill><a:ln><a:noFill/></a:ln></p:spPr><p:txBody><a:bodyPr wrap="none" lIns="91440" tIns="0" rIns="91440" bIns="0" anchor="ctr"/><a:lstStyle/><a:p><a:pPr algn="ctr"/><a:r><a:rPr lang="en-US" sz="1200" b="1"><a:solidFill><a:srgbClr val="FFFFFF"/></a:solidFill><a:latin typeface="Arial"/></a:rPr><a:t>${esc(text)}</a:t></a:r></a:p></p:txBody></p:sp>`;
+
+/**
+ * Shop slide board type rows: the template's "Type n" / "Quantity n" rows are rebuilt for this shop (alternating fills of rows 1 and 2),
+ * shrinking when there are many so the Total row and the side line still fit above the footer.
+ */
+function shopRows(xml: string, t: { rows: [string, number][]; total: string; side: string }) {
+  const grab = (name: string) => xml.match(shapeRe('sp', name))?.[0] ?? '';
+  const base = [[grab('Type 1'), grab('Quantity 1')], [grab('Type 2') || grab('Type 1'), grab('Quantity 2') || grab('Quantity 1')]] as const;
+  if (!base[0][0] || !base[0][1]) return xml;
+  for (let n = 1; n <= 12; n++) xml = xml.replace(shapeRe('sp', `Type ${n}`), '').replace(shapeRe('sp', `Quantity ${n}`), '');
+  const TOP = 3276600, ROW = 476250, TOTAL = 571500, GAP = 85725, SIDE = 333375, BOTTOM = 6400000;
+  const rows = t.rows.length ? t.rows : [['-', 0] as [string, number]];
+  const h = Math.min(ROW, Math.floor((BOTTOM - TOP - TOTAL - GAP - SIDE) / rows.length));
+  const sz = h < ROW ? Math.max(1000, Math.round((1900 * h) / ROW)) : 1900;
+  const place = (shape: string, y: number, cy?: number) => shape.replace(/<a:off x="(\d+)" y="\d+"\/><a:ext cx="(\d+)" cy="(\d+)"\/>/, (_m, x, cx, c) => `<a:off x="${x}" y="${y}"/><a:ext cx="${cx}" cy="${cy ?? c}"/>`);
+  const made = rows.flatMap(([label, qty], i) => base[i % 2]!.map((shape, k) => {
+    const name = `${k ? 'Quantity' : 'Type'} ${i + 1}`;
+    let out = shape.replace(/<p:cNvPr [^>]*>[\s\S]*?<\/p:cNvPr>|<p:cNvPr [^>]*\/>/, `<p:cNvPr id="${800 + i * 2 + k}" name="${name}"/>`);
+    out = place(out, TOP + i * h, h).replace(/sz="1900"/g, `sz="${sz}"`);
+    return setText(out, name, k ? String(qty) : label);
+  })).join('');
+  const totalY = TOP + rows.length * h;
+  xml = xml.replace(shapeRe('sp', 'Total label'), (s) => made + place(s, totalY));
+  xml = xml.replace(shapeRe('sp', 'Total quantity'), (s) => place(s, totalY));
+  xml = xml.replace(shapeRe('sp', 'Side information'), (s) => place(s, totalY + TOTAL + GAP));
+  return setText(setText(xml, 'Total quantity', t.total), 'Side information', t.side);
+}
 
 /** A grey dashed box with a bold title and a note, where a photo will go later ("AFTER PHOTO PENDING"). */
 function pendingBox([x, y, w, h]: Box, [title, note]: [string, string], id: number) {
@@ -529,13 +602,24 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
   const specs: SlideSpec[] = [];
 
   if (template === 'adinn') {
+    // 2026-12-31 new Adinn template: 1 cover, 2 client, 3 district, 4 (8 in the file: three rows) shop summary, 5 board, 15 thank you.
     // Shops with at least one approved unit, each with its approved units only (same rule as Lisha and the Excel).
     const approved = shops.map((s) => ({ ...s, units: s.units.filter((u) => (u.unitStatus ? u.unitStatus === 'APPROVED' : s.approved)) })).filter((s) => s.units.length);
     if (!approved.length) throw AppError.badRequest(noneMsg(scope));
-    const fronts = await loadFronts(approved.flatMap((s) => s.units));
-    // Cover, client, then per district a section slide and one slide per approved board (after photo stays "pending"), closing.
+    const units = approved.flatMap((s) => s.units);
+    // BEFORE = the board's Front view as taken; AFTER = the same photo's drawing (marked-up copy). Shop slide = the Shop Overview photo.
+    const [before, drawing, overview] = await Promise.all([
+      loadMany(units, (u) => photoBytes(u.front, 'original')),
+      loadMany(units, (u) => photoBytes(u.front, 'edited')),
+      loadMany(approved, (s) => photoBytes(s.overview, 'original')),
+    ]);
     const pad = () => String(specs.length + 1).padStart(2, '0');
-    const BEFORE: Box = [594360, 2441448, 5394960, 3346704];
+    const two = (n: number) => String(n).padStart(2, '0');
+    const BEFORE: Box = [594360, 2441448, 5394960, 3078552];
+    const AFTER: Box = [6428232, 2470000, 5230368, 3050000];
+    const SHOP_PHOTO: Box = [762000, 2409825, 5010150, 3200400];
+    const TAG_BOX: Box = [10149840, 1618488, 1737360, 493776];
+    const fullName = (u: ExUnit) => [u.boardName || u.mediaType, u.sideCode === 'DOUBLE' ? 'Double Side' : u.sideCode === 'SINGLE' ? 'Single Side' : ''].filter(Boolean).join(' – ');
     // Cover (template slide 1): Project Code / Order No / Client values; labels, icons and lines stay from the template.
     const p = await Project.findById(projectId).select('salesOrder name').lean<Row>();
     const so = p?.salesOrder ? await SalesOrder.findById(p.salesOrder).select('orderNo').lean<Row>() : null;
@@ -543,17 +627,46 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
     specs.push({ from: 1, values: { 'TextBox 3': project.code, 'TextBox 6': orderNo, 'TextBox 9': up(project.client || project.name) } }, { from: 2, texts: { 'Text 0': up(project.client || project.name) } });
     const districts = new Map<string, ExShop[]>();
     for (const s of approved) districts.set(s.district || 'Others', [...(districts.get(s.district || 'Others') ?? []), s]);
+    let shopNo = 0;
     for (const [d, list] of districts) {
-      specs.push({ from: 5, texts: { 'Rectangle 2': up(d), 'Rectangle 3': pad() } });
-      for (const s of list) for (const u of s.units) {
+      specs.push({ from: 3, texts: { 'Rectangle 2': up(d), 'Rectangle 3': pad() } });
+      for (const s of list) {
+        const title = `SHOP ${two(++shopNo)}   ${up(s.shopName || s.name)}`;
+        // Board type summary: full media name + side, one row each, with how many boards.
+        const types = new Map<string, number>();
+        for (const u of s.units) types.set(fullName(u), (types.get(fullName(u)) ?? 0) + 1);
+        const count = (f: (u: ExUnit) => boolean) => s.units.filter(f).length;
+        const side = scope === 'decided'
+          ? `Client approved: ${count((u) => u.clientStatus === 'APPROVED')} · Cancelled: ${count((u) => u.clientStatus === 'REJECTED')}`
+          : [count((u) => u.sideCode === 'SINGLE') && `Single side: ${count((u) => u.sideCode === 'SINGLE')}`, count((u) => u.sideCode === 'DOUBLE') && `Double side: ${count((u) => u.sideCode === 'DOUBLE')}`].filter(Boolean).join(' · ');
+        const shopImg = overview.get(s) ?? null;
         specs.push({
-          from: 6,
-          texts: { 'Text 0': pad(), 'Text 4': [u.mediaType, inches(u.measurement)].filter(Boolean).join(' – '), 'TextBox 20': up(s.name) },
-          photos: { 'Picture 16': { img: fronts.get(u) ?? null, box: BEFORE } },
+          from: 8,
+          texts: { 'Text 0': pad(), 'TextBox 20': title, 'Shop photo placeholder': '' },
+          values: { 'GST number': s.gst || 'Not added' },
+          table: { rows: [...types], total: String(s.units.length), side },
+          // No Shop Overview photo: the white box stays blank.
+          addPics: shopImg ? [{ img: shopImg, box: SHOP_PHOTO }] : [],
+        });
+        s.units.forEach((u, i) => {
+          const draw = drawing.get(u) ?? null;
+          const unitNo = u.unitId.match(/Unit \d+$/)?.[0];
+          const status = u.clientStatus;
+          specs.push({
+            from: 5,
+            texts: {
+              'Text 0': pad(), 'Text 3': `BOARD ${two(i + 1)} OF ${two(s.units.length)}`, 'TextBox 20': title,
+              'Text 4': [fullName(u) + (unitNo ? ` · ${unitNo}` : ''), inches(u.measurement)].filter(Boolean).join(' – '),
+              ...(draw ? {} : { 'TextBox 17': 'DRAWING NOT ADDED', 'TextBox 18': 'This front view has no drawing yet.' }),
+            },
+            photos: { 'Picture 16': { img: before.get(u) ?? null, box: BEFORE } },
+            ...(draw ? { remove: ['TextBox 17', 'TextBox 18'], addPics: [{ img: draw, box: AFTER }] } : {}),
+            ...(status ? { tag: { text: status === 'APPROVED' ? 'CLIENT APPROVED' : 'CLIENT CANCELLED', color: status === 'APPROVED' ? '059669' : 'DC2626', box: TAG_BOX } } : {}),
+          });
         });
       }
     }
-    specs.push({ from: 7 });
+    specs.push({ from: 15 });
   } else {
     // Lisha (2026-12-08), approved units only. Shop slide (template slide 1): BEFORE = shop front photo, AFTER = the sales manager's
     // visiting card. Board slide (template slide 2): BEFORE = the unit's own Front view only, AFTER = "after photo pending" box.
@@ -582,6 +695,7 @@ export async function exportPpt(actor: Actor, projectId: string, template: 'adin
             'Content Placeholder 4': { img: strict.get(u) ?? null, box: BEFORE, empty: ['FRONT PHOTO NOT TAKEN', 'No front view of this board.'] },
             'Content Placeholder 6': { img: null, box: AFTER, empty: ['AFTER PHOTO PENDING', 'Attach the installation photo when the work is completed.'] },
           },
+          ...(u.clientStatus ? { tag: { text: u.clientStatus === 'APPROVED' ? 'CLIENT APPROVED' : 'CLIENT CANCELLED', color: u.clientStatus === 'APPROVED' ? '059669' : 'DC2626', box: [10561320, 320040, 1554480, 457200] as Box } } : {}),
         });
       }
     });
@@ -616,6 +730,8 @@ async function fillTemplate(src: Buffer, specs: SlideSpec[]) {
     let rels = t.rels.replace(/<Relationship [^>]*notesSlide[^>]*\/>/g, '');
     for (const [name, text] of Object.entries(spec.texts ?? {})) xml = setText(xml, name, text);
     for (const [name, text] of Object.entries(spec.values ?? {})) xml = setValue(xml, name, text);
+    if (spec.table) xml = shopRows(xml, spec.table);
+    for (const name of spec.remove ?? []) xml = xml.replace(shapeRe('sp', name), '');
     let k = 0;
     for (const [name, { img, box, empty }] of Object.entries(spec.photos ?? {})) {
       const info = img ? imageInfo(img) : null;
@@ -640,6 +756,19 @@ async function fillTemplate(src: Buffer, specs: SlideSpec[]) {
         return out;
       });
     }
+    // 2026-12-31: photos placed in a box (no template picture there) and the client decision tag, on top of everything.
+    let extra = '';
+    for (const { img, box } of spec.addPics ?? []) {
+      const info = imageInfo(img);
+      if (!info) continue;
+      const rid = `rIdX${++k}`;
+      const media = `exp_${n}_${k}.${info.ext}`;
+      zip.file(`ppt/media/${media}`, img);
+      rels = rels.replace('</Relationships>', `<Relationship Id="${rid}" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="../media/${media}"/></Relationships>`);
+      extra += picXml(9100 + k, rid, fit(info, box));
+    }
+    if (spec.tag) extra += tagXml(9300, spec.tag.box, spec.tag.text, spec.tag.color);
+    if (extra) xml = xml.replace('</p:spTree>', `${extra}</p:spTree>`);
     zip.file(`ppt/slides/slide${n}.xml`, xml);
     zip.file(`ppt/slides/_rels/slide${n}.xml.rels`, rels);
     types = types.replace('</Types>', `<Override PartName="/ppt/slides/slide${n}.xml" ContentType="application/vnd.openxmlformats-officedocument.presentationml.slide+xml"/></Types>`);
