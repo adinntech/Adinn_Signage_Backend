@@ -80,7 +80,25 @@ const requestSchema = new Schema(
     sentBy: { type: Schema.Types.ObjectId, ref: 'User' },
     idempotencyKey: String,
     /** MANUAL = sent from the In-house allowance screen; CMD_APPROVAL = sent by itself when CMD approved the person's line. */
-    source: { type: String, enum: ['MANUAL', 'CMD_APPROVAL', 'OVERFLOW_RELEASE', 'BALANCE_RELEASE'], default: 'MANUAL' },
+    source: { type: String, enum: ['MANUAL', 'CMD_APPROVAL', 'OVERFLOW_RELEASE', 'BALANCE_RELEASE', 'EXCESS_RETURN'], default: 'MANUAL' },
+    /**
+     * 2027-01-01 EXCESS_RETURN (Operations, one person): the verified bills and the verified returns this mail was worked out from.
+     * Once mailed (sent or waiting for a resend) those bills can no longer be rejected / un-verified / changed. Amounts in rupees.
+     */
+    excess: {
+      type: new Schema(
+        {
+          billIds: [{ type: Schema.Types.ObjectId, ref: 'RecceBill' }],
+          returnIds: [{ type: Schema.Types.ObjectId, ref: 'RecceReturn' }],
+          approved: Number,
+          released: Number,
+          bills: Number,
+          returnAmount: Number,
+        },
+        { _id: false },
+      ),
+      default: undefined,
+    },
     /** 2026-12-24: the exact mail sent (or tried), so CMD can resend a failed one from Mail history. */
     payload: { type: Schema.Types.Mixed },
     /** Set on the record once a failed mail is resent (CMD approval lines: never mailed twice). */
@@ -106,5 +124,6 @@ const requestSchema = new Schema(
   { timestamps: true },
 );
 requestSchema.index({ createdAt: -1 });
+requestSchema.index({ 'excess.billIds': 1 }, { partialFilterExpression: { source: 'EXCESS_RETURN' } });
 requestSchema.index({ idempotencyKey: 1 }, { unique: true, partialFilterExpression: { idempotencyKey: { $type: 'string' } } });
 export const InhouseAllowanceRequest = model('InhouseAllowanceRequest', requestSchema);

@@ -8,6 +8,7 @@ import { actorOf, objectId } from '../../common/query';
 import * as svc from './inhouseAllowance.service';
 import { checkRequestReplies } from '../mailReplies/replyMailbox';
 import { permissionsFor } from '../roles/roles';
+import { assertProjectAccess } from '../../common/project-access';
 
 export const inhouseAllowanceRouter = Router();
 // Recce Operations and Finance (and the Super Admin) manage the in-house payee details and send the allowance request.
@@ -46,6 +47,18 @@ inhouseAllowanceRouter.get('/inhouse-mails/:id', ...mailsRead, asyncHandler(asyn
 // 2026-12-28: Operations may resend a failed balance release mail; every other mail stays CMD only.
 inhouseAllowanceRouter.post('/inhouse-mails/:id/resend', ...mailsRead, asyncHandler(async (req, res) => {
   const cmd = req.auth?.role === 'SUPER_ADMIN' || permissionsFor(req.auth!.role).includes('inhouse:approve-cmd');
-  ok(res, await svc.resendMail(mailId.parse(req.params.id), actorOf(req), cmd ? undefined : ['BALANCE_RELEASE']));
+  ok(res, await svc.resendMail(mailId.parse(req.params.id), actorOf(req), cmd ? undefined : ['BALANCE_RELEASE', 'EXCESS_RETURN']));
+}));
+// 2027-01-01: excess return mail of one in-house person (Recce Operations, Recce Tracking > Recce Bills): the model data, then Send.
+const excessRoles = [authenticate, requireRole('OPERATIONS', 'RECCE_COORDINATOR')];
+inhouseAllowanceRouter.get('/excess-returns', ...excessRoles, asyncHandler(async (req, res) => {
+  const q = svc.excessQuery.parse(req.query);
+  await assertProjectAccess(actorOf(req), q.projectId);
+  ok(res, await svc.excessReturns(q.projectId));
+}));
+inhouseAllowanceRouter.post('/excess-returns/send', ...excessRoles, asyncHandler(async (req, res) => {
+  const body = svc.excessBody.parse(req.body ?? {});
+  await assertProjectAccess(actorOf(req), body.projectId);
+  ok(res, await svc.sendExcessReturn(body, actorOf(req)));
 }));
 // 2026-12-24: the manual allowance mail is removed (CMD approval / overflow release mail by themselves).

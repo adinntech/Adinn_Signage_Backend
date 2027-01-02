@@ -22,6 +22,7 @@ import { notify } from '../notifications/notification.service';
 import { Suspense } from '../suspense/suspense.model';
 import { overflowMoney, pendingReleases, settleAdjustments, type OverflowItem } from '../recce-bills/recceBill.overflow';
 import { OPEN_BILL_STATUSES, RecceBill } from '../recce-bills/recceBill.model';
+import { RecceReturn } from '../recce-returns/recceReturn.model';
 
 const text = (min: number, max: number, what: string) => z.string().trim().min(min, `Enter ${what}`).max(max, `${what} is too long`);
 /** Today in India (YYYY-MM-DD), not UTC. */
@@ -489,49 +490,115 @@ async function mailBalance(s: { _id: unknown; project: unknown; user: import('mo
   return { sent: 1, requestId, threaded: !!thread };
 }
 
+// ---------- 2027-01-01: excess return mail (Operations, one person, after the bills and the return are verified) ----------
+
+export const excessQuery = z.object({ projectId: objectId });
+export const excessBody = z.object({ projectId: objectId, userId: objectId });
+
+/** A bill Operations verified (or that already went on to the Head / CMD, or is settled). Rejected bills never count. */
+const billVerified = (b: { status: string; stage?: string | null; opsVerifiedAt?: Date | null }) =>
+  b.status === 'SETTLED' || b.status === 'SETTLING' || (b.status === 'PENDING' && (!!b.opsVerifiedAt || (b.stage != null && b.stage !== 'OPS')));
+
 /**
- * Excess return mail: released 1,000, approved bills 500 -> the person returns 500. One mail per project with each in-house
- * person worked out separately and an overall summary. Only approved bills and recorded returns count, so it is refused
- * while a bill of the project is still waiting.
+ * What the excess return mail of one person on one project would carry now. Only verified bills count; the returns are the person's
+ * verified (RETURNED) returns not in an earlier excess mail. returnedValue is set so the template's "Amount to be returned"
+ * (released - bills - returned) shows exactly the verified return amount.
  */
-export async function mailExcessReturn(projectId: string, actor: Actor) {
-  const [project, rows, waiting, routing] = await Promise.all([
+async function excessOf(projectId: string, userId: string) {
+  const [user, sus, bills, returns, mailed] = await Promise.all([
+    User.findById(userId).select('name employeeId').lean(),
+    Suspense.find({ project: projectId, user: userId, status: { $ne: 'CANCELLED' } }).select('amountPaise issuedPaise').lean(),
+    RecceBill.find({ project: projectId, user: userId, status: { $ne: 'REJECTED' } }).select('billNo status stage opsVerifiedAt amountPaise').lean(),
+    RecceReturn.find({ project: projectId, user: userId, status: 'RETURNED' }).select('returnNo amountPaise').sort({ createdAt: 1 }).lean(),
+    InhouseAllowanceRequest.find({ project: projectId, user: userId, source: 'EXCESS_RETURN' }).select('requestId status sentAt createdAt excess totalAmount').sort({ createdAt: -1 }).lean(),
+  ]);
+  const taken = new Set(mailed.flatMap((m) => (m.excess?.returnIds ?? []).map(String)));
+  const fresh = returns.filter((r) => !taken.has(String(r._id)));
+  const verified = bills.filter(billVerified);
+  const pending = bills.filter((b) => b.status === 'PENDING' && !billVerified(b));
+  const approved = sus.reduce((n, r) => n + r.amountPaise, 0);
+  const released = sus.reduce((n, r) => n + r.issuedPaise, 0);
+  const billsPaise = verified.reduce((n, b) => n + b.amountPaise, 0);
+  const returnPaise = fresh.reduce((n, r) => n + r.amountPaise, 0);
+  const returnedPaise = Math.max(0, released - billsPaise - returnPaise);
+  const blocked = !verified.length ? 'No verified bill for this person yet'
+    : !fresh.length ? 'No verified excess return to mail'
+    : pending.length ? `Verify or reject the pending bills first (${pending.length} waiting)`
+    : null;
+  const last = mailed[0];
+  return {
+    userId, name: user?.name ?? 'Person', employeeId: user?.employeeId ?? null,
+    approved: approved / 100, released: released / 100, bills: billsPaise / 100, billCount: verified.length, pendingBills: pending.length,
+    returnAmount: returnPaise / 100, returnedValue: returnedPaise / 100,
+    returns: fresh.map((r) => ({ id: String(r._id), returnNo: r.returnNo, amount: r.amountPaise / 100 })),
+    billIds: verified.map((b) => b._id), returnIds: fresh.map((r) => r._id),
+    // The button shows only for a person with a verified bill and a verified return that is not mailed yet.
+    show: verified.length > 0 && fresh.length > 0, canSend: !blocked, blocked,
+    lastMail: last ? { requestId: last.requestId, status: last.status, sentAt: last.sentAt ?? null, amount: last.totalAmount } : null,
+  };
+}
+
+/** The in-house people of a project with their excess return state (the Recce Bills button and its model). Nothing is sent. */
+export async function excessReturns(projectId: string) {
+  const [project, routing, users, mails] = await Promise.all([
     Project.findById(projectId).select('code name').lean(),
-    Suspense.find({ project: projectId, status: { $in: ['ISSUED', 'SETTLED'] } }).lean(),
-    RecceBill.countDocuments({ project: projectId, status: { $in: OPEN_BILL_STATUSES } }),
     routingOf('INHOUSE_ALLOWANCE'),
+    Suspense.distinct('user', { project: projectId, status: { $ne: 'CANCELLED' } }),
+    InhouseAllowanceRequest.find({ project: projectId, source: 'EXCESS_RETURN' }).select('excess.billIds').lean(),
   ]);
   if (!project) throw AppError.notFound('Project not found');
-  if (waiting) throw AppError.conflict(`${waiting} bill(s) of this project are still waiting for approval. Send the return mail after they are decided`);
-  const sums = new Map<string, { approved: number; released: number; bills: number; returned: number }>();
-  for (const r of rows) {
-    const t = sums.get(String(r.user)) ?? { approved: 0, released: 0, bills: 0, returned: 0 };
-    t.approved += r.amountPaise; t.released += r.issuedPaise; t.bills += r.settledPaise; t.returned += r.returnedPaise;
-    sums.set(String(r.user), t);
-  }
-  const backOf = (t: { released: number; bills: number; returned: number }) => Math.max(0, t.released - t.bills - t.returned);
-  const totalBack = [...sums.values()].reduce((n, t) => n + backOf(t), 0) / 100;
-  if (!totalBack) throw AppError.conflict('Nothing has to be returned on this project');
+  const people = await Promise.all(users.map((u) => excessOf(projectId, String(u))));
+  return {
+    project: { id: String(project._id), code: project.code, name: project.name },
+    to: routing.to, cc: routing.cc, bcc: routing.bcc,
+    subject: `Action Required - Inhouse Allowance Excess Amount Return - ${project.code}`,
+    people: people.map(({ billIds: _b, returnIds: _r, ...p }) => p),
+    // The bills in an excess return mail (locked: no reject / undo verify / amount change).
+    lockedBillIds: [...new Set(mails.flatMap((m) => (m.excess?.billIds ?? []).map(String)))],
+  };
+}
+
+/**
+ * Operations' "Send excess return mail" of one person: mailtype allowance_balance, kind recover, to Accounts (INHOUSE_ALLOWANCE).
+ * Saved in the mail history (source EXCESS_RETURN); a failed mail is kept for resend. Those bills are locked from then on.
+ */
+export async function sendExcessReturn(body: z.infer<typeof excessBody>, actor: Actor) {
+  const [project, routing, x] = await Promise.all([Project.findById(body.projectId).select('code name').lean(), routingOf('INHOUSE_ALLOWANCE'), excessOf(body.projectId, body.userId)]);
+  if (!project) throw AppError.notFound('Project not found');
+  if (x.blocked) throw AppError.conflict(x.blocked);
   if (!routing.to.length) throw AppError.badRequest('No recipient is set for INHOUSE_ALLOWANCE in Admin > Mail settings');
-  const users = await User.find({ _id: { $in: [...sums.keys()] } }).select('name employeeId').lean();
-  const userOf = new Map(users.map((u) => [String(u._id), u]));
-  const people = [...sums].map(([id, t]) => ({
-    employee: { name: userOf.get(id)?.name ?? 'Person', employeeId: userOf.get(id)?.employeeId ?? '' },
-    approvedValue: t.approved / 100, releasedValue: t.released / 100, billsValue: t.bills / 100, returnedValue: t.returned / 100,
-  }));
+  const key = `ret:${x.returnIds.map(String).sort().join(',')}`;
+  if (await InhouseAllowanceRequest.exists({ $or: [{ idempotencyKey: key }, { retryKey: key }] })) throw AppError.conflict('The excess return mail of these returns is already sent');
   const requestId = await newRequestId('INHOUSE_ALLOWANCE');
+  const subject = `Action Required - Inhouse Allowance Excess Amount Return - ${project.code} - ${requestId}`.slice(0, 200);
+  const payload = {
+    mailtype: 'allowance_balance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}), ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
+    subject, requestId, requestDate: new Date().toISOString(), source: 'Recce Operations',
+    settlement: {
+      kind: 'recover', project: { code: project.code, name: project.name },
+      people: [{ employee: { name: x.name, employeeId: x.employeeId ?? '' }, approvedValue: x.approved, releasedValue: x.released, billsValue: x.bills, returnedValue: x.returnedValue }],
+    },
+    attachments: [] as unknown[],
+  };
+  const rows = x.returns.map((r) => ({ fromDate: todayIst(), toDate: todayIst(), description: `Excess return ${r.returnNo} (released ${rupees(x.released)}, verified bills ${rupees(x.bills)})`, days: 1, perDay: r.amount, amount: r.amount }));
+  const base = {
+    requestId, mailRequestId: requestId, project: project._id, projectCode: project.code, projectName: project.name, user: body.userId, userName: x.name, ...(x.employeeId ? { employeeId: x.employeeId } : {}),
+    rows, totalAmount: x.returnAmount, to: routing.to, cc: routing.cc, bcc: routing.bcc, subject,
+    body: escapeHtml(`Excess amount return of ${x.name}: approved ${rupees(x.approved)}, released ${rupees(x.released)}, verified bills ${rupees(x.bills)}, amount to return ${rupees(x.returnAmount)}.`),
+    attachmentNames: [], sentBy: actor.id, source: 'EXCESS_RETURN' as const,
+    excess: { billIds: x.billIds, returnIds: x.returnIds, approved: x.approved, released: x.released, bills: x.bills, returnAmount: x.returnAmount },
+  };
   try {
-    await postSignageMail({
-      mailtype: 'allowance_balance', toEmail: routing.to, ccEmail: routing.cc, ...(routing.bcc.length ? { bccEmail: routing.bcc } : {}),
-      subject: `Action Required - Inhouse Allowance Excess Amount Return - ${project.code} - ${requestId}`.slice(0, 200),
-      requestId, requestDate: new Date().toISOString(), source: 'Recce Operations', ...(routing.replyTo ? { replyTo: routing.replyTo } : {}),
-      settlement: { kind: 'recover', project: { code: project.code, name: project.name }, people }, attachments: [],
-    });
+    await postSignageMail(payload);
   } catch (e) {
-    throw new AppError(502, 'MAIL_FAILED', `The return mail could not be sent: ${e instanceof Error ? e.message.slice(0, 300) : 'Sending failed'}`);
+    const error = e instanceof Error ? e.message.slice(0, 300) : 'Sending failed';
+    // Kept (and the bills locked) so Operations can resend the same mail from Recce Tracking > Accounts Payment.
+    await InhouseAllowanceRequest.create({ ...base, status: 'FAILED', error, payload, retryKey: key }).catch(() => undefined);
+    throw new AppError(502, 'MAIL_FAILED', `The excess return mail could not be sent (saved, resend it from Accounts Payment): ${error}`);
   }
-  await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: projectId, project: projectId, reason: `Excess return mail ${requestId} sent for ${project.code}: ${rupees(totalBack)} to be returned`, changes: [] });
-  return { requestId, totalToReturn: totalBack, people: people.length };
+  await InhouseAllowanceRequest.create({ ...base, status: 'SENT', sentAt: new Date(), idempotencyKey: key });
+  await recordAudit({ actor, action: 'CREATE', entity: 'InhouseAllowanceRequest', entityId: requestId, project: body.projectId, reason: `Excess return mail ${requestId} sent for ${x.name} on ${project.code}: ${rupees(x.returnAmount)} to be returned`, changes: [] }).catch(() => undefined);
+  return { requestId, name: x.name, returnAmount: x.returnAmount };
 }
 
 /** Same, never throwing: the approval is already saved. */
@@ -635,7 +702,7 @@ export async function mailOverflow(projectId: string, userId: string, before: Pa
 export const mailOverflowSafe = (...a: Parameters<typeof mailOverflow>) =>
   mailOverflow(...a).catch((e) => { console.error('overflow mail failed', e); return { sent: 0, error: 'The overflow mail could not be prepared' }; });
 
-export const MAIL_SOURCES = ['CMD_APPROVAL', 'OVERFLOW_RELEASE', 'BALANCE_RELEASE'] as const;
+export const MAIL_SOURCES = ['CMD_APPROVAL', 'OVERFLOW_RELEASE', 'BALANCE_RELEASE', 'EXCESS_RETURN'] as const;
 // 2026-12-28: no source = every allowance mail (Operations' Recce Tracking); userId = one person's lines.
 export const mailHistoryQuery = z.object({ source: z.enum(MAIL_SOURCES).optional(), projectId: objectId.optional(), userId: objectId.optional() });
 

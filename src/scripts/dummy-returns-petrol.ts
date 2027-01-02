@@ -13,6 +13,10 @@
  *   npx tsx src/scripts/dummy-returns-petrol.ts --project 98767566 --apply    makes the data
  *   npx tsx src/scripts/dummy-returns-petrol.ts --project 98767566 --clean    removes it (only PENDING / REJECTED dummy returns;
  *                                                                              an approved = posted return is kept)
+ *
+ * 2027-01-01: --amount <rupees> = only ONE PENDING return of that amount per person (no rejected return, no petrol), e.g. the excess
+ * left after the verified bills; --person <name> = only that in-house person (name, any case).
+ *   npx tsx src/scripts/dummy-returns-petrol.ts --project 98898878 --person Arun --amount 200 --apply
  */
 import { randomUUID } from 'node:crypto';
 import { crc32, deflateSync } from 'node:zlib';
@@ -58,7 +62,14 @@ async function make(project: { _id: Types.ObjectId; code: string } & Record<stri
   const users = (await Suspense.distinct('user', { project: project._id })).map(String);
   if (!users.length) return console.log('No suspense on this project (no in-house person). Approve the plan (CMD) first.');
   const clientName = (await clientNameOf(project as never)) ?? 'Client';
-  const people = (await User.find({ _id: { $in: users } }).select('name role').lean()).sort((a, b) => String(a.name ?? '').localeCompare(String(b.name ?? '')));
+  const only = arg('--person')?.trim().toLowerCase();
+  const want = arg('--amount');
+  const amountPaise = want == null ? null : Math.round(Number(want) * 100);
+  if (amountPaise != null && (!Number.isFinite(amountPaise) || amountPaise <= 0)) throw new Error('--amount must be a positive number of rupees');
+  const people = (await User.find({ _id: { $in: users } }).select('name role').lean())
+    .filter((u) => !only || String(u.name ?? '').toLowerCase() === only)
+    .sort((a, b) => String(a.name ?? '').localeCompare(String(b.name ?? '')));
+  if (!people.length) return console.log(`No in-house person${only ? ` named "${arg('--person')}"` : ''} on this project.`);
   const rate = ratePaise();
   const stored: StoredFile[] = [];
   try {
@@ -68,14 +79,16 @@ async function make(project: { _id: Types.ObjectId; code: string } & Record<stri
       const last = i === people.length - 1;
       const hasTravel = await TravelRecord.exists({ project: project._id, user: userId });
       const km = [1240 + i * 315, 1875 + i * 220]; // hundredths of a km
-      console.log(`${u.name}: returns PENDING ₹50 + REJECTED ₹25; petrol ${hasTravel ? 'skipped (travel record exists)' : `${(km[0]! / 100).toFixed(2)} km + ${(km[1]! / 100).toFixed(2)} km${last ? ' (2nd INCOMPLETE)' : ''} × ₹${(rate / 100).toFixed(2)}/km`}`);
+      if (amountPaise != null) console.log(`${u.name}: return PENDING ₹${(amountPaise / 100).toFixed(2)} only (no petrol)`);
+      else console.log(`${u.name}: returns PENDING ₹50 + REJECTED ₹25; petrol ${hasTravel ? 'skipped (travel record exists)' : `${(km[0]! / 100).toFixed(2)} km + ${(km[1]! / 100).toFixed(2)} km${last ? ' (2nd INCOMPLETE)' : ''} × ₹${(rate / 100).toFixed(2)}/km`}`);
       if (!apply) continue;
 
       // ---- returns
       const now = new Date();
       const batchId = randomUUID();
       const docs: Record<string, unknown>[] = [];
-      for (const [k, r] of ([{ paise: 5000, status: 'PENDING' }, { paise: 2500, status: 'REJECTED' }] as const).entries()) {
+      const plan: { paise: number; status: 'PENDING' | 'REJECTED' }[] = amountPaise != null ? [{ paise: amountPaise, status: 'PENDING' }] : [{ paise: 5000, status: 'PENDING' }, { paise: 2500, status: 'REJECTED' }];
+      for (const [k, r] of plan.entries()) {
         const _id = new Types.ObjectId();
         const returnNo = `RR-${String(await nextSeq('recceReturn')).padStart(6, '0')}`;
         const buffer = png(360, 640, r.status === 'PENDING' ? [22, 163, 74] : [220, 38, 38]);
@@ -93,7 +106,7 @@ async function make(project: { _id: Types.ObjectId; code: string } & Record<stri
       await RecceReturn.insertMany(docs, { ordered: true });
 
       // ---- petrol
-      if (hasTravel) continue;
+      if (hasTravel || amountPaise != null) continue;
       const rec = await TravelRecord.create({
         project: project._id, user: userId, mode: 'WITH_BIKE', sessions: [],
         history: [{ at: now, by: userId, action: 'DUMMY_CREATED', reason: 'test data (dummy-returns-petrol)' }],

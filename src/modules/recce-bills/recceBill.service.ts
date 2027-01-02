@@ -136,6 +136,12 @@ interface BillLean {
   approvedBy?: Types.ObjectId | null; approvedAt?: Date | null; approvedVersion?: number | null; settledAt?: Date | null; settlementRef?: string | null;
 }
 
+/** 2027-01-01: a bill in an excess return mail to Accounts (sent or waiting for a resend) can no longer be rejected / un-verified / changed. */
+async function assertNotInExcessMail(b: { _id: unknown }) {
+  if (await InhouseAllowanceRequest.exists({ source: 'EXCESS_RETURN', 'excess.billIds': b._id as never }))
+    throw AppError.conflict('This bill is in the excess return mail sent to Accounts. It cannot be changed now');
+}
+
 async function projectInfo(projectId: string) {
   const p = await Project.findOne({ _id: projectId, deletedAt: null }).select('code name client clientDetails assignedTo').lean();
   if (!p) throw AppError.notFound('Project not found');
@@ -369,6 +375,7 @@ export async function editBill(actor: Actor, projectId: string, billId: string, 
   if (b.status === 'PENDING' && (b.stage ?? 'OPS') !== 'OPS') throw AppError.conflict('This bill is already approved by Operations and is with the Operation Head / CMD. It cannot be changed now');
   // 2026-12-24: once a reviewer cut the amount (part approval) the person cannot change the pending bill.
   if (b.status === 'PENDING' && b.claimedPaise != null) throw AppError.conflict('Operations changed the amount of this bill (part approval). It cannot be changed now');
+  if (b.status === 'PENDING') await assertNotInExcessMail(b);
   if (b.currentVersion !== meta.expectedVersion) throw AppError.conflict('This bill changed meanwhile. Reload and try again');
   const stray = uploads.find((u) => u.fieldname !== 'file' && u.fieldname !== 'voice');
   if (stray) throw AppError.badRequest(`Unexpected file field ${stray.fieldname}`);
@@ -518,6 +525,7 @@ async function setAmount(actor: Actor, b: InstanceType<typeof RecceBill>, stage:
   if (paise === b.amountPaise) return b;
   const claimed = b.claimedPaise ?? b.amountPaise;
   if (paise > claimed) throw AppError.badRequest(`The approved amount cannot be more than the claimed ₹${toRupees(claimed)}`);
+  await assertNotInExcessMail(b);
   if ((reason?.trim().length ?? 0) < 5) throw AppError.badRequest('Enter the reason for the amount change (at least 5 characters)');
   const now = new Date();
   const res = await RecceBill.updateOne(
@@ -570,6 +578,7 @@ export async function unverifyBill(actor: Actor, billId: string) {
   const b = await reviewerBill(actor, billId);
   if (b.status !== 'PENDING' || (b.stage ?? 'OPS') !== 'OPS') throw AppError.conflict('This bill is already with the Operation Head / CMD');
   if (!b.opsVerifiedAt) return reviewOne(b._id);
+  await assertNotInExcessMail(b);
   const now = new Date();
   await RecceBill.updateOne({ _id: b._id, rev: b.rev }, { $unset: { opsVerifiedBy: 1, opsVerifiedAt: 1 }, $inc: { rev: 1 }, $push: { events: { at: now, by: actor.id, action: 'UNVERIFIED', version: b.currentVersion, amountPaise: b.amountPaise } } });
   return reviewOne(b._id);
@@ -682,6 +691,7 @@ async function refuseBill(actor: Actor, b: InstanceType<typeof RecceBill>, stage
   if (b.status !== 'PENDING') throw AppError.conflict(b.status === 'REJECTED' ? 'This bill is already rejected' : 'A settled bill cannot be rejected');
   if ((b.stage ?? 'OPS') !== stage) throw AppError.conflict('This bill is not waiting for you');
   if (b.currentVersion !== body.expectedVersion) throw AppError.conflict('The bill was changed after you opened it. Review the new version');
+  await assertNotInExcessMail(b);
   const now = new Date();
   const res = await RecceBill.updateOne(
     { _id: b._id, rev: b.rev, status: 'PENDING', currentVersion: body.expectedVersion },
