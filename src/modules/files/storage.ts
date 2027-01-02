@@ -11,7 +11,8 @@ import { AppError } from '../../common/errors';
 /** Where files physically live. Callers only ever deal in keys like `BD/Client_Details/AMUL/<code>/<file>`. */
 export interface StorageProvider {
   readonly type: 'local' | 'space';
-  put(key: string, body: Buffer, contentType: string): Promise<void>;
+  /** `private`: never public, whatever the bucket default is (local files are always read through the API). */
+  put(key: string, body: Buffer, contentType: string, opts?: { private?: boolean }): Promise<void>;
   /** Removes the stored object. Missing objects are not an error. */
   remove(key: string): Promise<void>;
   /** Short-lived link to read a private object. `attachment` makes the browser save it under `fileName`. */
@@ -142,14 +143,14 @@ export class SpacesStorage implements StorageProvider {
     return { path, url: `${base}/${path.split('/').map(encodeURIComponent).join('/')}` };
   }
 
-  async put(key: string, body: Buffer, contentType: string): Promise<void> {
+  async put(key: string, body: Buffer, contentType: string, opts?: { private?: boolean }): Promise<void> {
     await this.o.client.send(
       new PutObjectCommand({
         Bucket: this.o.bucket,
         Key: this.fullKey(key),
         Body: body,
         ContentType: contentType,
-        ACL: this.o.acl ?? 'private',
+        ACL: opts?.private ? 'private' : (this.o.acl ?? 'private'),
       }),
     );
   }

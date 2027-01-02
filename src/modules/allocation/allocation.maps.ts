@@ -469,3 +469,50 @@ async function keepInOwnPincode(q: GeocodeQuery, hit: GeocodeHit): Promise<Geoco
   }
   return { lat: centre.lat, lng: centre.lng, quality: 'AREA' };
 }
+
+/** Google's encoded polyline of the points. */
+function encodePolyline(points: [number, number][]) {
+  let out = '';
+  let lat = 0;
+  let lng = 0;
+  const put = (v: number) => {
+    let n = v < 0 ? ~(v << 1) : v << 1;
+    while (n >= 0x20) {
+      out += String.fromCharCode((0x20 | (n & 0x1f)) + 63);
+      n >>= 5;
+    }
+    out += String.fromCharCode(n + 63);
+  };
+  for (const p of points) {
+    const a = Math.round(p[0] * 1e5);
+    const b = Math.round(p[1] * 1e5);
+    put(a - lat);
+    put(b - lng);
+    lat = a;
+    lng = b;
+  }
+  return out;
+}
+
+/**
+ * A Google map picture (PNG) of a road route with the start point and the shops, for a printed report. Null when there is no
+ * key or Google does not answer (for example "Maps Static API" is not enabled): the caller then draws the road line itself.
+ */
+export async function googleStaticMapImage(o: { origin: LatLng | null; stops: LatLng[]; path: [number, number][] }): Promise<Buffer | null> {
+  if (!googleOn()) return null;
+  // A long road line is thinned so the request stays inside Google's URL limit.
+  const every = Math.max(1, Math.ceil(o.path.length / 400));
+  const line = o.path.filter((_, i) => i % every === 0 || i === o.path.length - 1);
+  const q = new URLSearchParams({ size: '640x340', scale: '2', maptype: 'roadmap', region: 'in' });
+  if (line.length > 1) q.append('path', `color:0x2563EBff|weight:4|enc:${encodePolyline(line)}`);
+  if (o.stops.length) q.append('markers', `size:small|color:0x9333EA|${o.stops.slice(0, 100).map(pt).join('|')}`);
+  if (o.origin) q.append('markers', `color:green|label:S|${pt(o.origin)}`);
+  q.append('key', env.GOOGLE_MAPS_API_KEY);
+  try {
+    const res = await fetch(`https://maps.googleapis.com/maps/api/staticmap?${q.toString()}`, { signal: AbortSignal.timeout(TIMEOUT_MS) });
+    if (!res.ok || !res.headers.get('content-type')?.startsWith('image/png')) return null;
+    return Buffer.from(await res.arrayBuffer());
+  } catch {
+    return null;
+  }
+}

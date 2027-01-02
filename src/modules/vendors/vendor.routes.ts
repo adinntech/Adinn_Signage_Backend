@@ -16,6 +16,8 @@ import { saveVendorBank } from './vendorBank.service';
 import { lookupPincode, pincodeParam } from './pincode.service';
 import { addVendorSkill, changeRateApprovalStatus, listVendorSkills, priceHistoryOfZohoVendor, setZohoVendorPrice } from './vendorPrice.service';
 import { companyRates } from './vendorRateApproval.service';
+import { createRateReport, rateReportBody } from './vendorRateReport.service';
+import { contentDisposition } from '../files/storage';
 import { createUser, listVendorLogins } from '../users/user.service';
 import { createUserSchema } from '../users/user.validators';
 import { backfillVendorLogins, ensureVendorLogin, resetVendorLoginMpin } from '../users/vendorLogin.service';
@@ -76,6 +78,14 @@ vendorRouter.put('/zoho-directory/:contactId/price', ...write, asyncHandler(asyn
 // Account details of a vendor with a cost (same fields as the in-house people).
 vendorRouter.put('/zoho-directory/:contactId/bank', ...write, asyncHandler(async (req, res) => ok(res, await saveVendorBank(zohoContactParam.parse(req.params).contactId, bankBody.parse(req.body), actorOf(req)))));
 vendorRouter.get('/zoho-directory/:contactId/price-history', ...read, asyncHandler(async (req, res) => ok(res, await priceHistoryOfZohoVendor(zohoContactParam.parse(req.params).contactId))));
+// The rate report PDF (cost history, approvals and, from a project, the route). A copy is kept in storage; the costs are only read.
+vendorRouter.post('/zoho-directory/:contactId/rate-report', ...write, asyncHandler(async (req, res) => {
+  const file = await createRateReport(zohoContactParam.parse(req.params).contactId, rateReportBody.parse(req.body ?? {}), actorOf(req));
+  res.setHeader('Content-Type', 'application/pdf');
+  res.setHeader('Content-Disposition', contentDisposition('attachment', file.fileName));
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.send(file.buffer);
+}));
 vendorRouter.get('/zoho-directory/:contactId/details', ...write, asyncHandler(async (req, res) => ok(res, await zohoVendorDetails(z.object({ contactId: z.string().regex(/^\d{10,25}$/, 'Invalid Zoho contact id') }).parse(req.params).contactId))));
 // Fill the registration form from a Zoho Books vendor number (e.g. 12543). Must stay above '/:id'.
 vendorRouter.get('/zoho/:vendorNo', ...write, asyncHandler(async (req, res) => ok(res, await lookupZohoVendor(svc.zohoVendorNoParam.parse(req.params).vendorNo))));

@@ -162,7 +162,8 @@ export async function uploadFiles(projectId: string, category: FileCategory, fil
     for (const f of files) {
       const kind = kindOfFile(f.originalname)!;
       const key = buildFileKey({ category, clientName, projectCode: project.code, originalName: f.originalname });
-      await storage.put(key, f.buffer, f.mimetype);
+      const hidden = CATEGORY_RULES[category].private;
+      await storage.put(key, f.buffer, f.mimetype, hidden ? { private: true } : undefined);
       stored.push(key);
       const entry: FileEntry = {
         _id: new Types.ObjectId(),
@@ -170,7 +171,8 @@ export async function uploadFiles(projectId: string, category: FileCategory, fil
         category,
         key,
         storage: storage.type,
-        ...(storage.locate ? storage.locate(key) : {}),
+        // A private file has no open link: only its path in the bucket is kept.
+        ...(storage.locate ? (hidden ? { path: storage.locate(key).path } : storage.locate(key)) : {}),
         originalName: f.originalname,
         mimeType: f.mimetype,
         kind,
@@ -350,7 +352,7 @@ export async function storeEmbeddedFile(i: EmbeddedFileInput): Promise<StoredFil
   validateFiles(i.category, [i.file]);
   const storage = getStorage();
   const key = buildFileKey({ category: i.category, clientName: i.clientName, projectCode: i.folderKey, originalName: i.file.originalname, csCreated: await csCreatedOrder(i.owner) });
-  await storage.put(key, i.file.buffer, i.file.mimetype);
+  await storage.put(key, i.file.buffer, i.file.mimetype, CATEGORY_RULES[i.category].private ? { private: true } : undefined);
   try {
     await recordAudit({ actor: i.actor, action: 'UPLOAD', entity: i.owner.entity, entityId: i.owner.id, changes: [{ field: 'file', oldValue: null, newValue: key }, { field: 'category', oldValue: null, newValue: i.category }] });
   } catch (e) {

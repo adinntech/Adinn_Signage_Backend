@@ -43,6 +43,8 @@ export const FILE_CATEGORIES = [
   'RECCE_REFUSAL_PHOTO',
   'RECCE_REFUSAL_VOICE_NOTE',
   'RECCE_ODOMETER_PHOTO',
+  'OPS_VENDOR_RATE_REPORT',
+  'VENDOR_RATE_REPORT',
 ] as const;
 export type FileCategory = (typeof FILE_CATEGORIES)[number];
 
@@ -56,6 +58,8 @@ interface CategoryRule {
   read: readonly Permission[];
   /** Allowed file kinds. */
   kinds: readonly FileKind[];
+  /** Stored private even when the bucket default (DO_SPACES_ACL) is public: read only through the API or a signed link. */
+  private?: boolean;
   /**
    * Critical evidence: delete only hides the record, the stored object is kept (never overwritten or erased).
    * Standalone categories document intent only; their owning module enforces when a file may be erased.
@@ -127,6 +131,10 @@ export const CATEGORY_RULES: Record<FileCategory, CategoryRule> = {
   RECCE_REFUSAL_VOICE_NOTE: { folder: (c, p) => `Recce/${c}/${p}/Shop_Refusal/Voice_Notes`, write: 'field:execute', read: ['sites:read', 'recce:review-cs'], kinds: ['audio'], evidence: true, standalone: true },
   // In-house bike travel: odometer photo (start / end of one bike journey). Kept on the BikeJourney; never erased, only superseded by a correction.
   RECCE_ODOMETER_PHOTO: { folder: (c, p) => `Recce/${c}/${p}/Travel/Odometer`, write: 'field:execute', read: ['sites:read'], kinds: IMAGES, evidence: true, standalone: true },
+  // Vendor rate report PDFs (cost history, approvals, route). Money details: always private. One made from a project is that
+  // project's file; one made from Vendor master is kept on a VendorRateReport record (`p` is the Zoho contact id).
+  OPS_VENDOR_RATE_REPORT: { folder: (c, p) => `Operations/${c}/${p}/Vendor_Rate_Reports`, write: 'vendors:manage', read: ['vendors:manage', 'finance:manage'], kinds: ['document'], evidence: false, private: true },
+  VENDOR_RATE_REPORT: { folder: (c, p) => `Vendors/${c}/${p}/Rate_Reports`, write: 'vendors:manage', read: ['vendors:manage', 'finance:manage'], kinds: ['document'], evidence: false, standalone: true, private: true },
   TEMPLATE_COMPANY_PROFILE: { folder: () => 'BD/Templates/Company_Profile', write: 'templates:manage', read: ['sales:read', 'templates:manage'], kinds: ['document'], evidence: false, standalone: true },
 };
 
@@ -165,6 +173,8 @@ export const SECTION_LABEL: Record<FileCategory, string> = {
   RECCE_REFUSAL_PHOTO: 'Recce - Shop Refusal Visit Photos',
   RECCE_REFUSAL_VOICE_NOTE: 'Recce - Shop Refusal Voice Notes',
   RECCE_ODOMETER_PHOTO: 'Recce - Travel Odometer Photos',
+  OPS_VENDOR_RATE_REPORT: 'Operations - Vendor Rate Reports',
+  VENDOR_RATE_REPORT: 'Vendor - Rate Reports',
 };
 
 const EXT_KIND: Record<string, FileKind> = {
